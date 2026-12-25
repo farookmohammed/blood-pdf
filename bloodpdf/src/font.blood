@@ -253,28 +253,40 @@ priv fn simple_text(f: Font, code: u32, names: GlyphNames) -> str {
     if f.to_unicode is .Some(u) { if u.text(code, 1) is .Some(s) { return s.clone() } }
     let n = f.encoding[code.to_u64()].clone()
     if n != "" {
+        // `a65` is a dingbat only in a dingbats font.
+        let named = numbered_name(n)
+        if named >= 32 && !f.name.contains("ingbat") { return char_text(named) }
         if names.text(n) is .Some(s) { return s.clone() }
-        // Names such as `g65` or `a65` carry the code itself in many subset fonts.
-        if f.program is .TrueType(_) { }
     }
     if f.program is .TrueType(t) {
         let g = f.gids[code.to_u64()]
         if g != 0 && n == "" {
-            for p in t.unicode_pairs() {
-                if p.1 == g && (p.0 < 0xF000 || p.0 > 0xF0FF) {
-                    let s: str = ""
-                    push_cp(mut s, p.0)
-                    return s
-                }
-            }
-            if code >= 32 && code < 127 {
-                let s: str = ""
-                push_cp(mut s, code)
-                return s
-            }
+            for p in t.unicode_pairs() { if p.1 == g && (p.0 < 0xF000 || p.0 > 0xF0FF) { return char_text(p.0) } }
         }
     }
-    ""
+    // Nothing says what the glyph means: the code itself is the best guess, as in PDFium.
+    if code >= 32 && code != 127 { char_text(code) } else { "" }
+}
+
+/// The number in names such as `g65`, `a65` or `C0065`, which stands for the code in many
+/// subset fonts; 0 if the name is not of that form.
+priv fn numbered_name(n: str) -> u32 {
+    let b: [u8] = n
+    let i: u64 = 0
+    while i < b.len() && i < 2 && (b[i] >= 'A' && b[i] <= 'Z' || b[i] >= 'a' && b[i] <= 'z') { i += 1 }
+    if i == 0 || i == b.len() || b.len() - i > 4 { return 0 }
+    let v: u32 = 0
+    for k in i..b.len() {
+        if b[k] < '0' || b[k] > '9' { return 0 }
+        v = v * 10 + (b[k] - '0').to_u32()
+    }
+    if v < 256 { v } else { 0 }
+}
+
+priv fn char_text(cp: u32) -> str {
+    let s: str = ""
+    push_cp(mut s, cp)
+    s
 }
 
 /// Glyph selection for simple fonts (9.6.6.4 for TrueType).
@@ -355,9 +367,8 @@ priv fn Doc.load_type0(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallback
     // Character collection, for Unicode when there's no ToUnicode map.
     let ordering: str = ""
     if d.get_dict(df, "CIDSystemInfo") is .Some(si) {
-        let reg = d.get_text(si, "Registry") ?? ""
         ordering = d.get_text(si, "Ordering") ?? ""
-        if reg == "Adobe" && ordering != "Identity" && ordering != "" {
+        if ordering != "Identity" && ordering != "" {
             f.cid_unicode = CMap.collection_unicode("Adobe-$ordering")
         }
     }
@@ -456,7 +467,9 @@ pub fn Font.decode(f: Font, s: [u8]) -> Vec<Char> {
         if !known { if f.cid_unicode is .Some(u) { if u.lookup(cid, 2) is .Some(cp) { push_cp(mut text, cp)
             known = true } } }
         let gid = f.cid_gid(cid, text)
-        if !known && !f.substitute { if f.gid_unicode.lookup(gid) is .Some(cp) { push_cp(mut text, cp) } }
+        if !known && !f.substitute { if f.gid_unicode.lookup(gid) is .Some(cp) { push_cp(mut text, cp)
+            known = true } }
+        if !known && code >= 32 && f.to_unicode is .None { text = char_text(code) }
         let w = f.cid_widths.lookup(cid) ?? f.default_width
         let origin: (f64, f64) = (0.0, 0.0)
         if f.vertical {

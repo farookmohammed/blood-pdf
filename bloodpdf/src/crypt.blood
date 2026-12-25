@@ -25,6 +25,10 @@ pub struct Crypt {
     pub key: Vec<u8>
     pub strings: Cipher
     pub streams: Cipher
+    /// Embedded file streams, which can have a filter of their own.
+    pub files: Cipher
+    /// Only the embedded files are encrypted, and the password for them wasn't given.
+    pub files_locked: bool
     pub p: i32
     pub encrypt_metadata: bool
     /// The document was opened with the owner password.
@@ -220,12 +224,15 @@ pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
     let o = str_bytes(d, enc, "O")
     let u = str_bytes(d, enc, "U")
     let c = Crypt {
-        v, r, key: [], strings: .Rc4, streams: .Rc4, p, encrypt_metadata: enc_meta, owner: false, dict: enc.clone()
+        v, r, key: [], strings: .Rc4, streams: .Rc4, files: .Rc4, files_locked: false, p, encrypt_metadata: enc_meta, owner: false, dict: enc.clone()
     }
     if v >= 4 {
         c.strings = cf_cipher(d, enc, "StrF")
         c.streams = cf_cipher(d, enc, "StmF")
+        c.files = if enc.has("EFF") { cf_cipher(d, enc, "EFF") } else { c.streams }
     }
+    // With the page content in the clear, a missing password only closes the attachments.
+    let only_files = c.strings is .None && c.streams is .None
     if v == 5 {
         if o.len() < 48 || u.len() < 48 { fail .Invalid("short /O or /U in the encryption dictionary") }
         let pw = std.bytes.of_str(password)
@@ -242,7 +249,10 @@ pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
         } else if same(hash_v5(pw, u.view_of()[32..40], [], r), u.view_of()[0..32]) {
             let k = hash_v5(pw, u.view_of()[40..48], [], r)
             c.key = aes_cbc_decrypt(k, zero, ue.view_of()[0..32])
-        } else { fail .WrongPassword }
+        } else {
+            if !only_files { fail .WrongPassword }
+            c.files_locked = true
+        }
         return c
     }
     if v < 1 || v > 5 || v == 3 { fail .Unsupported("encryption version $v") }
@@ -270,7 +280,11 @@ pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
         return c
     }
     let key2 = legacy_key(pw, o, p, id0, r, n, enc_meta)
-    if !check_user(key2, u, r, id0) { fail .WrongPassword }
+    if !check_user(key2, u, r, id0) {
+        if !only_files { fail .WrongPassword }
+        c.files_locked = true
+        return c
+    }
     c.key = move key2
     c
 }
@@ -347,7 +361,7 @@ pub fn make_crypt(o: EncryptOptions, id0: [u8], mut rng: Rng) -> Crypt fails { E
         m.set("Perms", .Str(aes_cbc_encrypt(key, zero, perms)))
         set_cf(mut m, "AESV3", 32, o.encrypt_metadata)
         return Crypt {
-            v: 5, r: 6, key, strings: .Aes256, streams: .Aes256, p, encrypt_metadata: o.encrypt_metadata, owner: true
+            v: 5, r: 6, key, strings: .Aes256, streams: .Aes256, files: .Aes256, files_locked: false, p, encrypt_metadata: o.encrypt_metadata, owner: true
             dict: m
         }
     }
@@ -373,7 +387,7 @@ pub fn make_crypt(o: EncryptOptions, id0: [u8], mut rng: Rng) -> Crypt fails { E
     if aes { set_cf(mut m, "AESV2", 16, o.encrypt_metadata) }
     let c: Cipher = if aes { .Aes128 } else { .Rc4 }
     let v: i64 = if aes { 4 } else if n == 5 { 1 } else { 2 }
-    Crypt { v, r, key, strings: c, streams: c, p, encrypt_metadata: o.encrypt_metadata || !aes, owner: true, dict: m }
+    Crypt { v, r, key, strings: c, streams: c, files: c, files_locked: false, p, encrypt_metadata: o.encrypt_metadata || !aes, owner: true, dict: m }
 }
 
 priv fn set_cf(mut m: Dict, cfm: str, len: i64, meta: bool) {
@@ -432,6 +446,7 @@ pub fn Crypt.apply(c: Crypt, id: Id, move o: Obj, encrypt: bool, mut rng: Rng) -
         .Stream(s) => {
             let how = c.streams
             let t: view str = match s.dict.get("Type") { .Some(x) => x.name_str(), .None => "" }
+            if t == "EmbeddedFile" { how = if c.files_locked { .None } else { c.files } }
             if t == "XRef" || (t == "Metadata" && !c.encrypt_metadata) { how = .None }
             if has_identity_crypt(s.dict) { how = .None }
             if t == "XRef" { return .Stream(s) }

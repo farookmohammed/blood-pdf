@@ -189,6 +189,9 @@ pub fn CMap.parse(d: [u8]) -> CMap {
                     if CMap.predefined(last.name_str()) is .Some(b) {
                         c.spaces = b.spaces.clone()
                         c.ranges = b.ranges.clone()
+                    } else if last.name_str().ends_with("-UCS2") {
+                        let n = last.name_str()
+                        if CMap.collection_unicode(n[0..n.len() - 5]) is .Some(b) { c.ranges = b.ranges.clone() }
                     }
                 } else if w == "def" {
                     if before.is_name("WMode") { c.vertical = (last.as_int() ?? 0) == 1 }

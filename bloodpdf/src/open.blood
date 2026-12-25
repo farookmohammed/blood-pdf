@@ -310,6 +310,12 @@ priv fn load_all(d: [u8], x: Xref, mut doc: Doc, password: str) fails { Error } 
                 if x.locs[enc_num] is .At(off) { doc.objs[enc_num] = load_one(d, off, x.locs) }
             }
         }
+        // It can point at others, such as the crypt filters.
+        for _ in 0..3 {
+            let more: Vec<u32> = []
+            if doc.get(doc.trailer, "Encrypt") is .Dict(m) { refs_in(doc, m, 0, mut more) }
+            for n in more { if x.locs[n.to_u64()] is .At(off) { doc.objs[n.to_u64()] = load_one(d, off, x.locs) } }
+        }
         let e: Dict = if doc.get(doc.trailer, "Encrypt") is .Dict(m) { m.clone() } else { Dict.new() }
         if e.len() > 0 { crypt = .Some(open_crypt(doc, e, password)?) }
     }
@@ -347,6 +353,15 @@ priv fn load_all(d: [u8], x: Xref, mut doc: Doc, password: str) fails { Error } 
         if enc_num > 0 && enc_num < doc.objs.len() { doc.objs[enc_num] = .Null }
     }
     for k in ["Prev", "XRefStm", "W", "Index", "Type", "Filter", "DecodeParms", "Length", "Encrypt"] { doc.trailer.remove(k) }
+}
+
+/// The unloaded objects that a dictionary refers to, directly or through loaded ones.
+priv fn refs_in(doc: Doc, m: Dict, depth: u64, mut out: Vec<u32>) {
+    if depth > 4 { return }
+    for v in m.vals {
+        if v is .Ref(n, _) { if n > 0 && n.to_u64() < doc.objs.len() { if doc.objs[n.to_u64()] is .Null { out.push(n) } } }
+        if doc.resolve(v) is .Dict(k) { if k.len() < 50 && out.len() < 100 && !k.has("Parent") { refs_in(doc, k, depth + 1, mut out) } }
+    }
 }
 
 priv fn load_one(d: [u8], off: u64, locs: [Loc]) -> Obj {
