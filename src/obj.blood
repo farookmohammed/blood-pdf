@@ -247,8 +247,8 @@ pub fn Doc.get2(d: Doc, m: Dict, key: str, short: str) -> view Obj {
 
 pub fn Doc.get_dict(d: Doc, m: Dict, key: str) -> Option<view Dict> { d.get(m, key).dict() }
 
-pub fn Doc.get_arr(d: Doc, m: Dict, key: str) -> Option<view Vec<Obj>> {
-    if d.get(m, key) is .Arr(xs) { .Some(xs) } else { .None }
+pub fn Doc.get_arr(d: Doc, m: Dict, key: str) -> Option<[Obj]> {
+    if d.get(m, key) is .Arr(xs) { .Some(xs.view_of()) } else { .None }
 }
 
 pub fn Doc.get_int(d: Doc, m: Dict, key: str, other: i64) -> i64 { d.get(m, key).as_int() ?? other }
