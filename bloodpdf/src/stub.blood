@@ -1,8 +1,2 @@
 namespace bloodpdf
-pub struct Jpeg { pub data: Vec<u8> }
-pub fn decode_jpeg(d: [u8], ct: i64) -> Jpeg fails { Error } { fail .Unsupported("jpeg ${d.len()} $ct") }
-pub fn decode_jpx(d: [u8]) -> Jpeg fails { Error } { fail .Unsupported("jpx ${d.len()}") }
-pub fn Jpeg.interleaved8(j: Jpeg) -> Vec<u8> { j.data.clone() }
-pub fn Jpeg.packed(j: Jpeg, inv: bool) -> Vec<u8> { if inv { j.data.clone() } else { [] } }
-pub fn Doc.decode_ccitt_stream(d: Doc, data: [u8], p: Dict, h: i64) -> Vec<u8> fails { Error } { fail .Unsupported("${d.objs.len()} ${data.len()} ${p.len()} $h") }
-pub fn Doc.decode_jbig2_stream(d: Doc, data: [u8], p: Dict) -> Jpeg fails { Error } { fail .Unsupported("${d.objs.len()} ${data.len()} ${p.len()}") }
+pub fn decode_jpx(d: [u8]) -> Raster fails { Error } { fail .Unsupported("jpx ${d.len()}") }

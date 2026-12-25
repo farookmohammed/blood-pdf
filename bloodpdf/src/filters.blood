@@ -93,7 +93,7 @@ pub fn Doc.decode(d: Doc, s: Stream) -> Vec<u8> fails { Error } {
         }
         _ => {
             let j = decode_jpx(r.data)?
-            j.interleaved8()
+            j.data
         }
     }
 }

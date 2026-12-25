@@ -13,6 +13,8 @@ const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as p
   overlay IN TOP OUT           draw TOP's pages over IN's
   encrypt IN OUT USER OWNER [rc4|aes128|aes256]
   decrypt IN OUT
+  images IN PREFIX             save every image as PREFIX-N.png
+  convert IN OUT               image to .png, .jpg, .ppm or .g4 (raw fax rows)
 "#
 
 priv struct Usage {}
@@ -42,6 +44,16 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
             let _ = first.import_pages(src, src.pages())
         }
         write(a[1], first, false)?
+        return
+    }
+    if cmd == "convert" && n >= 3 {
+        let r = bloodpdf.decode_image(std.sys.Fs.read(a[1])?)?
+        let out: Vec<u8> = []
+        if a[2].ends_with(".jpg") { out = bloodpdf.encode_jpeg(r, if n > 3 { std.num.parse_i64(a[3]) ?? 85 } else { 85 })? }
+        else if a[2].ends_with(".png") { out = bloodpdf.encode_png(r, 0.0) }
+        else if a[2].ends_with(".g4") { out = bloodpdf.fax_encode(r.threshold(128)) }
+        else { out = bloodpdf.encode_pnm(r) }
+        std.sys.Fs.write(a[2], out)?
         return
     }
     let d = read(a[1], pass)?
@@ -84,6 +96,26 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
         std.sys.Fs.write(a[2], d.save(bloodpdf.SaveOptions {
             encrypt: .Some(bloodpdf.EncryptOptions { user: a[3].clone(), owner: a[4].clone(), cipher: c, entropy: e })
         })?)?
+    } else if cmd == "images" && n == 3 {
+        let i: u64 = 0
+        let seen: Set<u32> = Set.new()
+        for p in d.pages() {
+            for id in d.page_images(p) {
+                if seen.contains(id.num) { continue }
+                seen.insert(id.num)
+                i += 1
+                if d.at(id) is .Stream(s) {
+                    let r = try d.load_image(s, d.page_resources(p))
+                    match r {
+                        .Ok(x) => {
+                            std.sys.Fs.write("${a[2]}-$i.png", bloodpdf.encode_png(x.to_raster(), 0.0))?
+                            say("${a[2]}-$i.png ${x.w}x${x.h}")?
+                        }
+                        .Err(e) => say("object ${id.num}: $e")?
+                    }
+                }
+            }
+        }
     } else if cmd == "decrypt" && n == 3 {
         d.remove_encryption()
         write(a[2], d, false)?
