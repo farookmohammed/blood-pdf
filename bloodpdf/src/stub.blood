@@ -1,2 +1,0 @@
-namespace bloodpdf
-pub fn decode_jpx(d: [u8]) -> Raster fails { Error } { fail .Unsupported("jpx ${d.len()}") }
