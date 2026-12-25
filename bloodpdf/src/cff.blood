@@ -295,6 +295,17 @@ pub fn Cff.parse_type1(src: [u8]) -> Cff fails { Error } {
     let priv_bytes = t1_decrypt(bin, 55665, 4)
     read_t1_private(priv_bytes, mut f)
     if f.chars.len() == 0 { fail .Invalid("Type 1 font without charstrings") }
+    // Glyph 0 stands for a missing glyph, wherever the file keeps .notdef.
+    if f.names[0] != ".notdef" {
+        let k = f.names.len()
+        for i in 0..k { if f.names[i] == ".notdef" { k = i } }
+        if k == f.names.len() {
+            f.names.push(".notdef")
+            f.chars.push((0, 0))
+        }
+        f.names.swap(0, k)
+        f.chars.swap(0, k)
+    }
     f
 }
 
@@ -366,7 +377,7 @@ priv fn read_t1_encoding(d: [u8], mut f: Cff) {
 }
 
 priv fn read_t1_private(d: [u8], mut f: Cff) {
-    let len_iv: u64 = 4
+    let len_iv: i64 = 4
     let at: u64 = 0
     let last: i64 = 0
     let before: i64 = 0
@@ -382,7 +393,7 @@ priv fn read_t1_private(d: [u8], mut f: Cff) {
             }
             .Value(.Name(n)) => {
                 nm = n.clone()
-                if n == "lenIV" { if next_token(d, mut at) is .Value(.Int(k)) { len_iv = std.num.max(k, 0).to_u64() } }
+                if n == "lenIV" { if next_token(d, mut at) is .Value(.Int(k)) { len_iv = k } }
                 if n == "CharStrings" { in_chars = true }
             }
             .Word(w) => {
@@ -391,7 +402,8 @@ priv fn read_t1_private(d: [u8], mut f: Cff) {
                     let n = std.num.max(last, 0).to_u64()
                     let s = at + 1
                     if s + n > d.len() { return }
-                    let code = t1_decrypt(d[s..s + n], 4330, len_iv)
+                    // A negative lenIV means the charstrings are not encrypted.
+                    let code = if len_iv < 0 { d[s..s + n].to_vec() } else { t1_decrypt(d[s..s + n], 4330, len_iv.to_u64()) }
                     let here: (u64, u64) = (f.data.len(), code.len())
                     f.data.push_bytes(code)
                     at = s + n

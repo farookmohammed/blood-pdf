@@ -74,6 +74,10 @@ pub fn Ttf.parse(move data: Vec<u8>) -> Ttf fails { Error } {
     let long = false
     let bbox = t.bbox
     if t.table("head") is .Some(h) {
+        // The magic number a few bytes off means that data was lost on the way.
+        if u32_at(t.data, h.at + 12) != 0x5F0F3CF5 {
+            for k in 8..16u64 { if u32_at(t.data, h.at + k) == 0x5F0F3CF5 { fail .Invalid("damaged TrueType font") } }
+        }
         units = fmax(u16_at(t.data, h.at + 18).to_f64(), 1.0)
         long = u16_at(t.data, h.at + 50) != 0
         bbox = Rect.new(i16_at(t.data, h.at + 36).to_f64(), i16_at(t.data, h.at + 38).to_f64(), i16_at(t.data, h.at + 40).to_f64(), i16_at(t.data, h.at + 42).to_f64())
@@ -241,6 +245,16 @@ pub fn Ttf.unicode_pairs(t: Ttf) -> Vec<(u32, u32)> {
 
 pub fn Ttf.glyph_named(t: Ttf, name: str) -> u32 {
     for i in 0..t.names.len() { if t.names[i] == name { return i.to_u32() } }
+    // Some producers name glyphs by index: g123, glyph123, index123.
+    let b: [u8] = name
+    for p in ["g", "glyph", "index"] {
+        if b.len() > p.len() && b.len() <= p.len() + 5 && name.starts_with(p) {
+            let n: u64 = 0
+            let ok = true
+            for c in b[p.len()..] { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } else { ok = false } }
+            if ok && n < t.glyphs { return n.to_u32() }
+        }
+    }
     0
 }
 

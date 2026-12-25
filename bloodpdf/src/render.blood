@@ -236,6 +236,15 @@ priv fn Renderer.soft(mut r: Renderer, d: Doc, mut it: Interp, n: u64) -> Mask {
             }
             if cs.components() == it.out.masks[n].backdrop.len() { back = cs.to_rgb(it.out.masks[n].backdrop) }
         }
+        // A mask that draws nothing at all is a producer's mistake; viewers ignore it.
+        let drawn = false
+        let body: Vec<u8> = d.decode(s) catch { _ => [] }
+        for op in parse_content(body) { if op.name != "q" && op.name != "Q" { drawn = true } }
+        if !drawn && it.out.masks[n].backdrop.len() == 0 {
+            for i in 0..out.a.len() { out.a[i] = 255 }
+            r.softs.insert(n, out.clone())
+            return out
+        }
         let l = r.sub_layer(d, mut it, s, ctm, r.page, .None, true)
         let look: Vec<u8> = []
         for i in 0..256u64 {
@@ -290,7 +299,10 @@ priv fn Renderer.open_group(mut r: Renderer, it: Interp, isolated: bool, knockou
         l.knockout = knockout
     }
     r.layers.push(l)
-    r.looks.push(look)
+    let own = look.clone()
+    // Transfer functions already applied to what is inside.
+    own.transfer = .None
+    r.looks.push(own)
 }
 
 priv fn Renderer.close_group(mut r: Renderer, d: Doc, mut it: Interp) {
@@ -319,8 +331,9 @@ priv fn Renderer.close_group(mut r: Renderer, d: Doc, mut it: Interp) {
 
 /// Paints a layer's pixels, clipped and masked as `look` says.
 priv fn Renderer.paint_layer(mut r: Renderer, d: Doc, mut it: Interp, move l: Layer, look: Look, alpha: f64) {
+    // In a knockout group only what was painted replaces the backdrop.
     let m = Mask.new(l.bx)
-    for i in 0..m.a.len() { m.a[i] = 255 }
+    for i in 0..m.a.len() { m.a[i] = if l.px[i * 4 + 3] > 0 { 255 } else { 0 } }
     r.composite(d, mut it, m, look, .Pixels(l), alpha)
 }
 
@@ -345,6 +358,9 @@ priv fn Renderer.composite(mut r: Renderer, d: Doc, mut it: Interp, m: Mask, loo
     let op = (fclamp(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u8()
     let solid: [u8; 3] = [0, 0, 0]
     if src is .Solid(c) { solid = [unit8(c.r), unit8(c.g), unit8(c.b)] }
+    let tr: Vec<Vec<u8>> = []
+    if look.transfer is .Some(n) { tr = it.out.transfers[n].clone() }
+    if tr.len() == 3 { for k in 0..3 { solid[k] = tr[k][solid[k].to_u64()] } }
     let lw = r.layers[top].bx.width()
     let (lx, ly) = (r.layers[top].bx.x0, r.layers[top].bx.y0)
     let mw = m.bx.width()
@@ -368,6 +384,7 @@ priv fn Renderer.composite(mut r: Renderer, d: Doc, mut it: Interp, m: Mask, loo
                 if x < p.bx.x0 || y < p.bx.y0 || x >= p.bx.x1 || y >= p.bx.y1 { continue }
                 let j = ((y - p.bx.y0).to_u64() * p.bx.width() + (x - p.bx.x0).to_u64()) * 4
                 c = [p.px[j], p.px[j + 1], p.px[j + 2]]
+                if tr.len() == 3 { c = [tr[0][c[0].to_u64()], tr[1][c[1].to_u64()], tr[2][c[2].to_u64()]] }
                 a = mul8(a, p.px[j + 3])
             }
             if plain {
@@ -611,21 +628,23 @@ priv fn Renderer.image(mut r: Renderer, d: Doc, mut it: Interp, o: Obj, res: Dic
         if turned { p = p.transpose() }
         // Image rows run down from the top of the unit square, which is at y = 1.
         let (fx, fy) = if turned { (m.c > 0.0, m.b < 0.0) } else { (m.a < 0.0, m.d > 0.0) }
-        let sx = Span { size: bx.width(), from: (vis.x0 - bx.x0).to_u64(), n: vis.width(), flip: fx }
-        let sy = Span { size: bx.height(), from: (vis.y0 - bx.y0).to_u64(), n: vis.height(), flip: fy }
+        let sx = Span { size: bx.width(), from: (vis.x0 - bx.x0).to_u64(), n: vis.width(), flip: fx, smooth: p.smooth }
+        let sy = Span { size: bx.height(), from: (vis.y0 - bx.y0).to_u64(), n: vis.height(), flip: fy, smooth: p.smooth }
         fill_layer(mut l, p, sx, sy)
     } else {
         // Shrink to about the final size first, then look each pixel up.
         let tw = fclamp(std.f64.ceil(std.f64.hypot(m.a, m.b)), 1.0, p.w.to_f64()).to_u64()
         let th = fclamp(std.f64.ceil(std.f64.hypot(m.c, m.d)), 1.0, p.h.to_f64()).to_u64()
+        let sharp = !p.smooth && tw == p.w && th == p.h
         let small = Layer.new(Box2 { x0: 0, y0: 0, x1: tw.to_i64(), y1: th.to_i64() })
-        fill_layer(mut small, p, Span { size: tw, from: 0, n: tw, flip: false }, Span { size: th, from: 0, n: th, flip: false })
+        fill_layer(mut small, p, Span { size: tw, from: 0, n: tw, flip: false, smooth: p.smooth }, Span { size: th, from: 0, n: th, flip: false, smooth: p.smooth })
         let .Some(inv) = m.invert() else { return }
         let i: u64 = 0
         for y in vis.y0..vis.y1 {
             for x in vis.x0..vis.x1 {
                 let (u, v) = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
-                small.pick(u * tw.to_f64() - 0.5, (1.0 - v) * th.to_f64() - 0.5, mut l.px, i)
+                let (a, b) = (u * tw.to_f64(), (1.0 - v) * th.to_f64())
+                if sharp { small.pick(std.f64.floor(a), std.f64.floor(b), mut l.px, i) } else { small.pick(a - 0.5, b - 0.5, mut l.px, i) }
                 i += 4
             }
         }
@@ -672,7 +691,7 @@ priv fn Layer.pick(l: Layer, x: f64, y: f64, mut out: Vec<u8>, at: u64) {
 }
 
 /// `n` pixels starting at `from` of an axis that shows the whole image in `size` pixels.
-priv struct Span { size: u64, from: u64, n: u64, flip: bool }
+priv struct Span { size: u64, from: u64, n: u64, flip: bool, smooth: bool }
 
 /// The source samples and weights of each target pixel: `(first, weights)`.
 priv fn Span.weights(s: Span, src: u64) -> Vec<(u64, Vec<f32>)> {
@@ -683,7 +702,12 @@ priv fn Span.weights(s: Span, src: u64) -> Vec<(u64, Vec<f32>)> {
         if s.flip { t = s.size - 1 - t }
         let ws: Vec<f32> = []
         if k <= 1.0 {
-            // Enlarging: between the two nearest samples.
+            // Enlarging: whole samples, or between the two nearest for /Interpolate.
+            if !s.smooth {
+                ws.push(1.0)
+                out.push((std.num.min(((t.to_f64() + 0.5) * k).to_u64(), src - 1), ws))
+                continue
+            }
             let c = (t.to_f64() + 0.5) * k - 0.5
             let a = std.f64.floor(c)
             let f = c - a

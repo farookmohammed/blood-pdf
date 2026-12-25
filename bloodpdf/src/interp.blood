@@ -21,6 +21,8 @@ pub struct Look {
     pub stroke_alpha: f64 = 1.0
     pub blend: Blend = .Normal
     pub mask: Option<u64> = .None
+    /// Index into `Drawing.transfers`.
+    pub transfer: Option<u64> = .None
     /// Index into `Drawing.clips`; 0 is unclipped.
     pub clip: u64 = 0
 }
@@ -79,6 +81,8 @@ pub struct Drawing {
     pub fonts: Vec<Font>
     pub clips: Vec<Clip>
     pub masks: Vec<SoftMask>
+    /// Transfer functions as 256-entry tables for red, green and blue.
+    pub transfers: Vec<Vec<Vec<u8>>>
     pub patterns: Vec<PatternUse>
 }
 
@@ -134,7 +138,7 @@ pub fn Interp.new(d: Doc, move fallbacks: Vec<Fallback>) -> Interp {
 }
 
 pub fn Drawing.new() -> Drawing {
-    Drawing { items: [], fonts: [], clips: [Clip { parent: 0, path: Path.new(), even_odd: false }], masks: [], patterns: [] }
+    Drawing { items: [], fonts: [], clips: [Clip { parent: 0, path: Path.new(), even_odd: false }], masks: [], transfers: [], patterns: [] }
 }
 
 /// Everything a page draws, in default user space. Annotations are not included.
@@ -172,6 +176,15 @@ pub fn Doc.hidden_layers(d: Doc) -> Set<u32> {
     if d.get_name(cfg, "BaseState") == "OFF" {
         if d.get_arr(oc, "OCGs") is .Some(xs) { for x in xs { if x is .Ref(n, _) { let _ = s.insert(n) } } }
         if d.get_arr(cfg, "ON") is .Some(xs) { for x in xs { if x is .Ref(n, _) { let _ = s.remove(n) } } }
+    }
+    // A layer meant for print only stays off the screen.
+    if d.get_arr(oc, "OCGs") is .Some(xs) {
+        for x in xs {
+            let .Some(g) = d.resolve(x).dict() else { continue }
+            let .Some(u) = d.get_dict(g, "Usage") else { continue }
+            let .Some(v) = d.get_dict(u, "View") else { continue }
+            if x is .Ref(n, _) { if d.get_name(v, "ViewState") == "OFF" { let _ = s.insert(n) } }
+        }
     }
     if d.get_arr(cfg, "OFF") is .Some(xs) { for x in xs { if x is .Ref(n, _) { let _ = s.insert(n) } } }
     s
@@ -521,6 +534,27 @@ priv fn Interp.ext_state(mut it: Interp, d: Doc, res: Dict, n: str) {
             } } }
         }
         _ => {}
+    }
+    let tk = if g.has("TR2") { "TR2" } else { "TR" }
+    if g.has(tk) {
+        it.st.look.transfer = .None
+        let fs: Vec<Obj> = []
+        match d.get(g, tk) {
+            .Name(_) | .Null => {}
+            .Arr(xs) => { for x in xs { fs.push(x.clone()) } }
+            _ => { for _ in 0..3 { fs.push(g.take_copy(tk)) } }
+        }
+        if fs.len() >= 3 {
+            let tables: Vec<Vec<u8>> = []
+            for i in 0..3u64 {
+                let t: Vec<u8> = []
+                let f = d.function(fs[i]) catch { _ => Function.Identity }
+                for k in 0..256u64 { t.push(unit8(nth(f.eval([k.to_f64() / 255.0]), 0))) }
+                tables.push(t)
+            }
+            it.out.transfers.push(tables)
+            it.st.look.transfer = .Some(it.out.transfers.len() - 1)
+        }
     }
     match d.get(g, "SMask") {
         .Name(_) => it.st.look.mask = .None

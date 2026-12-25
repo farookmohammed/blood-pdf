@@ -48,7 +48,9 @@ priv fn inline_image(d: [u8], mut at: u64) -> Stream {
         if t is .Word(w) { if w == "ID" { break } }
         if t is .Value(.Name(k)) {
             let v = parse_value(d, mut at, false) catch { _ => Obj.Null }
-            m.set(long_key(k), move v)
+            // When both spellings are present the abbreviated one wins.
+            let full = long_key(k)
+            if full != k || !m.has(full) { m.set(full, move v) }
         } else if at == back { at += 1 }
     }
     if at < d.len() && is_space(d[at]) { at += 1 }
