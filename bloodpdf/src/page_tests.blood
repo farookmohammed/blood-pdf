@@ -119,3 +119,52 @@ test "wrapped and justified text" {
     let tight = Canvas.new()
     assert tight.text_box(mut f, 10.0, Rect.new(0.0, 0.0, 100.0, 15.0), "one two three four five six seven", .Left, 1.2) != ""
 }
+
+test "merging keeps layers, links, bookmarks, labels, forms, files and structure" {
+    let make = [part("x")?, part("y")?]
+    let d = merge(make[0].clone(), [make[1].clone()])
+    let e = open(d.save(SaveOptions {})?)?
+    assert e.page_count() == 4
+    let l = e.layers()
+    assert l.len() == 2 && !l[1].visible
+    let (names, marks): (Vec<str>, Vec<u64>) = ([], [])
+    for f in e.fields() { names.push(f.name.clone()) }
+    assert names == ["f", "f_2"]
+    for b in e.outline() { if b.action is .Some(.GoTo(t)) { marks.push(t.page) } }
+    assert marks == [1u64, 3]
+    assert e.page_labels() == ["x1", "x2", "y1", "y2"]
+    assert e.attachments().len() == 2
+    // The link by name on the third page goes to the fourth.
+    let p = e.pages()
+    for a in e.annotations(p[2]) { if a.kind == "Link" { if a.action is .Some(.GoTo(t)) { assert t.page == 3 } else { assert false } } }
+    let s = e.structure()
+    let t = e.structure_text(s)
+    assert s.len() == 4 && t[1].trim() == "x" && t[3].trim() == "y"
+}
+
+priv fn part(tag: str) -> Doc fails { Error } {
+    let d = Doc.new()
+    let p = d.add_page(100.0, 100.0)
+    let _ = d.add_page(100.0, 100.0)
+    let f = d.standard_font("Helvetica")?
+    let c = Canvas.new()
+    let m = c.begin_tagged("P")
+    c.text(mut f, 12.0, 20.0, 50.0, tag)
+    c.end_marked()
+    if d.add_layer(tag, false) is .Some(l) {
+        c.begin_layer(l)
+        c.fill_rect(0.0, 0.0, 5.0, 5.0)
+        c.end_marked()
+    }
+    d.draw(p, c, false)
+    let top = d.add_struct(.None, "Document", p, [])
+    let _ = d.add_struct(top, "P", p, [m])
+    let _ = d.add_text_field(p, Rect.new(20.0, 10.0, 80.0, 25.0), "f", tag, FieldOptions.new())?
+    let _ = d.attach("a.txt", tag, "", "")
+    d.add_named_dest("next", Destination.to_page(1))
+    let link = d.add_annotation(p, "Link", Rect.new(0.0, 80.0, 20.0, 100.0))
+    d.set_at(link, "Dest", .Str(std.bytes.of_str("next")))
+    d.set_outline([Bookmark.new(tag, 0, 1)])
+    d.set_page_labels([PageLabels { start: 0, prefix: tag.clone() }])
+    d
+}

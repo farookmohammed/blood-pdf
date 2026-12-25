@@ -59,12 +59,9 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
     let cmd = a[0].clone()
     if cmd == "merge" {
         if n < 3 { fail Usage {} }
-        let first = read(a[2], pass)?
-        for i in 3..n {
-            let src = read(a[i], pass)?
-            let _ = first.import_pages(src, src.pages())
-        }
-        write(a[1], first, false)?
+        let rest: Vec<bloodpdf.Doc> = []
+        for i in 3..n { rest.push(read(a[i], pass)?) }
+        write(a[1], bloodpdf.merge(read(a[2], pass)?, rest), false)?
         return
     }
     if cmd == "convert" && n >= 3 {

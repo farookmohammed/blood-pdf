@@ -72,7 +72,7 @@ pub fn write_dict(mut out: Vec<u8>, m: Dict) {
     out.push_str(">>")
 }
 
-/// A number with up to 6 decimals, never in exponent form.
+/// A number with about 10 significant digits after rounding, never in exponent form.
 pub fn write_num(mut out: Vec<u8>, x: f64) {
     if !x.is_finite() {
         out.push('0')
@@ -84,10 +84,11 @@ pub fn write_num(mut out: Vec<u8>, x: f64) {
         out.push_i64(x.to_i64())
         return
     }
+    let unit: u64 = if a < 0.01 { 100_000_000_000_000 } else if a < 1.0 { 10_000_000_000 } else if a < 100.0 { 100_000_000 } else { 1_000_000 }
     let whole = std.f64.floor(a)
-    let frac = std.f64.round((a - whole) * 1_000_000.0).to_u64()
+    let frac = std.f64.round((a - whole) * unit.to_f64()).to_u64()
     let w = whole.to_u64()
-    if frac >= 1_000_000 {
+    if frac >= unit {
         w += 1
         frac = 0
     }
@@ -95,7 +96,7 @@ pub fn write_num(mut out: Vec<u8>, x: f64) {
     out.push_u64(w)
     if frac > 0 {
         out.push('.')
-        let div: u64 = 100_000
+        let div = unit / 10
         while frac > 0 {
             out.push((frac / div).to_u8() + '0')
             frac %= div
@@ -202,6 +203,8 @@ pub fn Doc.save(d: Doc, o: SaveOptions) -> Vec<u8> fails { Error } {
     let crypt: Option<Crypt> = d.crypt.clone()
     let rng = Rng.new(id1)
     if o.encrypt is .Some(e) {
+        // Attachments that couldn't be decrypted would end up encrypted twice.
+        if crypt is .Some(c) { if c.files_locked { fail .WrongPassword } }
         rng = Rng.new(e.entropy)
         crypt = .Some(make_crypt(e, id0, mut rng)?)
         let need: u8 = if e.cipher is .Aes256 { 7 } else if e.cipher is .Aes128 { 6 } else { 4 }

@@ -117,10 +117,11 @@ add("FX_DRAW", open(P("d.pdf"), "rb").read()); add("FX_DRAW_RGB", np.asarray(pyp
 # Signatures: a test key with a certificate, and files signed by pyHanko.
 ssl = lambda *a: run("openssl", *a)
 ssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", P("r.key"), "-out", P("r.crt"), "-subj", "/CN=Test RSA", "-days", "36500")
-ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", P("e.key"), "-out", P("e.crt"), "-subj", "/CN=Test EC", "-days", "36500")
+for k, curve in (("e", "prime256v1"), ("e3", "secp384r1"), ("e5", "secp521r1")):
+    ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:" + curve, "-nodes", "-keyout", P(k + ".key"), "-out", P(k + ".crt"), "-subj", "/CN=Test EC", "-days", "36500")
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.sign import signers
-for n, k, pss, h in (("RSA", "r", False, "sha256"), ("PSS", "r", True, "sha512"), ("EC", "e", False, "sha384")):
+for n, k, pss, h in (("RSA", "r", False, "sha256"), ("PSS", "r", True, "sha512"), ("EC", "e", False, "sha384"), ("EC384", "e3", False, "sha384"), ("EC521", "e5", False, "sha512")):
     s = signers.SimpleSigner.load(P(k + ".key"), P(k + ".crt"), prefer_pss=pss); o = io.BytesIO()
     signers.sign_pdf(IncrementalPdfFileWriter(io.BytesIO(r)), signers.PdfSignatureMetadata(field_name="Sig", md_algorithm=h, reason="Testing"), signer=s, output=o); add("FX_SIGNED_" + n, o.getvalue())
     if not pss: add("FX_PEM_" + n, open(P(k + ".key"), "rb").read() + open(P(k + ".crt"), "rb").read())

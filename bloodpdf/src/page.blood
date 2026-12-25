@@ -223,7 +223,10 @@ pub fn Doc.set_pages(mut d: Doc, pages: [Id]) {
 }
 
 /// Copies objects between documents, each one once.
-pub struct Importer { priv done: Map<u32, u32> }
+pub struct Importer {
+    /// Old to new object numbers; 0 for objects that stay behind.
+    done: Map<u32, u32>
+}
 
 pub fn Importer.new() -> Importer { Importer { done: Map.new() } }
 
@@ -275,9 +278,17 @@ priv fn has_id(xs: [Id], id: Id) -> bool {
 
 /// Copies pages from another document to the end of this one. Links to pages that don't
 /// come along lose their target instead of dragging the page in. Form fields whose widgets
-/// are on the copied pages are added to this document's form.
+/// are on the copied pages are added to this document's form, and layers to its layers.
 pub fn Doc.import_pages(mut d: Doc, src: Doc, pages: [Id]) -> Vec<Id> {
     let im = Importer.new()
+    let from = d.objs.len()
+    let out = d.import_with(src, pages, mut im)
+    // The structure tree stays behind, so the pages mustn't point into this document's.
+    d.shift_structure_keys(from, .None)
+    out
+}
+
+fn Doc.import_with(mut d: Doc, src: Doc, pages: [Id], mut im: Importer) -> Vec<Id> {
     // Everything in the page tree that isn't selected maps to null.
     for p in src.pages() { if !has_id(pages, p) { im.done.insert(p.num, 0) } }
     for p in pages {
@@ -316,6 +327,8 @@ pub fn Doc.import_pages(mut d: Doc, src: Doc, pages: [Id]) -> Vec<Id> {
     for p in out { all.push(p) }
     d.set_pages(all)
     d.adopt_fields(src, mut im, pages)
+    d.adopt_layers(src, im)
+    d.relink(src, im, out)
     out
 }
 
@@ -356,15 +369,28 @@ priv fn Doc.adopt_fields(mut d: Doc, src: Doc, mut im: Importer, pages: [Id]) {
     }
     let fields: Vec<Obj> = []
     if d.dict_at(f) is .Some(m) { if d.get_arr(m, "Fields") is .Some(xs) { for x in xs { fields.push(x.clone()) } } }
-    for r in move roots { fields.push(move r) }
+    for r in move roots {
+        d.rename_field(fields, r)
+        fields.push(move r)
+    }
     d.set_at(f, "Fields", .Arr(fields))
 }
 
-/// Joins documents in order. Outlines and named destinations of the first are kept.
-pub fn merge(move first: Doc, rest: [Doc]) -> Doc {
-    let out = move first
-    for s in rest { let _ = out.import_pages(s, s.pages()) }
-    out
+/// Gives a top-level field another name when one of `others` has it already, since fields
+/// of the same name share one value.
+priv fn Doc.rename_field(mut d: Doc, others: [Obj], f: Obj) {
+    let used: Vec<str> = []
+    for o in others { if d.resolve(o).dict() is .Some(m) { used.push(d.get_text(m, "T") ?? "") } }
+    let .Some(id) = f.as_ref() else { return }
+    let own: str = if d.dict_at(id) is .Some(m) { d.get_text(m, "T") ?? "" } else { "" }
+    if own == "" { return }
+    let next = own.clone()
+    let n: u64 = 2
+    while used.contains(next) {
+        next = "${own}_$n"
+        n += 1
+    }
+    if next != own { d.set_at(id, "T", text(next)) }
 }
 
 /// A new document with the given pages (from 0).

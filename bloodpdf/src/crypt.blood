@@ -29,6 +29,8 @@ pub struct Crypt {
     pub files: Cipher
     /// Only the embedded files are encrypted, and the password for them wasn't given.
     pub files_locked: bool
+    /// Every named crypt filter, for streams that ask for one with a `/Crypt` filter.
+    pub named: Vec<(str, Cipher)>
     pub p: i32
     pub encrypt_metadata: bool
     /// The document was opened with the owner password.
@@ -187,8 +189,9 @@ priv fn hash_v5(pw: [u8], salt: [u8], udata: [u8], r: i64) -> Vec<u8> {
     k
 }
 
-priv fn cf_cipher(d: Doc, enc: Dict, which: str) -> Cipher {
-    let n = d.get_name(enc, which)
+priv fn cf_cipher(d: Doc, enc: Dict, which: str) -> Cipher { cf_named(d, enc, d.get_name(enc, which)) }
+
+priv fn cf_named(d: Doc, enc: Dict, n: str) -> Cipher {
     if n == "" || n == "Identity" { return .None }
     if d.get_dict(enc, "CF") is .Some(cf) {
         if d.get_dict(cf, n) is .Some(f) {
@@ -224,11 +227,12 @@ pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
     let o = str_bytes(d, enc, "O")
     let u = str_bytes(d, enc, "U")
     let c = Crypt {
-        v, r, key: [], strings: .Rc4, streams: .Rc4, files: .Rc4, files_locked: false, p, encrypt_metadata: enc_meta, owner: false, dict: enc.clone()
+        v, r, key: [], strings: .Rc4, streams: .Rc4, files: .Rc4, files_locked: false, named: [], p, encrypt_metadata: enc_meta, owner: false, dict: resolved_dict(d, enc, 0)
     }
     if v >= 4 {
         c.strings = cf_cipher(d, enc, "StrF")
         c.streams = cf_cipher(d, enc, "StmF")
+        if d.get(enc, "CF") is .Dict(m) { for k in m.keys { c.named.push((k.clone(), cf_named(d, enc, k))) } }
         c.files = if enc.has("EFF") { cf_cipher(d, enc, "EFF") } else { c.streams }
     }
     // With the page content in the clear, a missing password only closes the attachments.
@@ -361,7 +365,7 @@ pub fn make_crypt(o: EncryptOptions, id0: [u8], mut rng: Rng) -> Crypt fails { E
         m.set("Perms", .Str(aes_cbc_encrypt(key, zero, perms)))
         set_cf(mut m, "AESV3", 32, o.encrypt_metadata)
         return Crypt {
-            v: 5, r: 6, key, strings: .Aes256, streams: .Aes256, files: .Aes256, files_locked: false, p, encrypt_metadata: o.encrypt_metadata, owner: true
+            v: 5, r: 6, key, strings: .Aes256, streams: .Aes256, files: .Aes256, files_locked: false, named: [], p, encrypt_metadata: o.encrypt_metadata, owner: true
             dict: m
         }
     }
@@ -387,7 +391,7 @@ pub fn make_crypt(o: EncryptOptions, id0: [u8], mut rng: Rng) -> Crypt fails { E
     if aes { set_cf(mut m, "AESV2", 16, o.encrypt_metadata) }
     let c: Cipher = if aes { .Aes128 } else { .Rc4 }
     let v: i64 = if aes { 4 } else if n == 5 { 1 } else { 2 }
-    Crypt { v, r, key, strings: c, streams: c, files: c, files_locked: false, p, encrypt_metadata: o.encrypt_metadata || !aes, owner: true, dict: m }
+    Crypt { v, r, key, strings: c, streams: c, files: c, files_locked: false, named: [], p, encrypt_metadata: o.encrypt_metadata || !aes, owner: true, dict: m }
 }
 
 priv fn set_cf(mut m: Dict, cfm: str, len: i64, meta: bool) {
@@ -448,24 +452,49 @@ pub fn Crypt.apply(c: Crypt, id: Id, move o: Obj, encrypt: bool, mut rng: Rng) -
             let t: view str = match s.dict.get("Type") { .Some(x) => x.name_str(), .None => "" }
             if t == "EmbeddedFile" { how = if c.files_locked { .None } else { c.files } }
             if t == "XRef" || (t == "Metadata" && !c.encrypt_metadata) { how = .None }
-            if has_identity_crypt(s.dict) { how = .None }
             if t == "XRef" { return .Stream(s) }
+            let dict = s.dict.clone()
+            if c.files_locked {} else if crypt_filter(s.dict) is .Some(n) {
+                // `/Identity` stays in the clear. Other filters belong to the old encryption, and
+                // version 4 introduced the filter, so it goes when it can't be written.
+                if n != "Identity" || (encrypt && c.v < 4) { drop_crypt_filter(mut dict) } else { how = .None }
+                if n != "Identity" && !encrypt { for x in c.named { if x.0 == n { how = x.1.clone() } } }
+            }
             let data = if encrypt { c.encrypt(id, how, s.data, mut rng) } else { c.decrypt(id, how, s.data) }
-            .Stream(Stream { dict: c.apply_dict(id, s.dict.clone(), encrypt, mut rng), data })
+            .Stream(Stream { dict: c.apply_dict(id, move dict, encrypt, mut rng), data })
         }
         other => other
     }
 }
 
-priv fn has_identity_crypt(m: Dict) -> bool {
-    match m.get("Filter") {
-        .Some(f) => match f {
-            .Name(n) => n == "Crypt"
-            .Arr(xs) => xs.len() > 0 && xs[0].is_name("Crypt")
-            _ => false
-        }
-        .None => false
+/// The crypt filter that a stream names with a leading `/Crypt` filter.
+priv fn crypt_filter(m: Dict) -> Option<str> {
+    let (first, parms): (Obj, Obj) = (m.take_copy("Filter"), m.take_copy("DecodeParms"))
+    if first is .Arr(xs) { first = if xs.len() > 0 { xs[0].clone() } else { .Null } }
+    if !first.is_name("Crypt") { return .None }
+    if parms is .Arr(xs) { parms = if xs.len() > 0 { xs[0].clone() } else { .Null } }
+    let n: str = if parms is .Dict(p) { p.take_copy("Name").name_str().to_owned() } else { "" }
+    .Some(if n == "" { "Identity" } else { n })
+}
+
+priv fn drop_crypt_filter(mut m: Dict) {
+    for k in ["Filter", "DecodeParms"] {
+        if m.take_copy(k) is .Arr(xs) {
+            let rest = xs.clone()
+            let _ = try rest.remove(0)
+            if rest.len() > 0 { m.set(k, .Arr(rest)) } else { m.remove(k) }
+        } else { m.remove(k) }
     }
+}
+
+/// A copy without indirect references, since the encryption dictionary is written on its own.
+priv fn resolved_dict(d: Doc, m: Dict, depth: u64) -> Dict {
+    let out = Dict.new()
+    for k in m.keys {
+        let v = d.get(m, k)
+        if v is .Dict(x) { if depth < 4 { out.set(k, .Dict(resolved_dict(d, x, depth + 1))) } } else { out.set(k, v.to_owned()) }
+    }
+    out
 }
 
 priv fn Crypt.apply_dict(c: Crypt, id: Id, move m: Dict, encrypt: bool, mut rng: Rng) -> Dict {

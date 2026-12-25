@@ -236,16 +236,21 @@ pub fn Doc.layers(d: Doc) -> Vec<LayerInfo> {
 
 /// Adds a layer; draw on it with `Canvas.begin_layer`.
 pub fn Doc.add_layer(mut d: Doc, title: str, visible: bool) -> Option<Id> {
-    let root = d.root()?
+    let _ = d.root()?
     let g = Dict.typed("OCG")
     g.set("Name", text(title))
     let id = d.add(.Dict(move g))
+    d.register_layer(id, visible)
+    .Some(id)
+}
+
+fn Doc.register_layer(mut d: Doc, id: Id, visible: bool) {
+    let .Some(root) = d.root() else { return }
     let oc = d.own_dict(root, "OCProperties", "")
     d.append_at(oc, "OCGs", id.obj())
     let cfg = d.own_dict(oc, "D", "")
     d.append_at(cfg, "Order", id.obj())
     d.set_layer_visible(id, visible)
-    .Some(id)
 }
 
 /// Turns a layer on or off in the default view.

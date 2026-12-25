@@ -69,7 +69,11 @@ priv fn Doc.dest_at(d: Doc, o: Obj, depth: u64) -> Option<Destination> {
 /// A destination as an array for `/Dest` or `/D`.
 pub fn Doc.dest_obj(d: Doc, t: Destination) -> Obj {
     let ps = d.pages()
-    let xs: Vec<Obj> = [if t.page < ps.len() { ps[t.page].obj() } else { Obj.Int(t.page.to_i64()) }, name(t.fit)]
+    dest_array(if t.page < ps.len() { ps[t.page].obj() } else { .Int(t.page.to_i64()) }, t)
+}
+
+fn dest_array(move page: Obj, t: Destination) -> Obj {
+    let xs: Vec<Obj> = [move page, name(t.fit)]
     for v in t.args { xs.push(if v.is_finite() { Obj.Real(v) } else { Obj.Null }) }
     .Arr(xs)
 }

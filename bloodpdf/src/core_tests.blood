@@ -184,3 +184,11 @@ test "hostile input fails cleanly" {
     let at: u64 = 0
     assert (try parse_value(deep, mut at, true)) is .Err(.Limit(_))
 }
+
+test "numbers keep their precision" {
+    for (x, want) in [(0.00048828125f64, "0.00048828125"), (-0.7071067814675859, "-0.7071067815"), (452.54833977952586, "452.54834"), (1.0, "1"), (-0.000000000000001, "0"), (0.1, "0.1"), (99.999999999, "100"), (1234567.25, "1234567.25")] {
+        let b: Vec<u8> = []
+        write_num(mut b, x)
+        assert std.text.from_utf8_lossy(b) == want
+    }
+}

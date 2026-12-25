@@ -174,3 +174,27 @@ test "tagged structure" {
     let t = e.structure_text(s)
     assert t[1].trim() == "Heading" && t[2].trim() == "Body words"
 }
+
+test "the readme example works" {
+    // Read
+    let d = open(form()?.save(SaveOptions {})?)?
+    let page = d.page(0)?
+    assert d.page_text(page, TextOptions {}).trim() == ""
+    let png = encode_png(d.render(page, RenderOptions { dpi: 150.0 })?, 150.0)
+
+    // Change
+    d.set_field("who.name", ["Ann"])?
+    d.set_rotation(page, 90)
+    let updated = d.save_incremental()?
+
+    // Create
+    let n = Doc.new()
+    let p = n.add_page(595.0, 842.0)
+    let f = n.standard_font("Helvetica")?
+    let c = Canvas.new()
+    c.text(mut f, 24.0, 72.0, 760.0, "Hello")
+    n.draw(p, c, false)
+    let file = n.save(SaveOptions {})?
+    assert png.len() > 1000 && updated.len() > 0
+    assert open(file)?.text(TextOptions {}).trim() == "Hello"
+}
