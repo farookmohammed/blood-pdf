@@ -1,0 +1,7 @@
+Package {
+    name: "bloodpdf_cli"
+    version: "0.1.0"
+    entry: "bloodpdf_cli.main"
+    caps: [.Env, .Fs, .Stdio, .Random]
+    deps: [Dep { name: "bloodpdf" }]
+}

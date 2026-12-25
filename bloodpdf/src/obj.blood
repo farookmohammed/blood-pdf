@@ -157,6 +157,22 @@ pub fn Dict.get(d: Dict, key: str) -> Option<view Obj> {
     .None
 }
 
+/// A direct number entry, or `other`.
+pub fn Dict.num_or(d: Dict, key: str, other: i64) -> i64 {
+    match d.get(key) {
+        .Some(v) => v.as_int() ?? other
+        .None => other
+    }
+}
+
+/// An owned copy of the entry as written, or `Null`.
+pub fn Dict.take_copy(d: Dict, key: str) -> Obj {
+    match d.get(key) {
+        .Some(v) => v.to_owned()
+        .None => .Null
+    }
+}
+
 pub fn Dict.set(mut d: Dict, key: str, move v: Obj) {
     if d.index_of(key) is .Some(i) {
         d.vals[i] = move v

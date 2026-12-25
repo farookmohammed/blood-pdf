@@ -1,0 +1,115 @@
+/// Command-line front end to the bloodpdf library.
+namespace bloodpdf_cli
+
+const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as pass=SECRET)
+  info IN                      version, pages, metadata
+  text IN                      text of every page, each ended by a form feed
+  sorttext IN                  the same, ordered by position
+  find IN WORDS                where WORDS occur
+  resave IN OUT [packed]       rewrite; packed uses object streams
+  merge OUT IN...              join documents
+  pages IN OUT LIST            keep pages such as 1-3,7,9-
+  nup IN OUT COLSxROWS         several pages per A4 sheet
+  overlay IN TOP OUT           draw TOP's pages over IN's
+  encrypt IN OUT USER OWNER [rc4|aes128|aes256]
+  decrypt IN OUT
+"#
+
+priv struct Usage {}
+
+priv fn read(path: str, pass: str) -> bloodpdf.Doc needs { std.sys.Fs } fails { std.sys.IoError, bloodpdf.Error } {
+    bloodpdf.open_with(std.sys.Fs.read(path)?, pass)?
+}
+
+priv fn write(path: str, d: bloodpdf.Doc, packed: bool) needs { std.sys.Fs } fails { std.sys.IoError, bloodpdf.Error } {
+    std.sys.Fs.write(path, d.save(bloodpdf.SaveOptions { object_streams: packed })?)?
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
+    let a: Vec<str> = []
+    let pass: str = ""
+    for x in all { if x.starts_with("pass=") { pass = x[5..].clone() } else { a.push(x.clone()) } }
+    if a.len() < 2 { fail Usage {} }
+    let n = a.len()
+    let cmd = a[0].clone()
+    if cmd == "merge" {
+        if n < 3 { fail Usage {} }
+        let first = read(a[2], pass)?
+        for i in 3..n {
+            let src = read(a[i], pass)?
+            let _ = first.import_pages(src, src.pages())
+        }
+        write(a[1], first, false)?
+        return
+    }
+    let d = read(a[1], pass)?
+    if cmd == "info" {
+        say("version ${d.version.0}.${d.version.1}")?
+        say("pages ${d.page_count()}")?
+        say("encrypted ${d.crypt is .Some(_)}")?
+        say("repaired ${d.repaired}")?
+        if d.get(d.trailer, "Info") is .Dict(m) {
+            for k in m.keys { if d.get_text(m, k) is .Some(v) { say("$k: $v")? } }
+        }
+        for p in d.pages() {
+            let (w, h) = d.page_size(p)
+            say("page object ${p.num}: $w x $h, rotated ${d.rotation(p)}")?
+        }
+    } else if cmd == "text" || cmd == "sorttext" {
+        std.sys.Stdio.write_out(d.text(bloodpdf.TextOptions { sort: cmd == "sorttext" }))?
+    } else if cmd == "find" && n == 3 {
+        let i: u64 = 1
+        for p in d.pages() {
+            for m in d.find_text(p, a[2], bloodpdf.SearchOptions {}) {
+                for r in m.rects { say("page $i: ${m.text} at ${r.x0} ${r.y0} ${r.x1} ${r.y1}")? }
+            }
+            i += 1
+        }
+    } else if cmd == "resave" && n >= 3 { write(a[2], d, n > 3)? }
+    else if cmd == "pages" && n == 4 { write(a[2], d.extract_pages(bloodpdf.parse_page_list(a[3], d.page_count())?)?, false)? }
+    else if cmd == "nup" && n == 4 {
+        let g = a[3].split("x")
+        if g.len() != 2 { fail Usage {} }
+        write(a[2], d.n_up(595.28, 841.89, std.num.parse_u64(g[0]) ?? 1, std.num.parse_u64(g[1]) ?? 1), false)?
+    } else if cmd == "overlay" && n == 4 {
+        let top = read(a[2], pass)?
+        d.overlay(top, false)
+        write(a[3], d, false)?
+    } else if cmd == "encrypt" && n >= 5 {
+        let how: str = if n > 5 { a[5].clone() } else { "aes256" }
+        let c: bloodpdf.Cipher = match how { "rc4" => .Rc4, "aes128" => .Aes128, _ => .Aes256 }
+        let e = std.sys.Random.bytes(32)?
+        std.sys.Fs.write(a[2], d.save(bloodpdf.SaveOptions {
+            encrypt: .Some(bloodpdf.EncryptOptions { user: a[3].clone(), owner: a[4].clone(), cipher: c, entropy: e })
+        })?)?
+    } else if cmd == "decrypt" && n == 3 {
+        d.remove_encryption()
+        write(a[2], d, false)?
+    } else { fail Usage {} }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    try {
+        run(std.os.args())?
+        0
+    } catch {
+        Usage { .. } => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("bloodpdf: $path: $kind")
+            1
+        }
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("bloodpdf: no random numbers available")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("bloodpdf: $e")
+            1
+        }
+    }
+}
