@@ -619,7 +619,7 @@ pub fn Doc.own_form(mut d: Doc) -> Option<Id> {
 }
 
 /// Adds an object to an array entry of a dictionary object.
-priv fn Doc.append_at(mut d: Doc, id: Id, key: str, move o: Obj) {
+fn Doc.append_at(mut d: Doc, id: Id, key: str, move o: Obj) {
     let xs: Vec<Obj> = []
     if d.dict_at(id) is .Some(m) { if d.get_arr(m, key) is .Some(old) { xs = old.to_vec() } }
     xs.push(move o)

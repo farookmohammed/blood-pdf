@@ -18,7 +18,7 @@ pub fn Doc.appearance(d: Doc, a: Dict, which: str) -> Option<Stream> {
 /// The annotation's own appearance, or a standard one when it has none.
 pub fn Doc.shown_appearance(d: Doc, a: Dict) -> Option<Stream> {
     if d.appearance(a, "N") is .Some(s) { return .Some(s) }
-    if d.get_dict(a, "AP") is .Some(ap) { if !(d.get(ap, "N") is .Null) { return .None } }
+    if d.get_dict(a, "AP") is .Some(ap) { if !(d.get(ap, "N") is .Null) && d.get_name(a, "Subtype") == "Widget" { return .None } }
     if d.get_name(a, "Subtype") == "Widget" { return d.widget_look(a, d.widget_value(a), "") }
     d.default_appearance(a)
 }

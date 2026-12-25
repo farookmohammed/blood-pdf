@@ -18,6 +18,8 @@ pub struct TextChar {
     pub font: str
     /// Painted invisibly, as OCR layers are.
     pub invisible: bool
+    /// The marked-content id around it, or -1; `structure` refers to these.
+    pub mcid: i64 = -1
 }
 
 pub struct TextWord { pub text: str, pub rect: Rect }
@@ -42,11 +44,18 @@ priv fn chars_of(d: Doc, page: Id, mut it: Interp) -> Vec<TextChar> {
     let out: Vec<TextChar> = []
     // Marked content with /ActualText replaces the characters inside it.
     let actual: Vec<Option<str>> = []
+    let marks: Vec<i64> = []
     let forms = Forms.load()
     for i in it.out.items {
         match i {
-            .MarkStart { actual_text, .. } => actual.push(actual_text.clone())
-            .MarkEnd => actual.truncate(std.num.max(actual.len(), 1) - 1)
+            .MarkStart { actual_text, mcid, .. } => {
+                actual.push(actual_text.clone())
+                marks.push(mcid ?? (if marks.len() > 0 { marks[marks.len() - 1] } else { -1 }))
+            }
+            .MarkEnd => {
+                actual.truncate(std.num.max(actual.len(), 1) - 1)
+                marks.truncate(std.num.max(marks.len(), 1) - 1)
+            }
             .Text { run, .. } => {
                 let f: view Font = it.out.fonts[run.font]
                 let asc = fclamp(f.ascent / 1000.0, 0.5, 1.1)
@@ -72,7 +81,7 @@ priv fn chars_of(d: Doc, page: Id, mut it: Interp) -> Vec<TextChar> {
                     out.push(TextChar {
                         text, rect: box.transform(m), x: m.e, y: m.f, width: w
                         angle: std.f64.atan2(if f.vertical { -m.d } else { m.b }, if f.vertical { -m.c } else { m.a }) * 180.0 / std.f64.PI
-                        size: std.f64.hypot(m.c, m.d), font: f.name.clone(), invisible: run.mode == 3
+                        size: std.f64.hypot(m.c, m.d), font: f.name.clone(), invisible: run.mode == 3, mcid: if marks.len() > 0 { marks[marks.len() - 1] } else { -1 }
                     })
                 }
             }

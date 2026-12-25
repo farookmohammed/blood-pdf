@@ -27,6 +27,12 @@ const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as p
   outline IN                   bookmarks
   annots IN                    annotations and links
   labels IN                    page labels
+  attachments IN [PREFIX]      attached files; saves them when given a prefix
+  attach IN OUT FILE [MIME]    attach a file
+  layers IN                    optional content layers
+  structure IN                 the structure tree with its text
+  setinfo IN OUT KEY=VALUE...  title, author and so on, also as XMP
+  xmp IN                       the XMP packet
   signatures IN                check digital signatures
   sign IN OUT KEY.pem [FIELD] [REASON]   sign with an RSA or EC key and its certificate
   convert IN OUT               image to .png, .jpg, .ppm or .g4 (raw fax rows)
