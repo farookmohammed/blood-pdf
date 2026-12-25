@@ -15,6 +15,18 @@ const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as p
   decrypt IN OUT
   render IN PREFIX [DPI] [LIST] draw pages as PREFIX-N.png
   images IN PREFIX             save every image as PREFIX-N.png
+  fromtext IN.txt OUT [FONT]   plain text to A4 pages, with an embedded font if given
+  fromimages OUT IMAGE...      one page per JPEG or PNG
+  demo OUT FONT IMAGE          a page that shows the drawing functions
+  formdemo OUT                 a form with every kind of field, annotations and bookmarks
+  fields IN                    form fields and their values
+  fill IN OUT NAME=VALUE...    fill in fields
+  importdata IN FDF OUT        fill in fields from FDF or XFDF
+  exportdata IN OUT.fdf|.xfdf  form values
+  flatten IN OUT               turn fields and annotations into page content
+  outline IN                   bookmarks
+  annots IN                    annotations and links
+  labels IN                    page labels
   convert IN OUT               image to .png, .jpg, .ppm or .g4 (raw fax rows)
 "#
 
@@ -55,6 +67,25 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
         else if a[2].ends_with(".g4") { out = bloodpdf.fax_encode(r.threshold(128)) }
         else { out = bloodpdf.encode_pnm(r) }
         std.sys.Fs.write(a[2], out)?
+        return
+    }
+    if cmd == "fromtext" && n >= 3 {
+        let font: Vec<u8> = if n > 3 { std.sys.Fs.read(a[3])? } else { [] }
+        write(a[2], text_to_pdf(std.text.from_utf8_lossy(std.sys.Fs.read(a[1])?), font)?, false)?
+        return
+    }
+    if cmd == "fromimages" && n >= 3 {
+        let files: Vec<Vec<u8>> = []
+        for i in 2..n { files.push(std.sys.Fs.read(a[i])?) }
+        write(a[1], images_to_pdf(files, 96.0)?, false)?
+        return
+    }
+    if cmd == "formdemo" {
+        write(a[1], form_demo()?, false)?
+        return
+    }
+    if cmd == "demo" && n == 4 {
+        write(a[1], demo(std.sys.Fs.read(a[2])?, std.sys.Fs.read(a[3])?)?, false)?
         return
     }
     let d = read(a[1], pass)?
@@ -127,7 +158,7 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
     } else if cmd == "decrypt" && n == 3 {
         d.remove_encryption()
         write(a[2], d, false)?
-    } else { fail Usage {} }
+    } else if !run_more(a, mut d)? { fail Usage {} }
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {

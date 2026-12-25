@@ -1,0 +1,121 @@
+/// Commands for forms, bookmarks and annotations.
+namespace bloodpdf_cli
+
+priv fn joined(xs: [str]) -> str {
+    let s: str = ""
+    for x in xs {
+        if s != "" { s.push(" | ") }
+        s.push(x)
+    }
+    s
+}
+
+priv fn describe(a: bloodpdf.Action) -> str {
+    match a {
+        .GoTo(t) => "page ${t.page + 1} ${t.fit}"
+        .Uri(u) => "uri $u"
+        .Remote(f, _) => "file $f"
+        .Launch(f) => "launch $f"
+        .Named(n) => "named $n"
+        .JavaScript(s) => "script of ${s.len()} bytes"
+        .Other(k) => "action $k"
+    }
+}
+
+/// True when `cmd` was one of these.
+priv fn run_more(a: [str], mut d: bloodpdf.Doc) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bloodpdf.Error, Usage } {
+    let cmd = a[0].clone()
+    let n = a.len()
+    if cmd == "fields" {
+        for f in d.fields() {
+            say("${f.name}\t${f.kind}\t${joined(f.value)}")?
+            if f.kind is .Checkbox | .Radio { say("  states: ${joined(f.states)}")? }
+            for o in f.options { say("  choice: ${o.0} = ${o.1}")? }
+        }
+    } else if cmd == "fill" && n >= 4 {
+        for i in 3..n {
+            let eq = a[i].split("=")
+            if eq.len() < 2 { fail Usage {} }
+            d.set_field(eq[0], [a[i][eq[0].len() + 1..].clone()])?
+        }
+        write(a[2], d, false)?
+    } else if cmd == "importdata" && n == 4 {
+        for x in d.import_form_data(std.sys.Fs.read(a[2])?)? { say("no field $x")? }
+        write(a[3], d, false)?
+    } else if cmd == "exportdata" && n == 3 {
+        std.sys.Fs.write(a[2], if a[2].ends_with(".xfdf") { d.export_xfdf() } else { d.export_fdf() })?
+    } else if cmd == "flatten" && n == 3 {
+        d.flatten_form()
+        for p in d.pages() { d.flatten_annotations(p, []) }
+        write(a[2], d, false)?
+    } else if cmd == "outline" {
+        for b in d.outline() {
+            let pad: str = ""
+            for _ in 0..b.level { pad.push("  ") }
+            say("$pad${b.title}\t${if b.action is .Some(x) { describe(x) } else { "" }}")?
+        }
+    } else if cmd == "annots" {
+        let i: u64 = 1
+        for p in d.pages() {
+            for x in d.annotations(p) {
+                say("page $i: ${x.kind} ${x.rect.x0} ${x.rect.y0} ${x.rect.x1} ${x.rect.y1} ${x.contents}\t${if x.action is .Some(t) { describe(t) } else { "" }}")?
+            }
+            i += 1
+        }
+    } else if cmd == "labels" { for l in d.page_labels() { say(l)? } }
+    else { return false }
+    true
+}
+
+/// A form with every kind of field, marked-up text, bookmarks and labels.
+priv fn form_demo() -> bloodpdf.Doc fails { bloodpdf.Error } {
+    let d = bloodpdf.Doc.new()
+    let p1 = d.add_page(400.0, 500.0)
+    let p2 = d.add_page(400.0, 500.0)
+    let c = bloodpdf.Canvas.new()
+    let f = d.standard_font("Times-Roman")?
+    c.text(mut f, 14.0, 40.0, 460.0, "Name")
+    c.text(mut f, 14.0, 40.0, 250.0, "This line has marked words in it.")
+    d.draw(p1, c, false)
+    let o = bloodpdf.FieldOptions.new()
+    let _ = d.add_text_field(p1, bloodpdf.Rect.new(100.0, 450.0, 300.0, 475.0), "person.name", "Zoë Müller", o)?
+    let m = bloodpdf.FieldOptions.new()
+    m.flags = bloodpdf.FIELD_MULTILINE
+    m.size = 10.0
+    m.background = [0.95, 0.95, 1.0]
+    let _ = d.add_text_field(p1, bloodpdf.Rect.new(100.0, 380.0, 300.0, 440.0), "person.notes", "Several words that have to wrap onto more than one line to fit.\nAnd a new line.", m)?
+    let k = bloodpdf.FieldOptions.new()
+    k.flags = bloodpdf.FIELD_COMB
+    k.max_len = .Some(8)
+    let _ = d.add_text_field(p1, bloodpdf.Rect.new(100.0, 350.0, 260.0, 370.0), "code", "AB12", k)?
+    let _ = d.add_checkbox(p1, bloodpdf.Rect.new(100.0, 325.0, 115.0, 340.0), "agree", true, o)?
+    let _ = d.add_radio_group(p1, "size", [("S", bloodpdf.Rect.new(140.0, 325.0, 155.0, 340.0)), ("M", bloodpdf.Rect.new(160.0, 325.0, 175.0, 340.0)), ("L", bloodpdf.Rect.new(180.0, 325.0, 195.0, 340.0))], "M", o)?
+    let _ = d.add_choice(p1, bloodpdf.Rect.new(100.0, 295.0, 220.0, 315.0), "country", [("fr", "France"), ("jp", "Japan")], ["jp"], true, o)?
+    let l = bloodpdf.FieldOptions.new()
+    l.flags = bloodpdf.FIELD_MULTI_SELECT
+    l.size = 9.0
+    let _ = d.add_choice(p1, bloodpdf.Rect.new(240.0, 285.0, 340.0, 345.0), "tools", [("a", "Awl"), ("h", "Hammer"), ("s", "Saw")], ["a", "s"], false, l)?
+    let g = bloodpdf.FieldOptions.new()
+    g.background = [0.8]
+    let b = d.add_button(p1, bloodpdf.Rect.new(100.0, 265.0, 160.0, 285.0), "go", "Send", g)?
+    d.set_at(b, "A", d.action_obj(.Uri("https://example.org/form")))
+    for w in [("marked", "Highlight"), ("words", "Underline"), ("line", "StrikeOut")] {
+        for hit in d.find_text(p1, w.0, bloodpdf.SearchOptions {}) { let _ = d.add_markup(p1, w.1, hit.rects, if w.1 == "Highlight" { [1.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }, "") }
+    }
+    let _ = d.add_note(p1, 350.0, 240.0, "Remember this", "Ann")
+    let _ = d.add_free_text(p1, bloodpdf.Rect.new(40.0, 200.0, 200.0, 235.0), "Free text over the page", 12.0)
+    let q = d.add_annotation(p1, "Line", bloodpdf.Rect.new(210.0, 195.0, 340.0, 235.0))
+    d.set_at(q, "L", bloodpdf.reals([220.0, 205.0, 330.0, 225.0]))
+    d.set_at(q, "LE", .Arr([bloodpdf.name("Circle"), bloodpdf.name("ClosedArrow")]))
+    d.set_at(q, "C", bloodpdf.reals([0.0, 0.0, 1.0]))
+    let _ = d.make_appearance(q)
+    let _ = d.add_page_link(p1, bloodpdf.Rect.new(40.0, 150.0, 140.0, 170.0), bloodpdf.Destination.at(1, 0.0, 500.0, 0.0))
+    let _ = d.add_uri_link(p1, bloodpdf.Rect.new(150.0, 150.0, 240.0, 170.0), "https://example.org/")
+    let _ = d.add_annotation(p2, "Stamp", bloodpdf.Rect.new(100.0, 300.0, 300.0, 360.0))
+    d.add_named_dest("second", bloodpdf.Destination.to_page(1))
+    let top = bloodpdf.Bookmark.new("First page", 0, 0)
+    top.bold = true
+    d.set_outline([top, bloodpdf.Bookmark.new("Détail", 1, 0), bloodpdf.Bookmark.new("Second page", 0, 1)])
+    d.set_page_labels([bloodpdf.PageLabels { start: 0, style: "r" }, bloodpdf.PageLabels { start: 1, prefix: "A-", first: 7 }])
+    d
+}

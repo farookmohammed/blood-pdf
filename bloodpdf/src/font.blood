@@ -559,3 +559,20 @@ pub fn Font.text_width(f: Font, s: str) -> f64 {
     for b in f.encode_simple(s) { w += f.widths[b.to_u64()] }
     w
 }
+
+/// Lets new text use a simple font that's already in the document.
+fn Font.writer(f: Font, id: Id) -> OutFont {
+    let codes: Map<u32, u32> = Map.new()
+    for c in 0..256u64 {
+        let n: u64 = 0
+        let cp: u32 = 0
+        for ch in f.texts[c].chars() {
+            n += 1
+            let v: u32 = ch
+            cp = v
+        }
+        if n == 1 && codes.lookup(cp) is .None && (f.widths[c] > 0.0 || f.encoding[c] != "") { codes.insert(cp, c.to_u32()) }
+    }
+    let up = if f.ascent > 0.0 { f.ascent } else { 750.0 }
+    simple_out_font(id, f.name, up, f.descent, up * 0.95, codes, f.widths.clone())
+}

@@ -504,3 +504,12 @@ priv fn find_root(mut d: Doc) {
     let id = d.add(.Dict(move c))
     d.trailer.set("Root", id.obj())
 }
+
+/// Reads an FDF file's objects. The result has no pages; the form data is `/Root /FDF`.
+fn open_fdf(data: [u8]) -> Doc fails { Error } {
+    if find_bytes(data, 0, "%FDF-") >= std.num.min(data.len(), 1024) { fail .Invalid("not an FDF file") }
+    let doc = blank((1, 7))
+    let fixed = rebuild(data)
+    load_all(data, fixed, mut doc, "")?
+    doc
+}

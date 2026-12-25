@@ -606,7 +606,8 @@ priv fn Renderer.text(mut r: Renderer, d: Doc, mut it: Interp, run: TextRun, ctm
 
 // Images.
 
-priv fn Renderer.image(mut r: Renderer, d: Doc, mut it: Interp, o: Obj, res: Dict, m: Matrix, look: Look) {
+priv fn Renderer.image(mut r: Renderer, d: Doc, mut it: Interp, o: Obj, res: Dict, m: Matrix, given: Look) {
+    let look = given.clone()
     let .Stream(s) = d.resolve(o) else { return }
     let clip = r.clip(it, look.clip).bx
     let whole = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }.transform(m)
@@ -657,6 +658,8 @@ priv fn Renderer.image(mut r: Renderer, d: Doc, mut it: Interp, o: Obj, res: Dic
         r.paint(d, mut it, k, look, look.fill, look.fill_alpha)
         return
     }
+    // An image's own mask replaces the current soft mask (11.6.5.3).
+    if p.alpha.len() > 0 { look.mask = .None }
     if cover is .Some(c) { r.composite(d, mut it, c, look, .Pixels(l), look.fill_alpha) } else { r.paint_layer(d, mut it, l, look, look.fill_alpha) }
 }
 

@@ -1,0 +1,114 @@
+/// Commands that make new documents.
+namespace bloodpdf_cli
+
+const MARGIN: f64 = 56.0
+
+/// Plain text to A4 pages.
+priv fn text_to_pdf(s: str, font: Vec<u8>) -> bloodpdf.Doc fails { bloodpdf.Error } {
+    let d = bloodpdf.Doc.new()
+    let f = if font.len() > 0 { d.embed_font(font)? } else { d.standard_font("Helvetica")? }
+    let rest = s.replace("\r", "").replace("\t", "    ")
+    while true {
+        let page = d.add_page(595.28, 841.89)
+        let c = bloodpdf.Canvas.new()
+        let left = c.text_box(mut f, 11.0, bloodpdf.Rect.new(MARGIN, MARGIN, 595.28 - MARGIN, 841.89 - MARGIN), rest, .Left, 1.3)
+        d.draw(page, c, false)
+        if left == "" || left == rest { break }
+        rest = left
+    }
+    d.finish_font(f)?
+    d
+}
+
+/// One page per image, at `dpi`.
+priv fn images_to_pdf(files: Vec<Vec<u8>>, dpi: f64) -> bloodpdf.Doc fails { bloodpdf.Error } {
+    let d = bloodpdf.Doc.new()
+    for x in files {
+        let id = d.add_image(x)?
+        let (w, h): (i64, i64) = (1, 1)
+        if d.dict_at(id) is .Some(m) {
+            w = m.num_or("Width", 1)
+            h = m.num_or("Height", 1)
+        }
+        let pw = w.to_f64() * 72.0 / dpi
+        let ph = h.to_f64() * 72.0 / dpi
+        let page = d.add_page(pw, ph)
+        let c = bloodpdf.Canvas.new()
+        c.image(id, 0.0, 0.0, pw, ph)
+        d.draw(page, c, false)
+    }
+    d
+}
+
+/// A page that uses most of the drawing API.
+priv fn demo(font: Vec<u8>, picture: Vec<u8>) -> bloodpdf.Doc fails { bloodpdf.Error } {
+    let d = bloodpdf.Doc.new()
+    let page = d.add_page(595.28, 841.89)
+    let c = bloodpdf.Canvas.new()
+    let bold = d.standard_font("Helvetica-Bold")?
+    let body = d.embed_font(font)?
+    c.fill_color(.Rgb(0.1, 0.2, 0.5))
+    c.text(mut bold, 24.0, MARGIN, 770.0, "Drawn by bloodpdf")
+    c.fill_color(.Gray(0.0))
+    let p = "This paragraph is set in an embedded font, wrapped to the column and justified. It mixes scripts too: Ελληνικά, Русский, žluťoučký kůň, naïve café, and a price of €25.\nA second paragraph starts here."
+    let _ = c.text_box(mut body, 12.0, bloodpdf.Rect.new(MARGIN, 640.0, 540.0, 750.0), p, .Justify, 1.35)
+    c.text(mut body, 12.0, 400.0, 620.0, "right?")
+
+    let g = d.add_gradient([56.0, 0.0, 256.0, 0.0], [(0.0, 1.0, 0.0, 0.0), (0.5, 1.0, 1.0, 0.0), (1.0, 0.0, 0.0, 1.0)])?
+    c.fill_color(.Pattern(d.shading_pattern(g, bloodpdf.Matrix {})))
+    c.fill_rect(56.0, 520.0, 200.0, 80.0)
+    let r = d.add_gradient([380.0, 560.0, 0.0, 380.0, 560.0, 40.0], [(0.0, 1.0, 1.0, 1.0), (1.0, 0.0, 0.5, 0.0)])?
+    let round = bloodpdf.Path.new()
+    round.ellipse(bloodpdf.Rect.new(340.0, 520.0, 420.0, 600.0))
+    c.save()
+    c.clip(round, false)
+    c.shading(r)
+    c.restore()
+
+    let tile = bloodpdf.Canvas.new()
+    tile.fill_color(.Rgb(0.9, 0.4, 0.1))
+    tile.fill_rect(0.0, 0.0, 5.0, 5.0)
+    tile.fill_rect(5.0, 5.0, 5.0, 5.0)
+    let t = d.add_tiling(tile, bloodpdf.Rect.new(0.0, 0.0, 10.0, 10.0), 10.0, 10.0, bloodpdf.Matrix {})
+    c.fill_color(.Pattern(t))
+    c.stroke_color(.Gray(0.0))
+    c.line_width(2.0)
+    let star = bloodpdf.Path.new()
+    for i in 0..5u64 {
+        let a = (90.0 + 144.0 * i.to_f64()) * 3.14159265 / 180.0
+        let (x, y) = (490.0 + 45.0 * std.f64.cos(a), 555.0 + 45.0 * std.f64.sin(a))
+        if i == 0 { star.move_to(x, y) } else { star.line_to(x, y) }
+    }
+    star.close()
+    c.fill_and_stroke(star)
+
+    c.fill_color(.In(d.spot_color("Signal Orange", [0.0, 0.6, 1.0, 0.0]), [0.8]))
+    c.fill_rect(56.0, 420.0, 80.0, 80.0)
+    c.save()
+    c.state(d.add_opacity(0.5, 1.0, "Multiply"))
+    c.fill_color(.Cmyk(1.0, 0.0, 0.0, 0.0))
+    c.fill_rect(100.0, 400.0, 80.0, 80.0)
+    c.restore()
+    c.dash([6.0, 3.0], 0.0)
+    c.line(56.0, 390.0, 540.0, 390.0)
+    c.dash([], 0.0)
+
+    let img = d.add_image(picture)?
+    c.image(img, 220.0, 400.0, 120.0, 100.0)
+    // The same picture faded out by a soft mask.
+    let ramp = d.add_gradient([360.0, 0.0, 480.0, 0.0], [(0.0, 1.0, 1.0, 1.0), (1.0, 0.0, 0.0, 0.0)])?
+    let shade = bloodpdf.Canvas.new()
+    shade.shading(ramp)
+    let form = d.add_form(shade, bloodpdf.Rect.new(360.0, 400.0, 480.0, 500.0), true)
+    c.save()
+    c.state(d.add_soft_mask(form, false))
+    c.image(img, 360.0, 400.0, 120.0, 100.0)
+    c.restore()
+
+    c.fill_color(.Rgb(0.6, 0.0, 0.0))
+    c.text_at(mut body, 20.0, bloodpdf.Matrix.rotate(20.0).then(bloodpdf.Matrix.translate(80.0, 300.0)), "Rotated text", 0)
+    c.text_at(mut bold, 40.0, bloodpdf.Matrix.translate(250.0, 310.0), "Outline", 1)
+    d.finish_font(body)?
+    d.draw(page, c, false)
+    d
+}
