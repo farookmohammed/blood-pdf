@@ -134,3 +134,11 @@ blood("encodings.blood", "Encoding vectors and glyph orders, space-separated; `-
  ("ENC_STANDARD", j(StandardEncoding)), ("ENC_WINANSI", j(win)), ("ENC_MACROMAN", j(mr)), ("ENC_MACEXPERT", j(me)),
  ("CFF_STRINGS", j(cffStandardStrings)), ("CFF_EXPERT", j(cffIExpertStrings)), ("CFF_EXPERT_SUBSET", j(cffExpertSubsetStrings)),
  ("MAC_GLYPHS", j(standardGlyphOrder))])
+
+# Presentation forms: Latin ligatures, Hebrew and Arabic, as `form letter...` in hex
+import unicodedata
+fs = []
+for c in list(range(0xFB00, 0xFE00)) + list(range(0xFE70, 0xFEFF)):
+    if unicodedata.decomposition(chr(c)):
+        fs.append("%X %s" % (c, " ".join("%X" % ord(x) for x in unicodedata.normalize("NFKC", chr(c)) if x != " ")))
+blood("forms.blood", "Unicode presentation forms (Latin ligatures, Hebrew, Arabic) and what they stand for.", [("PRESENTATION_FORMS", b64("\n".join(fs).encode()))])

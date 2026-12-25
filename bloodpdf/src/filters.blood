@@ -235,7 +235,7 @@ priv fn inflate_lenient(d: [u8], max: u64) -> Vec<u8> {
             let dh = huff_new(dist)
             while true {
                 let s = huff_get(d, mut b, lh) ?? 999
-                if s == 999 { return out }
+                if s == 999 || b.over || out.len() >= max { return out }
                 if s < 256 { out.push(s.to_u8()) } else if s == 256 { break } else {
                     if s > 285 { return out }
                     let len = std.compress.deflate.LENGTH_BASE[s - 257].to_u64() + lsb(d, mut b, std.compress.deflate.LENGTH_EXTRA[s - 257].to_u64())
