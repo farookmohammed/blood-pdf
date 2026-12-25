@@ -119,3 +119,23 @@ priv fn form_demo() -> bloodpdf.Doc fails { bloodpdf.Error } {
     d.set_page_labels([bloodpdf.PageLabels { start: 0, style: "r" }, bloodpdf.PageLabels { start: 1, prefix: "A-", first: 7 }])
     d
 }
+
+priv fn yes(b: bool) -> str { if b { "yes" } else { "no" } }
+
+priv fn show_signatures(d: bloodpdf.Doc) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for s in d.signatures() {
+        let c = s.check(d.original)
+        say("${s.field}: ${s.sub_filter}, ${s.name} ${s.reason} ${s.date}")?
+        say("  data intact ${yes(c.intact)}, key matches ${yes(c.genuine)}, covers whole file ${yes(c.covers_file)}, digest ${c.digest}, time ${c.time}")?
+        if c.signer is .Some(x) { say("  signer ${x.subject}, issued by ${x.issuer}, valid ${x.not_before} to ${x.not_after}, chain ${c.chain}")? }
+        if c.problem != "" { say("  problem: ${c.problem}")? }
+    }
+}
+
+priv fn sign_file(a: [str], mut d: bloodpdf.Doc) needs { std.sys.Fs } fails { std.sys.IoError, bloodpdf.Error, Usage } {
+    if a.len() < 4 { fail Usage {} }
+    let k = bloodpdf.Signer.from_pem(std.sys.Fs.read(a[3])?)?
+    let field: str = if a.len() > 4 { a[4].clone() } else { "Signature1" }
+    let o = bloodpdf.SignInfo { name: k.certs[0].subject.clone(), reason: if a.len() > 5 { a[5].clone() } else { "" } }
+    std.sys.Fs.write(a[2], d.sign(field, k, o)?)?
+}

@@ -27,6 +27,8 @@ const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as p
   outline IN                   bookmarks
   annots IN                    annotations and links
   labels IN                    page labels
+  signatures IN                check digital signatures
+  sign IN OUT KEY.pem [FIELD] [REASON]   sign with an RSA or EC key and its certificate
   convert IN OUT               image to .png, .jpg, .ppm or .g4 (raw fax rows)
 "#
 
@@ -158,7 +160,9 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
     } else if cmd == "decrypt" && n == 3 {
         d.remove_encryption()
         write(a[2], d, false)?
-    } else if !run_more(a, mut d)? { fail Usage {} }
+    } else if cmd == "signatures" { show_signatures(d)? }
+    else if cmd == "sign" { sign_file(a, mut d)? }
+    else if !run_more(a, mut d)? { fail Usage {} }
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
