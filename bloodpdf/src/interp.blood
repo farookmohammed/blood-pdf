@@ -227,7 +227,7 @@ priv fn Interp.visible(it: Interp) -> bool {
 
 priv fn Interp.emit(mut it: Interp, move i: Item) { if it.visible() { it.out.items.push(move i) } }
 
-priv fn Interp.add_clip(mut it: Interp, move path: Path, even_odd: bool) {
+fn Interp.add_clip(mut it: Interp, move path: Path, even_odd: bool) {
     it.out.clips.push(Clip { parent: it.st.look.clip, path, even_odd })
     it.st.look.clip = it.out.clips.len() - 1
 }

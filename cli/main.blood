@@ -13,6 +13,7 @@ const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as p
   overlay IN TOP OUT           draw TOP's pages over IN's
   encrypt IN OUT USER OWNER [rc4|aes128|aes256]
   decrypt IN OUT
+  render IN PREFIX [DPI] [LIST] draw pages as PREFIX-N.png
   images IN PREFIX             save every image as PREFIX-N.png
   convert IN OUT               image to .png, .jpg, .ppm or .g4 (raw fax rows)
 "#
@@ -96,6 +97,13 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
         std.sys.Fs.write(a[2], d.save(bloodpdf.SaveOptions {
             encrypt: .Some(bloodpdf.EncryptOptions { user: a[3].clone(), owner: a[4].clone(), cipher: c, entropy: e })
         })?)?
+    } else if cmd == "render" && n >= 3 {
+        let dpi = if n > 3 { std.num.parse_f64(a[3]) ?? 72.0 } else { 72.0 }
+        let ps = d.pages()
+        for i in bloodpdf.parse_page_list(if n > 4 { a[4] } else { "1-" }, ps.len())? {
+            let r = d.render(ps[i], bloodpdf.RenderOptions { dpi })?
+            std.sys.Fs.write("${a[2]}-${i + 1}.png", bloodpdf.encode_png(r, dpi))?
+        }
     } else if cmd == "images" && n == 3 {
         let i: u64 = 0
         let seen: Set<u32> = Set.new()
