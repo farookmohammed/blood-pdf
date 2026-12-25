@@ -940,3 +940,12 @@ pub fn decode_jpx(d: [u8]) -> Raster fails { Error } {
     if alpha is .Some(a) { out.alpha = ch[a].clone() }
     out
 }
+
+/// Bits per sample of the first component, or 0 when this isn't JPEG 2000 data.
+fn jpx_bits(d: [u8]) -> u64 {
+    let boxed = d.len() > 12 && d[0] == 0 && d[4] == 'j' && d[5] == 'P'
+    let raw = d.len() > 4 && d[0] == 0xFF && d[1] == 0x4F
+    if !boxed && !raw { return 0 }
+    for i in 0..d.len() - 4 { if d[i] == 0xFF && d[i + 1] == 0x4F && d[i + 2] == 0xFF && d[i + 3] == 0x51 { return if i + 42 < d.len() { (d[i + 42] & 127).to_u64() + 1 } else { 0 } } }
+    0
+}

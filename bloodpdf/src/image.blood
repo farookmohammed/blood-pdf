@@ -87,6 +87,11 @@ priv fn Doc.load_image_at(d: Doc, s: Stream, res: Dict, depth: u64) -> Picture f
     let fits = false
     if space is .Some(c) { if c.components() == x.n { fits = true } }
     if fits { if move space is .Some(c) { cs = move c } } else { cs = if x.n == 1 { .Gray } else if x.n == 4 { .Cmyk } else { .Rgb } }
+    if cs is .Indexed { .. } {
+        // The decoder spreads shallow samples over 0..255; palette indices need the plain ones.
+        let bpc = jpx_bits(s.data)
+        if bpc > 0 && bpc < 8 { for i in 0..x.data.len() { x.data[i] = ((x.data[i].to_u64() * ((1 << bpc) - 1) + 127) / 255).to_u8() } }
+    }
     let pic = Picture { w: x.w, h: x.h, rgb: convert_samples(x, cs, decode), alpha: [], stencil: false, smooth }
     if depth > 0 { return pic }
     if d.get(m, "SMask") is .Stream(k) {
