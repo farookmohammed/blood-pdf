@@ -28,7 +28,7 @@ let updated = d.save_incremental()?                 // or d.save(bloodpdf.SaveOp
 
 // Check for PDF/A
 let report = bloodpdf.check_pdfa(bytes, .Some(.A2b))?  // .None takes the level the file names
-if !report.conforms() { for p in report.problems { /* p.rule, p.place, p.message */ } }
+if !report.conforms() { for p in report.problems { log(p.rule, p.place, p.message) } }
 
 // Create
 let n = bloodpdf.Doc.new()

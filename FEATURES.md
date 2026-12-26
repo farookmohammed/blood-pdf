@@ -69,7 +69,7 @@ counts as the same only if both find exactly the same set of broken rules.
 
 | Files | Same |
 | --- | --- |
-| veraPDF corpus, with the Isartor and TWG suites (2,454) | 2,442 |
+| veraPDF corpus, with the Isartor and TWG suites, the 2,452 that veraPDF can read | 2,440 |
 | pdf.js test files as PDF/A-1a, the 1,030 that veraPDF can read | 899 |
 | The same as PDF/A-2a, the 1,077 that veraPDF can read | 951 |
 | The same as PDF/A-4, the 1,077 that veraPDF can read | 994 |
