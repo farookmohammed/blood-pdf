@@ -13,8 +13,11 @@ package asks for no capabilities: it works on bytes and never touches files or t
 
 ## Use
 
-Tested with Blood 0.0.22. Put the `bloodpdf` directory in your workspace and add
-`deps: [Dep { name: "bloodpdf" }]` to your `package.blood`.
+Tested with Blood 0.0.22. In your package's folder, run:
+
+```
+blood pkg add github:farookmohammed/blood-pdf@v0.1.0 --path bloodpdf
+```
 
 ```blood
 // Read
@@ -85,8 +88,9 @@ request, then builds the command line and tries it on a few files.
 ## Releases
 
 Set the same `version` in `bloodpdf/package.blood` and `cli/package.blood`, then push a tag that
-matches it, such as `v0.1.0`. If every build passes, the workflow publishes a GitHub release with
-the command line for each platform, the source and checksums.
+matches it, such as `v0.1.0`, or publish a release with that tag on GitHub's release page. If every
+build passes, the workflow adds the command line for each platform, the source and checksums to the
+release, and creates the release first if there is none.
 
 ## Layout
 

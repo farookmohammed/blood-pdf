@@ -122,5 +122,11 @@ jobs:
           git archive --format=tar.gz --prefix="$name/" -o "dist/$name.tar.gz" HEAD
           cd dist
           sha256sum -- *.tar.gz > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "bloodpdf ${GITHUB_REF_NAME#v}" --generate-notes -- *.tar.gz SHA256SUMS.txt
+          # A release made on GitHub's release page creates the tag, so it is already there.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+              -- *.tar.gz SHA256SUMS.txt
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "bloodpdf ${GITHUB_REF_NAME#v}" --generate-notes -- *.tar.gz SHA256SUMS.txt
+          fi
