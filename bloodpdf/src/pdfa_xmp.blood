@@ -408,6 +408,7 @@ priv fn error_text(e: Error) -> str {
         .Syntax { what, at } => "$what at byte $at"
         .Invalid(s) | .Unsupported(s) | .Limit(s) => s.clone()
         .WrongPassword => "wrong password"
+        .NotRecipient(_) => "encrypted to other certificates"
     }
 }
 

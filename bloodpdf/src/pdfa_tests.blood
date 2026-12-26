@@ -95,3 +95,8 @@ test "pdf/a: a change by the library is noticed, and a harmless one isn't" {
 test "pdf/a: bytes that aren't a PDF are an error" {
     assert (try check_pdfa([1, 2, 3], .None)).is_err()
 }
+
+test "pdf/a: a file encrypted to certificates breaks the rule against encryption" {
+    let r = check_pdfa(unpack_data(FX_CERT_HANKO), .Some(.A1b))?
+    assert r.rules() == ["6.1.3-2"]
+}

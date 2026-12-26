@@ -1,7 +1,8 @@
 /// Command-line front end to the bloodpdf library.
 namespace bloodpdf_cli
 
-const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as pass=SECRET)
+const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as pass=SECRET; for files encrypted
+to a certificate, key=FILE.pem with the private key and certificate, or key= twice)
   info IN                      version, pages, metadata
   text IN                      text of every page, each ended by a form feed
   sorttext IN                  the same, ordered by position
@@ -12,6 +13,7 @@ const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as p
   nup IN OUT COLSxROWS         several pages per A4 sheet
   overlay IN TOP OUT           draw TOP's pages over IN's
   encrypt IN OUT USER OWNER [rc4|aes128|aes256]
+  encryptto IN OUT CERT... [rc4|aes128|aes256]   encrypt to the owners of certificates
   decrypt IN OUT
   render IN PREFIX [DPI] [LIST] draw pages as PREFIX-N.png
   images IN PREFIX             save every image as PREFIX-N.png
@@ -41,8 +43,12 @@ const USAGE: str = r#"usage: bloodpdf COMMAND ARGS   (a password goes last, as p
 
 priv struct Usage {}
 
-priv fn read(path: str, pass: str) -> bloodpdf.Doc needs { std.sys.Fs } fails { std.sys.IoError, bloodpdf.Error } {
-    bloodpdf.open_with(std.sys.Fs.read(path)?, pass)?
+/// What opens encrypted files: a password, or a PEM text with a private key and certificate.
+priv struct Access { pass: str, key: Vec<u8> }
+
+priv fn read(path: str, a: Access) -> bloodpdf.Doc needs { std.sys.Fs } fails { std.sys.IoError, bloodpdf.Error } {
+    let b = std.sys.Fs.read(path)?
+    if a.key.len() > 0 { bloodpdf.open_with_key(b, bloodpdf.Signer.from_pem(a.key)?)? } else { bloodpdf.open_with(b, a.pass)? }
 }
 
 priv fn write(path: str, d: bloodpdf.Doc, packed: bool) needs { std.sys.Fs } fails { std.sys.IoError, bloodpdf.Error } {
@@ -53,8 +59,14 @@ priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.
 
 priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
     let a: Vec<str> = []
-    let pass: str = ""
-    for x in all { if x.starts_with("pass=") { pass = x[5..].clone() } else { a.push(x.clone()) } }
+    let pass = Access { pass: "", key: [] }
+    for x in all {
+        if x.starts_with("pass=") { pass.pass = x[5..].clone() }
+        else if x.starts_with("key=") {
+            pass.key.push_bytes(std.sys.Fs.read(x[4..])?)
+            pass.key.push(10)
+        } else { a.push(x.clone()) }
+    }
     if a.len() < 2 { fail Usage {} }
     let n = a.len()
     let cmd = a[0].clone()
@@ -138,6 +150,19 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
         std.sys.Fs.write(a[2], d.save(bloodpdf.SaveOptions {
             encrypt: .Some(bloodpdf.EncryptOptions { user: a[3].clone(), owner: a[4].clone(), cipher: c, entropy: e })
         })?)?
+    } else if cmd == "encryptto" && n >= 4 {
+        let c: bloodpdf.Cipher = .Aes256
+        let to: Vec<bloodpdf.Recipient> = []
+        for i in 3..n {
+            if a[i] == "rc4" { c = .Rc4 } else if a[i] == "aes128" { c = .Aes128 } else if a[i] != "aes256" {
+                // The first one in a file; the others are its issuers.
+                to.push(bloodpdf.Recipient { cert: bloodpdf.read_certificates(std.sys.Fs.read(a[i])?)?[0].clone() })
+            }
+        }
+        let e = std.sys.Random.bytes(32)?
+        std.sys.Fs.write(a[2], d.save(bloodpdf.SaveOptions {
+            encrypt_to: .Some(bloodpdf.CertEncryptOptions { recipients: to, cipher: c, entropy: e })
+        })?)?
     } else if cmd == "render" && n >= 3 {
         let dpi = if n > 3 { std.num.parse_f64(a[3]) ?? 72.0 } else { 72.0 }
         let ps = d.pages()
@@ -188,6 +213,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Rand
         }
         std.os.Errno { .. } => {
             std.sys.Stdio.eprintln("bloodpdf: no random numbers available")
+            1
+        }
+        bloodpdf.Error.NotRecipient(who) => {
+            std.sys.Stdio.eprintln("bloodpdf: encrypted to a certificate; give its private key with key=FILE.pem. Recipients: $who")
             1
         }
         e => {

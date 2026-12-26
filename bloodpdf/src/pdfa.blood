@@ -127,9 +127,9 @@ fn check_pdfa_at(data: [u8], level: Option<PdfaLevel>, depth: u64) -> PdfaReport
             v.check_pages(d)
             PdfaReport { level: l, claimed, problems: std.mem.replace(mut v.out, []) }
         }
-        .Err(.WrongPassword) => {
+        .Err(.WrongPassword) | .Err(.NotRecipient(_)) => {
             let v = Pdfa.new(level ?? PdfaLevel.A2b)
-            v.bad("6.1.3-2", "6.1.3-2", "6.1.3-2", "the file is encrypted, and it needs a password to check the rest")
+            v.bad("6.1.3-2", "6.1.3-2", "6.1.3-2", "the file is encrypted, and it needs a password or key to check the rest")
             PdfaReport { level: v.level, claimed: .None, problems: std.mem.replace(mut v.out, []) }
         }
         .Err(e) => fail e.clone()

@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Writes bloodpdf/src/data/cert_fixtures.blood: files encrypted to certificates by PDFBox,
+pyHanko and OpenSSL, for the tests. The plain file and the RSA and EC keys come from
+fixtures.blood.
+
+Needs pyhanko, cryptography, Java, and openssl with its legacy provider. The argument is the
+path of the pdfbox-app jar.
+"""
+import base64, datetime, io, os, re, subprocess, sys, tempfile, zlib
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization as ser
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from pyhanko.keys import load_cert_from_pemder
+from pyhanko.pdf_utils import embed, generic, writer
+from pyhanko.pdf_utils.crypt import pubkey as pk
+from pyhanko.pdf_utils.crypt import CryptFilterConfiguration, SecurityHandlerVersion as V
+from pyhanko.pdf_utils.reader import PdfFileReader
+
+here = os.path.dirname(os.path.abspath(__file__))
+data = os.path.join(here, "..", "bloodpdf", "src", "data")
+tmp = tempfile.mkdtemp()
+P = lambda n: os.path.join(tmp, n)
+fixtures = open(os.path.join(data, "fixtures.blood")).read()
+old = lambda n: zlib.decompress(base64.b64decode(re.search(rf'const {n}: str = "([^"]*)"', fixtures).group(1)))
+items = []
+def add(name, d):
+    items.append((name, base64.b64encode(zlib.compress(bytes(d), 9)).decode()))
+
+plain = old("FX_PDF_RL"); open(P("plain.pdf"), "wb").write(plain)
+for n in ("RSA", "EC", "EC384", "EC521"):
+    b = old("FX_PEM_" + n); open(P(n), "wb").write(b[b.index(b"-----BEGIN CERT"):])
+# An X25519 key can't sign, so the RSA key issues its certificate.
+ca, issuer = ser.load_pem_private_key(old("FX_PEM_RSA"), None), x509.load_pem_x509_certificate(old("FX_PEM_RSA"))
+key = X25519PrivateKey.generate(); cn = lambda s: x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, s)])
+cert = (x509.CertificateBuilder().subject_name(cn("Test X25519")).issuer_name(issuer.subject).public_key(key.public_key()).serial_number(25519)
+        .not_valid_before(datetime.datetime(2026, 1, 1)).not_valid_after(datetime.datetime(2126, 1, 1)).sign(ca, hashes.SHA256()))
+pem = key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()) + cert.public_bytes(ser.Encoding.PEM)
+open(P("X25519"), "wb").write(cert.public_bytes(ser.Encoding.PEM)); add("FX_PEM_X25519", pem)
+
+# PDFBox, which locks its envelopes with RC2.
+for n, bits in (("BOX", "256"), ("BOX_40", "40")):
+    subprocess.run(["java", "-cp", sys.argv[1], os.path.join(here, "CertEncrypt.java"), "encrypt", P("plain.pdf"), P("o.pdf"), bits, P("RSA")], check=True)
+    add("FX_CERT_" + n, open(P("o.pdf"), "rb").read())
+
+def hanko(name, who, oaep=False, attach=None, cfc=None, **kw):
+    w = writer.copy_into_new_writer(PdfFileReader(io.BytesIO(plain)))
+    policy = pk.RecipientEncryptionPolicy(ignore_key_usage=True, prefer_oaep=oaep)
+    if cfc:
+        sh = pk.PubKeySecurityHandler(V.AES256, pk.PubKeyAdbeSubFilter.S5, 32, crypt_filter_config=cfc)
+        sh.get_embedded_file_filter().add_recipients([load_cert_from_pemder(P(who))], policy=policy)
+    else: sh = pk.PubKeySecurityHandler.build_from_certs([load_cert_from_pemder(P(who))], policy=policy, pdf_mac=False, **kw)
+    w._assign_security_handler(sh)
+    if attach:
+        f = embed.EmbeddedFileObject.from_file_data(w, attach, mime_type="text/plain")
+        embed.embed_file(w, embed.FileSpec("note.txt", embedded_data=f))
+    o = io.BytesIO(); w.write(o); add("FX_CERT_" + name, o.getvalue())
+
+hanko("HANKO", "RSA")
+hanko("HANKO_128", "RSA", version=V.RC4_OR_AES128)
+hanko("HANKO_RC4", "RSA", version=V.RC4_LONGER_KEYS, use_crypt_filters=False, keylen_bytes=16)
+hanko("OAEP", "RSA", oaep=True)
+hanko("META", "RSA", encrypt_metadata=False)
+for n in ("EC", "EC384", "EC521", "X25519"): hanko(n, n)
+hanko("FILES", "RSA", attach=b"attached text", cfc=CryptFilterConfiguration(
+    {pk.DEF_EMBEDDED_FILE: pk.PubKeyAESCryptFilter(keylen=32, acts_as_default=False)}, default_file_filter=pk.DEF_EMBEDDED_FILE))
+
+# The same with envelopes by OpenSSL, in the ciphers that old programs used.
+def with_openssl(*how):
+    def make(certs, seed, perms, policy=None, include_permissions=True):
+        d = subprocess.run(["openssl", "cms", "-encrypt", "-binary", "-outform", "DER", "-provider", "legacy", "-provider", "default", *how, P("RSA")],
+                           input=pk.construct_envelope_content(seed, perms, include_permissions), check=True, capture_output=True).stdout
+        return pk.cms.ContentInfo.load(d)
+    return make
+own = pk.construct_recipient_cms
+for n, how in (("DES3", ["-des3"]), ("DES", ["-des"]), ("RC2", ["-rc2-40"]), ("KEYID", ["-aes128", "-keyid"])):
+    pk.construct_recipient_cms = with_openssl(*how); hanko(n, "RSA")
+pk.construct_recipient_cms = own
+
+out = os.path.join(data, "cert_fixtures.blood")
+with open(out, "w") as f:
+    f.write("/// Files encrypted to certificates by other programs, for the tests. The keys are throwaway\n/// test keys. Generated by tools/gen_cert_fixtures.py; don't edit.\nnamespace bloodpdf\n")
+    for n, s in items: f.write(f'\nconst {n}: str = "{s}"\n')
+print(len(items), "fixtures,", os.path.getsize(out), "bytes")

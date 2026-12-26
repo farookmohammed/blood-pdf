@@ -1,5 +1,7 @@
 # bloodpdf
 
+[![CI](https://github.com/farookmohammed/blood-pdf/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/farookmohammed/blood-pdf/actions/workflows/ci.yml)
+
 A PDF library written in [Blood](https://blood-lang.org). It reads, renders, creates, edits,
 encrypts and signs PDF files. PDFBox and PDFium were the reference for what it should do.
 
@@ -43,6 +45,18 @@ let file = n.save(bloodpdf.SaveOptions {})?
 Encrypting needs unpredictable bytes. The library has no random source of its own, so pass 32
 of them in `EncryptOptions.entropy`, for example from `std.sys.Random`.
 
+Files can also be encrypted to certificates, so that only the owners of the matching private
+keys can open them:
+
+```blood
+let ann = bloodpdf.Recipient { cert: bloodpdf.read_certificates(ann_pem)?[0].clone(), owner: true }
+let bob = bloodpdf.Recipient { cert: bloodpdf.read_certificates(bob_pem)?[0].clone(), permissions: bloodpdf.Permissions { print: false } }
+let o = bloodpdf.CertEncryptOptions { recipients: [ann, bob], entropy: random_32_bytes }
+let locked = d.save(bloodpdf.SaveOptions { encrypt_to: .Some(o) })?
+
+let e = bloodpdf.open_with_key(locked, bloodpdf.Signer.from_pem(bob_key_and_certificate)?)?
+```
+
 ## Command line
 
 `cli` is a program built on the library. It has commands for most of what the library does.
@@ -54,6 +68,8 @@ blood build --release -o bpdf
 ./bpdf text in.pdf
 ./bpdf render in.pdf page 150
 ./bpdf merge out.pdf a.pdf b.pdf
+./bpdf encryptto in.pdf out.pdf ann.pem bob.pem
+./bpdf text out.pdf key=bob-key.pem key=bob.pem
 ./bpdf validate in.pdf 2b               # PDF/A; the level is optional
 ```
 
@@ -65,15 +81,25 @@ blood test
 
 The tests need nothing but the compiler. They check the code against published vectors and
 against files made by other programs (libjpeg, OpenJPEG, libtiff, jbig2enc, ReportLab, qpdf,
-PDFium, pyHanko), which are stored in `bloodpdf/src/data/fixtures.blood`.
-The PDF/A tests use files of the veraPDF corpus, in `pdfa_fixtures.blood`.
+PDFium, pyHanko, PDFBox, OpenSSL), which are stored in `bloodpdf/src/data/fixtures.blood` and
+`cert_fixtures.blood`. The PDF/A tests use files of the veraPDF corpus, in
+`pdfa_fixtures.blood`.
+
+GitHub Actions runs them on Linux (x86-64 and Arm) and macOS (Arm) for every push and pull
+request, then builds the command line and tries it on a few files.
+
+## Releases
+
+Set the same `version` in `bloodpdf/package.blood` and `cli/package.blood`, then push a tag that
+matches it, such as `v0.1.0`. If every build passes, the workflow publishes a GitHub release with
+the command line for each platform, the source and checksums.
 
 ## Layout
 
 | Files in `bloodpdf/src` | What they do |
 | --- | --- |
 | `obj` `lexer` `open` `save` `filters` `textstring` | Objects, parsing, repair, writing |
-| `cipher` `crypt` `der` `sign` | Encryption, certificates, signatures |
+| `cipher` `cipher_old` `crypt` `pubsec` `der` `sign` | Encryption, certificates, signatures |
 | `page` `merge` | Page tree, import, split, overlay, merge |
 | `encoding` `cmap` `ttf` `cff` `font` `outfont` | Fonts, for reading and for writing |
 | `text` `bidi` | Text extraction and search |
@@ -83,7 +109,8 @@ The PDF/A tests use files of the veraPDF corpus, in `pdfa_fixtures.blood`.
 | `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |
 | `*_tests` | Tests |
 
-`tools/gen_data.py`, `tools/gen_fixtures.py` and `tools/gen_pdfa_fixtures.py` rebuild the tables in `src/data`. Their sources
+`tools/gen_data.py`, `tools/gen_fixtures.py`, `tools/gen_cert_fixtures.py` and
+`tools/gen_pdfa_fixtures.py` rebuild the tables in `src/data`. Their sources
 and licenses are in [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## License

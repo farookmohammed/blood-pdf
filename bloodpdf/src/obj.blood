@@ -16,6 +16,9 @@ pub enum Error {
     Unsupported(str)
     /// The document is encrypted and the password doesn't open it.
     WrongPassword
+    /// The document is encrypted to certificates, and no key was given that belongs to one of
+    /// them. Says which certificates those are, as far as the file tells.
+    NotRecipient(str)
     /// A bound that protects against hostile files was hit.
     Limit(str)
 }

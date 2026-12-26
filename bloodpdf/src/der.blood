@@ -368,7 +368,7 @@ priv fn Curve.add(c: Curve, a: Point, b: Point) -> Point {
     Point { x, y, z: rem_of(rem_of(a.z.mul(b.z), p).mul(h), p) }
 }
 
-priv fn Curve.times(c: Curve, k: std.bigint.BigInt, a: Point) -> Point {
+fn Curve.times(c: Curve, k: std.bigint.BigInt, a: Point) -> Point {
     let r = Point { x: std.bigint.BigInt.one(), y: std.bigint.BigInt.one(), z: std.bigint.BigInt.zero() }
     for b in big_bytes(k, c.size) {
         for i in 0..8u8 {
@@ -380,7 +380,7 @@ priv fn Curve.times(c: Curve, k: std.bigint.BigInt, a: Point) -> Point {
 }
 
 /// The affine x coordinate.
-priv fn Curve.x_of(c: Curve, a: Point) -> std.bigint.BigInt {
+fn Curve.x_of(c: Curve, a: Point) -> std.bigint.BigInt {
     let i = inverse(a.z, c.p)
     rem_of(a.x.mul(rem_of(i.mul(i), c.p)), c.p)
 }
@@ -392,13 +392,28 @@ priv fn Curve.scalar(c: Curve, h: [u8]) -> std.bigint.BigInt {
     if h.len() * 8 > bits { v.shr(h.len() * 8 - bits) } else { v }
 }
 
-priv fn ecdsa_check(c: Curve, key: [u8], h: [u8], sig: [u8]) -> bool fails { Error } {
-    if key.len() != c.size * 2 + 1 { return false }
-    if key[0] != 4 { return false }
-    let q = Point { x: big(key[1..1 + c.size]), y: big(key[1 + c.size..]), z: std.bigint.BigInt.one() }
-    // The key has to be on the curve.
+/// Reads an uncompressed point, which has to be on the curve.
+fn Curve.point(c: Curve, b: [u8]) -> Option<Point> {
+    if b.len() != c.size * 2 + 1 { return .None }
+    if b[0] != 4 { return .None }
+    let q = Point { x: big(b[1..1 + c.size]), y: big(b[1 + c.size..]), z: std.bigint.BigInt.one() }
+    if !q.x.sub(c.p).is_neg() || !q.y.sub(c.p).is_neg() { return .None }
     let right = q.x.mul(q.x).mul(q.x).sub(q.x.mul(std.bigint.BigInt.from_u64(3))).add(c.b)
-    if !rem_of(q.y.mul(q.y).sub(right), c.p).is_zero() { return false }
+    if !rem_of(q.y.mul(q.y).sub(right), c.p).is_zero() { return .None }
+    .Some(q)
+}
+
+fn Curve.point_bytes(c: Curve, a: Point) -> Vec<u8> {
+    let i = inverse(a.z, c.p)
+    let y = rem_of(a.y.mul(rem_of(i.mul(i).mul(i), c.p)), c.p)
+    let out: Vec<u8> = [4]
+    out.push_bytes(big_bytes(c.x_of(a), c.size))
+    out.push_bytes(big_bytes(y, c.size))
+    out
+}
+
+priv fn ecdsa_check(c: Curve, key: [u8], h: [u8], sig: [u8]) -> bool fails { Error } {
+    let .Some(q) = c.point(key) else { return false }
     let parts = der_kids(sig, der_at(sig, 0, sig.len())?)?
     if parts.len() != 2 { return false }
     let (r, s) = (big(body_of(sig, parts[0])), big(body_of(sig, parts[1])))
@@ -551,7 +566,7 @@ pub fn Certificate.issued_by(c: Certificate, by: Certificate) -> bool {
     match r { .Ok(x) => x, .Err(_) => false }
 }
 
-pub enum PrivateKey { Rsa(RsaKey), Ec(str, Vec<u8>) }
+pub enum PrivateKey { Rsa(RsaKey), Ec(str, Vec<u8>), X25519(Vec<u8>) }
 
 /// The blocks of a PEM file as `(label, DER)`.
 pub fn pem_blocks(d: [u8]) -> Vec<(str, Vec<u8>)> {
@@ -587,6 +602,7 @@ pub fn PrivateKey.parse(d: [u8]) -> PrivateKey fails { Error } {
             if q.len() < 2 { fail .Invalid("bad private key") }
             return .Ec(oid(d, alg[1]), body_of(inner, q[1]).to_vec())
         }
+        if oid(d, alg[0]) == OID_X25519 { return .X25519(octets(inner, der_at(inner, 0, inner.len())?)?) }
         return PrivateKey.parse(inner)?
     }
     if p.len() >= 3 && p[1].tag == 4 && p[2].tag == 0xA0 {
