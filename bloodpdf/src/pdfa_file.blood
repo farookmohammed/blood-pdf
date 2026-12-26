@@ -1,0 +1,346 @@
+/// PDF/A checks on the bytes of the file: header, trailer, cross-reference sections, spacing
+/// around objects and streams, and how strings and numbers are written.
+namespace bloodpdf
+
+priv fn is_eol(c: u8) -> bool { c == 10 || c == 13 }
+
+/// Moves past one end-of-line marker; false when there is none.
+priv fn eat_eol(d: [u8], mut at: u64) -> bool {
+    if at < d.len() && d[at] == 13 {
+        at += 1
+        if at < d.len() && d[at] == 10 { at += 1 }
+        return true
+    }
+    if at < d.len() && d[at] == 10 {
+        at += 1
+        return true
+    }
+    false
+}
+
+/// One cross-reference section's trailer, and what kind of section it is.
+struct TrailerAt { dict: Dict, stream: bool }
+
+fn Pdfa.check_file(mut v: Pdfa, doc: Doc, raw: [u8]) {
+    v.place = ""
+    v.check_header(raw)
+    v.check_ending(raw)
+    let head = std.num.min(find_bytes(raw, 0, "%PDF-"), raw.len())
+    let d: [u8] = raw[if head < 4096 { head } else { 0 }..]
+    let xr = Xref { locs: [], gens: [], trailer: Dict.new() }
+    let good = false
+    // Offsets count from the header, or from the start of the file if something comes before it.
+    for from in [d, raw] {
+        if good { continue }
+        d = from
+        xr = Xref { locs: [], gens: [], trailer: Dict.new() }
+        if find_startxref(d) is .Some(at) { good = read_chain(d, at, mut xr) catch { _ => false } }
+        if good { good = check_xref(d, xr) }
+    }
+    if good { v.check_sections(d) } else {
+        v.bad("6.1.4-2", "6.1.4-2", "6.1.4-1", "the cross-reference data is damaged")
+        xr = rebuild(d)
+        if xr.trailer.has("Encrypt") { v.bad("6.1.3-2", "6.1.3-2", "6.1.3-2", "the file is encrypted") }
+        if !xr.trailer.has("ID") { v.bad("6.1.3-1", "6.1.3-1", "6.1.3-1", "the trailer has no ID") }
+    }
+    let live: u64 = 0
+    let packs: Set<u32> = Set.new()
+    for n in 1..std.num.max(xr.locs.len(), 1) {
+        match xr.locs[n] {
+            .At(off) => {
+                live += 1
+                v.place = "object $n"
+                v.check_object_bytes(doc, d, off)
+            }
+            .Packed { stm, .. } => {
+                live += 1
+                if packs.insert(stm) && stm.to_u64() < xr.locs.len() {
+                    v.place = "object $stm"
+                    if xr.locs[stm.to_u64()] is .At(off) { v.check_packed(doc, load_one(d, off, xr.locs)) }
+                }
+            }
+            _ => {}
+        }
+    }
+    v.place = ""
+    if live > 8_388_607 { v.bad("6.1.12-7", "6.1.13-7", "", "more than 8,388,607 indirect objects") }
+}
+
+priv fn Pdfa.check_header(mut v: Pdfa, d: [u8]) {
+    let at = find_bytes(d, 0, "%PDF-")
+    let end = at
+    while end < d.len() && !is_eol(d[end]) { end += 1 }
+    let ok = at == 0 && d.len() > 8 && is_digit(d[5]) && d[6] == '.' && is_digit(d[7])
+    if ok && v.part == 4 { ok = d[5] == '2' && end == 8 }
+    if ok && (v.part == 2 || v.part == 3) { ok = d[5] == '1' && d[7] <= '7' && end == 8 }
+    if !ok {
+        let want: str = if v.part == 1 { "%PDF-n.n" } else if v.part == 4 { "%PDF-2.n on a line of its own" } else { "%PDF-1.0 to %PDF-1.7 on a line of its own" }
+        v.bad("6.1.2-1", "6.1.2-1", "6.1.2-1", "the file doesn't start with $want")
+    }
+    let p = end
+    let _ = eat_eol(d, mut p)
+    let binary = p + 4 < d.len()
+    if binary {
+        binary = d[p] == '%'
+        for i in 1..5u64 { if d[p + i] < 128 { binary = false } }
+    }
+    if !binary { v.bad("6.1.2-2", "6.1.2-2", "6.1.2-2", "the header isn't followed by a comment with at least four bytes above 127") }
+}
+
+priv fn Pdfa.check_ending(mut v: Pdfa, d: [u8]) {
+    let i = d.len()
+    while i >= 5 {
+        if d[i - 5] == '%' && d[i - 4] == '%' && d[i - 3] == 'E' && d[i - 2] == 'O' && d[i - 1] == 'F' {
+            let p = i
+            let _ = eat_eol(d, mut p)
+            if p < d.len() { v.bad("6.1.3-3", "6.1.3-3", "6.1.3-3", "data follows the last %%EOF") }
+            return
+        }
+        i -= 1
+    }
+    v.bad("6.1.3-3", "6.1.3-3", "6.1.3-3", "there is no %%EOF")
+}
+
+/// Walks the cross-reference sections from the newest to the oldest.
+priv fn Pdfa.check_sections(mut v: Pdfa, d: [u8]) {
+    let todo: Vec<u64> = [find_startxref(d) ?? 0]
+    let seen: Vec<u64> = []
+    let all: Vec<TrailerAt> = []
+    while todo.len() > 0 && seen.len() < 4096 {
+        let at = todo.pop() ?? 0
+        if seen.contains(at) { continue }
+        seen.push(at)
+        let p = at
+        if eat_word(d, mut p, "xref") {
+            v.check_table(d, mut p)
+            let o = parse_value(d, mut p, true) catch { _ => Obj.Null }
+            let .Dict(m) = move o else { continue }
+            let old = m.num_or("Prev", -1)
+            if old > 0 { todo.push(old.to_u64()) }
+            let hybrid = m.num_or("XRefStm", -1)
+            if hybrid > 0 { todo.push(hybrid.to_u64()) }
+            all.push(TrailerAt { dict: move m, stream: false })
+        } else {
+            let _ = read_uint(d, mut p)
+            let _ = read_uint(d, mut p)
+            if !eat_word(d, mut p, "obj") { continue }
+            let o = parse_value(d, mut p, true) catch { _ => Obj.Null }
+            let .Dict(m) = move o else { continue }
+            let old = m.num_or("Prev", -1)
+            if old > 0 { todo.push(old.to_u64()) }
+            all.push(TrailerAt { dict: move m, stream: true })
+        }
+    }
+    let packed = false
+    let locked = false
+    for t in all {
+        if t.stream || t.dict.has("XRefStm") { packed = true }
+        if t.dict.has("Encrypt") { locked = true }
+    }
+    if packed { v.bad("6.1.4-3", "", "", "the file uses a cross-reference stream") }
+    if locked { v.bad("6.1.3-2", "6.1.3-2", "6.1.3-2", "the file is encrypted") }
+    if all.len() == 0 { return }
+    let has_id = file_id(all[0].dict) is .Some(_)
+    if !has_id { v.bad("6.1.3-1", "6.1.3-1", "6.1.3-1", "the trailer has no ID") }
+    // In a linearized file the newest section is the first page's, and the older one comes last.
+    if v.part == 1 && all.len() > 1 && linearized(d) {
+        if file_id(all[all.len() - 1].dict) is .Some(b) {
+            if (file_id(all[0].dict) ?? []) != b { v.bad("6.1.3-4", "", "", "the first page's trailer and the last one have different IDs") }
+        }
+    }
+}
+
+priv fn file_id(t: Dict) -> Option<Vec<u8>> {
+    if t.get("ID") is .Some(.Arr(xs)) {
+        let out: Vec<u8> = []
+        for x in xs { if x is .Str(s) { out.push_bytes(s) } }
+        if out.len() > 0 { return .Some(out) }
+    }
+    if t.get("ID") is .Some(.Ref(_, _)) { return .Some([1]) }
+    .None
+}
+
+/// The first object is a linearization dictionary that fits this file.
+priv fn linearized(d: [u8]) -> bool {
+    let at = find_bytes(d, 0, "obj")
+    if at > 1024 { return false }
+    at += 3
+    let o = parse_value(d, mut at, true) catch { _ => Obj.Null }
+    if o is .Dict(m) { m.has("Linearized") && m.num_or("L", 0) == d.len().to_i64() } else { false }
+}
+
+/// The spacing of a cross-reference table; leaves `p` after `trailer`.
+priv fn Pdfa.check_table(mut v: Pdfa, d: [u8], mut p: u64) {
+    if !eat_eol(d, mut p) || p >= d.len() || !is_digit(d[p]) {
+        v.bad("6.1.4-2", "6.1.4-2", "6.1.4-1", "xref isn't followed by one end-of-line marker and the subsection header")
+    }
+    while true {
+        if eat_word(d, mut p, "trailer") { return }
+        let .Some(_) = read_uint(d, mut p) else { return }
+        if p + 1 >= d.len() || d[p] != ' ' || !is_digit(d[p + 1]) {
+            v.bad("6.1.4-1", "", "", "the two numbers of a subsection header aren't separated by one space")
+        }
+        let n = read_uint(d, mut p) ?? 0
+        for _ in 0..n {
+            let .Some(_) = read_uint(d, mut p) else { return }
+            let _ = read_uint(d, mut p)
+            skip_space(d, mut p)
+            p += 1
+        }
+    }
+}
+
+/// Everything about how the object at `off` is written.
+priv fn Pdfa.check_object_bytes(mut v: Pdfa, doc: Doc, d: [u8], off: u64) {
+    let p = off
+    skip_space(d, mut p)
+    let good = p == 0 || is_eol(d[p - 1])
+    for _ in 0..2 {
+        while p < d.len() && is_digit(d[p]) { p += 1 }
+        good = good && p + 1 < d.len() && is_space(d[p]) && !is_space(d[p + 1])
+        skip_space(d, mut p)
+    }
+    if !eat_word(d, mut p, "obj") { return }
+    good = good && p < d.len() && is_eol(d[p])
+    let body = p
+    let last = v.scan_syntax(d, mut p)
+    if last == "stream" {
+        v.check_stream_bytes(doc, d, body, mut p)
+        skip_space(d, mut p)
+        let _ = eat_word(d, mut p, "endstream")
+        last = ""
+        let q = p
+        if eat_word(d, mut q, "endobj") {
+            p = q
+            last = "endobj"
+        }
+    }
+    if last == "endobj" {
+        let e = p - 6
+        good = good && e > 0 && is_eol(d[e - 1]) && (p >= d.len() || is_eol(d[p]))
+    }
+    if !good {
+        v.bad("6.1.8-1", "6.1.9-1", "6.1.8-1", "the object's number, generation, obj and endobj aren't separated as they should be")
+    }
+}
+
+/// Checks the stream whose dictionary starts at `body` and whose keyword ends at `p`; leaves
+/// `p` at the end of the data.
+priv fn Pdfa.check_stream_bytes(mut v: Pdfa, doc: Doc, d: [u8], body: u64, mut p: u64) {
+    let eol = p < d.len() && (d[p] == 10 || (d[p] == 13 && p + 1 < d.len() && d[p + 1] == 10))
+    if eol { p += if d[p] == 13 { 2 } else { 1 } } else if p < d.len() && is_eol(d[p]) { p += 1 }
+    let at = body
+    let len: i64 = -1
+    let o = parse_value(d, mut at, true) catch { _ => Obj.Null }
+    if o is .Dict(m) { len = doc.get_int(m, "Length", -1) }
+    let start = p
+    let fits = false
+    if len >= 0 && start + len.to_u64() <= d.len() {
+        let q = start + len.to_u64()
+        let r = q
+        let _ = eat_eol(d, mut r)
+        if find_bytes(d[..std.num.min(r + 9, d.len())], r, "endstream") == r && r + 9 <= d.len() {
+            // An end-of-line marker counted in Length leaves none before endstream.
+            fits = r > q || q == start || !is_eol(d[q - 1])
+            p = q
+        }
+    }
+    if !fits {
+        p = find_bytes(d, start, "endstream")
+        v.bad("6.1.7-1", "6.1.7.1-1", "6.1.6.1-1", "the stream's Length doesn't match its data")
+    }
+    // One end-of-line marker, which isn't part of the data, comes before endstream.
+    let k = p
+    let ended = if fits { eat_eol(d, mut k) || len == 0 } else { p > start && is_eol(d[p - 1]) }
+    if fits {
+        let w = k
+        if !(eat_word(d, mut w, "endstream") && w == k + 9) { ended = false }
+    }
+    if !eol || !ended {
+        v.bad("6.1.7-2", "6.1.7.1-2", "", "the stream and endstream keywords aren't set off by end-of-line markers")
+    }
+}
+
+/// The syntax of the objects in an object stream.
+priv fn Pdfa.check_packed(mut v: Pdfa, doc: Doc, o: Obj) {
+    let .Stream(s) = o else { return }
+    let data: Vec<u8> = doc.decode(s) catch { _ => [] }
+    let p = std.num.clamp(doc.get_int(s.dict, "First", 0), 0, data.len().to_i64()).to_u64()
+    while p < data.len() { if v.scan_syntax(data, mut p) == "" { break } }
+}
+
+/// Goes over the tokens from `p` until a bare `endobj`, `stream` or the end, and returns that
+/// word. Reports badly written hexadecimal strings and values over the limits.
+fn Pdfa.scan_syntax(mut v: Pdfa, d: [u8], mut p: u64) -> str {
+    while true {
+        skip_space(d, mut p)
+        if p >= d.len() { return "" }
+        let c = d[p]
+        if c == '<' && p + 1 < d.len() && d[p + 1] != '<' {
+            v.check_hex(d, mut p)
+            continue
+        }
+        let start = p
+        let t = next_token(d, mut p)
+        match t {
+            .Eof => return ""
+            .Word(w) => { if w == "endobj" || w == "stream" { return w.clone() } }
+            .Value(.Str(s)) => v.check_string_size(s.len())
+            .Value(.Name(n)) => v.check_name(n)
+            .Value(.Int(_)) | .Value(.Real(_)) => v.check_number(d[start..p])
+            _ => {}
+        }
+        if p == start { p += 1 }
+    }
+    ""
+}
+
+priv fn Pdfa.check_hex(mut v: Pdfa, d: [u8], mut p: u64) {
+    p += 1
+    let n: u64 = 0
+    let clean = true
+    while p < d.len() && d[p] != '>' {
+        if !is_space(d[p]) {
+            n += 1
+            if !is_hex(d[p]) { clean = false }
+        }
+        p += 1
+    }
+    p += 1
+    if n % 2 == 1 { v.bad("6.1.6-1", "6.1.6-1", "6.1.5-1", "a hexadecimal string has an odd number of digits") }
+    if !clean { v.bad("6.1.6-2", "6.1.6-2", "6.1.5-2", "a hexadecimal string has characters other than digits") }
+    v.check_string_size(n / 2)
+}
+
+priv fn Pdfa.check_string_size(mut v: Pdfa, n: u64) {
+    if n > (if v.part == 1 { 65535 } else { 32767 }) { v.bad("6.1.12-3", "6.1.13-3", "", "a string is $n bytes long") }
+}
+
+priv fn Pdfa.check_name(mut v: Pdfa, n: str) {
+    if n.len() > 127 { if name_bytes(n).len() > 127 { v.bad("6.1.12-4", "6.1.13-4", "", "a name is longer than 127 bytes") } }
+}
+
+/// The limits on numbers, from how the number is written.
+priv fn Pdfa.check_number(mut v: Pdfa, w: [u8]) {
+    if v.part == 4 { return }
+    let real = std.bytes.find_byte(w, 0, w.len(), '.') < w.len()
+    let x: f64 = 0.0
+    let den: f64 = 0.0
+    let nonzero = false
+    let neg = w[0] == '-'
+    for c in w {
+        if c == '.' { den = 1.0 }
+        if !is_digit(c) { continue }
+        if c != '0' { nonzero = true }
+        if den > 0.0 {
+            den *= 10.0
+            x += (c - '0').to_f64() / den
+        } else { x = x * 10.0 + (c - '0').to_f64() }
+    }
+    if !real {
+        if x > 2147483648.0 || (x == 2147483648.0 && !neg) { v.bad("6.1.12-1", "6.1.13-1", "", "an integer is outside the 32-bit range") }
+    } else if v.part == 1 {
+        if x > 32767.0 { v.bad("6.1.12-2", "", "", "a real number is outside -32767 to 32767") }
+    } else if x > 3.403e38 { v.bad("", "6.1.13-2", "", "a real number is outside the single-precision range") }
+    else if nonzero && x < 1.175e-38 { v.bad("", "6.1.13-5", "", "a real number is too close to zero") }
+}

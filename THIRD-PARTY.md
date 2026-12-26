@@ -14,6 +14,12 @@ end up in every program that uses the package. Keep these notices when you distr
 | Presentation forms (`forms.blood`) | Unicode Character Database | Unicode License v3, https://www.unicode.org/license.txt |
 | CMYK conversion coefficients (`color.blood`) | pdf.js, Mozilla Foundation | Apache-2.0, https://www.apache.org/licenses/LICENSE-2.0 |
 
+`pdfa_fixtures.blood`, used only by the tests, holds unchanged files of the
+[veraPDF corpus](https://github.com/veraPDF/veraPDF-corpus) by the veraPDF consortium, under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The PDF/A rule numbers follow veraPDF's
+[validation profiles](https://github.com/veraPDF/veraPDF-validation-profiles), also CC BY 4.0. No
+veraPDF code is used.
+
 `fixtures.blood` holds files made for the tests by `tools/gen_fixtures.py`. The fonts in it were
 drawn for this purpose, and its private keys are throwaway test keys.
 

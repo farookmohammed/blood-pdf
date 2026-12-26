@@ -9,6 +9,8 @@ pub struct CMap {
     pub vertical: bool = false
     priv spaces: Vec<CodeRange>
     priv ranges: Vec<CodeRange>
+    /// CIDs that stand in for codes without one.
+    priv spare: Vec<CodeRange> = []
     priv texts: Map<u64, str>
     priv sorted: bool = false
 }
@@ -198,6 +200,8 @@ pub fn CMap.parse(d: [u8]) -> CMap {
                 } else if w == "begincodespacerange" { read_ranges(d, mut at, mut c, 0) }
                 else if w == "begincidrange" { read_ranges(d, mut at, mut c, 1) }
                 else if w == "begincidchar" { read_ranges(d, mut at, mut c, 2) }
+                else if w == "beginnotdefrange" { read_ranges(d, mut at, mut c, 5) }
+                else if w == "beginnotdefchar" { read_ranges(d, mut at, mut c, 6) }
                 else if w == "beginbfrange" { read_ranges(d, mut at, mut c, 3) }
                 else if w == "beginbfchar" { read_ranges(d, mut at, mut c, 4) }
             }
@@ -226,6 +230,11 @@ priv fn read_ranges(d: [u8], mut at: u64, mut c: CMap, kind: u64) {
         let .Value(.Str(lo)) = a else { return }
         let n = std.num.min(lo.len(), 4).to_u32()
         let l = code_of(lo)
+        if kind == 6 {
+            let v = next_token(d, mut at)
+            if v is .Value(.Int(cid)) { c.spare.push(CodeRange { n, lo: l, hi: l, to: cid.to_u32() }) }
+            continue
+        }
         if kind == 2 {
             let v = next_token(d, mut at)
             if v is .Value(.Int(cid)) { c.ranges.push(CodeRange { n, lo: l, hi: l, to: cid.to_u32() }) }
@@ -246,6 +255,10 @@ priv fn read_ranges(d: [u8], mut at: u64, mut c: CMap, kind: u64) {
         let v = next_token(d, mut at)
         if kind == 1 {
             if v is .Value(.Int(cid)) { if h >= l { c.ranges.push(CodeRange { n, lo: l, hi: h, to: cid.to_u32() }) } }
+            continue
+        }
+        if kind == 5 {
+            if v is .Value(.Int(cid)) { c.spare.push(CodeRange { n, lo: l, hi: h, to: cid.to_u32() }) }
             continue
         }
         if h < l || h - l > 0xFFFF { continue }
@@ -337,6 +350,21 @@ pub fn CMap.lookup(c: CMap, code: u32, n: u64) -> Option<u32> {
         else { return .Some(r.to + (code - r.lo)) }
     }
     .None
+}
+
+/// The CID to show for a code of `n` bytes, which can be the map's stand-in for unknown codes.
+pub fn CMap.cid(c: CMap, code: u32, n: u64) -> u32 {
+    if c.lookup(code, n) is .Some(v) { return v }
+    for r in c.spare { if r.n.to_u64() == n && code >= r.lo && code <= r.hi { return r.to } }
+    0
+}
+
+/// Puts another map on top: where both have a code, `over` wins.
+fn CMap.overlay(mut c: CMap, over: CMap) {
+    for r in over.spaces { c.spaces.push(r) }
+    for r in over.ranges { c.ranges.push(r) }
+    for r in over.spare { c.spare.push(r) }
+    c.sort()
 }
 
 /// The Unicode text for a code, from a ToUnicode map. Producers often get the code length

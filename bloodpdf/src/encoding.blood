@@ -104,6 +104,12 @@ pub fn GlyphNames.text(g: GlyphNames, name: str) -> Option<str> {
     .None
 }
 
+/// The first code point of a name in the Adobe Glyph List or of a `uniXXXX` name, or 0. Unlike
+/// `code_point`, it doesn't guess from the parts of other names.
+pub fn GlyphNames.exact_point(g: GlyphNames, name: str) -> u32 {
+    if g.to.contains(name) || (name.starts_with("uni") && !name.contains(".") && !name.contains("_")) { g.code_point(name) } else { 0 }
+}
+
 /// The first code point of a glyph name, or 0.
 pub fn GlyphNames.code_point(g: GlyphNames, name: str) -> u32 {
     if g.text(name) is .Some(s) { for c in s.chars() { return c } }

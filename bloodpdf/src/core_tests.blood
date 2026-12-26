@@ -192,3 +192,9 @@ test "numbers keep their precision" {
         assert std.text.from_utf8_lossy(b) == want
     }
 }
+
+test "a null entry is no entry" {
+    let at: u64 = 0
+    let o = parse_value(b"<< /A null /B 1 >>", mut at, false)?
+    if o is .Dict(d) { assert !d.has("A") && d.num_or("B", 0) == 1 } else { assert false }
+}

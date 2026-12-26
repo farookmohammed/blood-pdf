@@ -486,7 +486,11 @@ pub fn Cff.outline(f: Cff, gid: u32) -> (Path, Option<f64>) {
         }
     }
     if fd < f.fd_matrix.len() {
-        if !f.fd_matrix[fd].is_identity() { return (p.path.transform(f.fd_matrix[fd]), w) }
+        if !f.fd_matrix[fd].is_identity() { 
+            // The width is in the font dictionary's units too.
+            let k = f.fd_matrix[fd].a
+            return (p.path.transform(f.fd_matrix[fd]), match w { .Some(x) => .Some(x * k), .None => .None })
+        }
     }
     (p.path.clone(), w)
 }

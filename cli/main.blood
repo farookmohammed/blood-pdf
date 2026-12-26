@@ -36,6 +36,7 @@ to a certificate, key=FILE.pem with the private key and certificate, or key= twi
   setinfo IN OUT KEY=VALUE...  title, author and so on, also as XMP
   xmp IN                       the XMP packet
   signatures IN                check digital signatures
+  validate IN [LEVEL]          check PDF/A conformance: 1a 1b 2a 2b 2u 3a 3b 3u 4 4e 4f
   sign IN OUT KEY.pem [FIELD] [REASON]   sign with an RSA or EC key and its certificate
   convert IN OUT               image to .png, .jpg, .ppm or .g4 (raw fax rows)
 "#
@@ -103,6 +104,10 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
     }
     if cmd == "demo" && n == 4 {
         write(a[1], demo(std.sys.Fs.read(a[2])?, std.sys.Fs.read(a[3])?)?, false)?
+        return
+    }
+    if cmd == "validate" {
+        validate(std.sys.Fs.read(a[1])?, if n > 2 { a[2] } else { "" })?
         return
     }
     let d = read(a[1], pass)?

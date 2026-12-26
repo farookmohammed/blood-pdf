@@ -15,15 +15,16 @@ def blood(fname, doc, items):
         for n, s in items: f.write(f'\nconst {n}: str = "{s}"\n')
 
 # Glyph lists
-gl = []
+gl = []; tex = []
 for fn in ("glyphlist.txt", "additional.txt"):
     for l in R("org/apache/pdfbox/resources/glyphlist/" + fn).splitlines():
         l = l.strip()
         if l and l[0] != "#":
             n, u = l.split(";")[:2]; gl.append(f"{n} {u.strip()}")
+            if fn == "additional.txt": tex.append(n)
 zd = [l.strip().replace(";", " ") for l in R("org/apache/pdfbox/resources/glyphlist/zapfdingbats.txt").splitlines() if l.strip() and l[0] != "#"]
-blood("glyphs.blood", "Adobe Glyph List and Zapf Dingbats names to Unicode (Adobe, BSD-3-Clause).\nzlib + base64 of `name hex[ hex..]` lines.",
-      [("GLYPH_LIST", b64("\n".join(gl).encode())), ("DINGBATS_LIST", b64("\n".join(zd).encode()))])
+blood("glyphs.blood", "Adobe Glyph List and Zapf Dingbats names to Unicode (Adobe, BSD-3-Clause).\nzlib + base64 of `name hex[ hex..]` lines. TEX_GLYPHS are the names that aren't Adobe's.",
+      [("GLYPH_LIST", b64("\n".join(gl).encode())), ("DINGBATS_LIST", b64("\n".join(zd).encode())), ("TEX_GLYPHS", " " + " ".join(tex) + " ")])
 
 # Standard 14 metrics and built-in encodings
 names = ["Courier","Courier-Bold","Courier-Oblique","Courier-BoldOblique","Helvetica","Helvetica-Bold","Helvetica-Oblique","Helvetica-BoldOblique",
@@ -127,6 +128,8 @@ for c in range(256):
     if c == 0xA0: n = "space"
     if c == 0xAD: n = "hyphen"
     if c == 127: n = "bullet"
+    # UV2AGL has no names for these.
+    n = {0xB2: "twosuperior", 0xB3: "threesuperior", 0xB9: "onesuperior"}.get(c, n)
     win.append(n)
 j = lambda xs: " ".join(x if x and x != ".notdef" else "-" for x in xs)
 mr = [None if c < 32 else MacRoman[c] for c in range(256)]; mr[0xCA] = "space"

@@ -272,6 +272,8 @@ pub fn parse_from(d: [u8], mut at: u64, move t: Token, refs: bool, depth: u64) -
                         continue
                     }
                     let v = parse_from(d, mut at, move n, refs, depth + 1)?
+                    // A null entry is the same as none.
+                    if v is .Null { continue }
                     m.set(key, move v)
                 }
             }
