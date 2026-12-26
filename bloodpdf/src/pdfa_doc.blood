@@ -1,0 +1,494 @@
+/// PDF/A checks on objects and on the document: limits, filters, attached files, actions,
+/// forms, signatures, layers, structure and output intents.
+namespace bloodpdf
+
+/// What colours a PDF/A output intent makes available.
+struct Output {
+    /// The profile's colour space as ICC writes it (`RGB `, `CMYK`, `GRAY`), or empty.
+    space: str = ""
+    /// The profile's object number and contents, to recognise it elsewhere.
+    num: u32 = 0
+    hash: Vec<u8>
+}
+
+/// Every object: sizes, stream dictionaries, file specifications.
+fn Pdfa.check_objects(mut v: Pdfa, d: Doc) {
+    let linked: Set<u32> = Set.new()
+    if v.part == 3 { for o in d.objs { find_associated(d, o, mut linked, 0) } }
+    for n in 1..std.num.max(d.objs.len(), 1) {
+        v.place = "object $n"
+        v.check_value(d, d.objs[n], n.to_u32(), linked, 0)
+    }
+    v.place = ""
+}
+
+/// Object numbers of the files that `/AF` entries refer to.
+priv fn find_associated(d: Doc, o: Obj, mut out: Set<u32>, depth: u64) {
+    if depth > 100 { return }
+    if o is .Arr(xs) { for x in xs { find_associated(d, x, mut out, depth + 1) } }
+    let .Some(m) = o.dict() else { return }
+    if m.get("AF") is .Some(af) {
+        if af is .Ref(n, _) { let _ = out.insert(n) }
+        if d.resolve(af) is .Arr(xs) { for x in xs { if x is .Ref(n, _) { let _ = out.insert(n) } } }
+    }
+    for x in m.vals { find_associated(d, x, mut out, depth + 1) }
+}
+
+priv fn Pdfa.check_value(mut v: Pdfa, d: Doc, o: Obj, num: u32, linked: Set<u32>, depth: u64) {
+    if depth > 200 { return }
+    if o is .Arr(xs) {
+        if xs.len() > 8191 { v.bad("6.1.12-5", "", "", "an array has ${xs.len()} elements") }
+        for x in xs { v.check_value(d, x, 0, linked, depth + 1) }
+        return
+    }
+    let .Some(m) = o.dict() else { return }
+    if m.len() > 4095 { v.bad("6.1.12-6", "", "", "a dictionary has ${m.len()} entries") }
+    if o is .Stream(s) { v.check_stream_dict(d, s) }
+    if m.has("EF") && (d.get_name(m, "Type") == "Filespec" || d.get_name(m, "Type") == "F" || d.get_dict(m, "EF") is .Some(_)) {
+        v.check_file_spec(d, m, num != 0 && linked.contains(num))
+    }
+    for x in m.vals { v.check_value(d, x, 0, linked, depth + 1) }
+}
+
+priv fn Pdfa.check_stream_dict(mut v: Pdfa, d: Doc, s: Stream) {
+    for k in ["F", "FFilter", "FDecodeParms"] {
+        if s.dict.has(k) { v.bad("6.1.7-3", "6.1.7.1-3", "6.1.6.1-2", "a stream dictionary has the key $k") }
+    }
+    let names: Vec<str> = []
+    match d.get(s.dict, "Filter") {
+        .Name(n) => names.push(n.clone())
+        .Arr(xs) => { for x in xs { names.push(d.resolve(x).name_str().to_owned()) } }
+        _ => {}
+    }
+    for i in 0..names.len() {
+        let n: view str = names[i]
+        if v.part == 1 {
+            if n == "LZWDecode" { v.bad("6.1.10-1", "", "", "a stream uses the LZWDecode filter") }
+            continue
+        }
+        let ok = match n {
+            "ASCIIHexDecode" | "ASCII85Decode" | "FlateDecode" | "RunLengthDecode" | "CCITTFaxDecode" | "JBIG2Decode" | "DCTDecode" | "JPXDecode" => true
+            "Crypt" => {
+                let k = d.get_name(d.filter_parms(s.dict, i), "Name")
+                k == "Identity" || k == ""
+            }
+            _ => false
+        }
+        if !ok { v.bad("", "6.1.7.2-1", "6.1.6.2-1", "a stream uses the filter $n") }
+    }
+}
+
+priv fn is_mime(s: str) -> bool {
+    let b: [u8] = s
+    let slash: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '/' {
+            if slash > 0 || i == 0 || i + 1 == b.len() { return false }
+            slash = i
+        } else if !(is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '+' || c == '.' || c == '_') { return false }
+    }
+    slash > 0
+}
+
+priv fn Pdfa.check_file_spec(mut v: Pdfa, d: Doc, m: Dict, linked: bool) {
+    v.bad("6.1.11-1", "", "", "a file specification has embedded data")
+    if v.part == 1 { return }
+    if !(d.get(m, "F") is .Str(_)) || !(d.get(m, "UF") is .Str(_)) {
+        v.bad("", "6.8-2", "6.9-2", "the file specification of an embedded file lacks F or UF")
+    }
+    if v.part >= 3 {
+        if !(d.get(m, "AFRelationship") is .Name(_)) { v.bad("", "6.8-3", "6.9-4", "the file specification of an embedded file lacks AFRelationship") }
+        if !linked { v.bad("", "6.8-4", "", "an embedded file isn't associated with the document or a part of it") }
+    }
+}
+
+/// Checks the embedded files themselves. Parts 2 and 4 allow only PDF/A files.
+priv fn Pdfa.check_embedded(mut v: Pdfa, d: Doc, depth: u64) {
+    if v.part == 1 { return }
+    let done: Set<u32> = Set.new()
+    for n in 1..std.num.max(d.objs.len(), 1) { v.embedded_in(d, d.objs[n], n, mut done, depth, 0) }
+    v.place = ""
+}
+
+priv fn Pdfa.embedded_in(mut v: Pdfa, d: Doc, o: Obj, num: u64, mut done: Set<u32>, depth: u64, level: u64) {
+    if level > 100 { return }
+    if o is .Arr(xs) { for x in xs { v.embedded_in(d, x, num, mut done, depth, level + 1) } }
+    let .Some(m) = o.dict() else { return }
+    if d.get_dict(m, "EF") is .Some(ef) {
+        for x in ef.vals {
+            if x is .Ref(k, _) { if !done.insert(k) { continue } }
+            let .Stream(s) = d.resolve(x) else { continue }
+            v.place = "object $num"
+            if v.part >= 3 && !is_mime(std.text.from_utf8_lossy(name_bytes(d.get_name(s.dict, "Subtype")))) {
+                v.bad("", "6.8-1", "6.9-1", "an embedded file has no valid MIME type in Subtype")
+            }
+            if v.part == 2 || v.level is .A4 {
+                let ok = false
+                if depth < 4 {
+                    let data = d.decode(s) catch { _ => [] }
+                    let r = try check_pdfa_at(data, .None, depth + 1)
+                    if move r is .Ok(rep) {
+                        if rep.claimed is .Some(l) { ok = rep.conforms() && (l.part() <= 2 || (v.part == 4 && l.part() == 4)) }
+                    }
+                }
+                if !ok { v.bad("", "6.8-5", "6.9-3", "an embedded file isn't itself a valid PDF/A file of an allowed part") }
+            }
+        }
+    }
+    for x in m.vals { v.embedded_in(d, x, num, mut done, depth, level + 1) }
+}
+
+/// The catalog and what hangs off it.
+fn Pdfa.check_document(mut v: Pdfa, d: Doc, depth: u64) {
+    v.place = ""
+    let .Dict(c) = d.get(d.trailer, "Root") else { return }
+    if c.has("OCProperties") { v.bad("6.1.13-1", "", "", "the catalog has OCProperties") }
+    if v.part == 4 {
+        if d.get(c, "Version") is .Name(n) {
+            let b: [u8] = n
+            if !(b.len() == 3 && b[0] == '2' && b[1] == '.' && is_digit(b[2])) { v.bad("", "", "6.1.12-1", "the catalog's Version is $n") }
+        }
+    }
+    if d.get_bool(c, "NeedsRendering", false) { v.bad("", "6.4.2-2", "6.4.2-2", "the catalog has NeedsRendering") }
+    if c.has("Requirements") { v.bad("", "6.11-1", "6.12-1", "the catalog has Requirements") }
+    let has_files = false
+    if d.get_dict(c, "Names") is .Some(n) {
+        if n.has("AlternatePresentations") { v.bad("", "6.10-1", "6.11-1", "the name dictionary has AlternatePresentations") }
+        has_files = n.has("EmbeddedFiles")
+        if has_files { v.bad("6.1.11-2", "", "", "the name dictionary has EmbeddedFiles") }
+    }
+    if v.level is .A4f { if !has_files { v.bad("", "", "6.9-5", "a PDF/A-4f file must have EmbeddedFiles in its name dictionary") } }
+    v.check_embedded(d, depth)
+    v.check_permissions(d, c)
+    v.check_layers(d, c)
+    v.check_additional(d, c, "the catalog", ("6.6.2-3", "6.5.2-1"))
+    if c.get("OpenAction") is .Some(a) { v.check_action(d, a, 0) }
+    if d.get_dict(c, "Outlines") is .Some(o) {
+        let seen: Set<u32> = Set.new()
+        v.check_outline(d, o, mut seen, 0)
+    }
+    v.check_form(d, c)
+    v.check_signatures(d)
+    v.place = ""
+    v.check_structure(d, c)
+    let _ = v.check_intents(d, c)
+}
+
+priv fn Pdfa.check_permissions(mut v: Pdfa, d: Doc, c: Dict) {
+    let .Some(p) = d.get_dict(c, "Perms") else { return }
+    for k in p.keys {
+        if k == "DocMDP" || (k == "UR3" && v.part != 4) { continue }
+        v.bad("", "6.1.12-1", "6.1.11-1", "the permissions dictionary has the key $k")
+    }
+    if !p.has("DocMDP") || v.part == 4 { return }
+    for s in d.signatures() {
+        let .Some(f) = d.field(s.field) else { continue }
+        let .Some(m) = d.dict_at(f.id) else { continue }
+        let val = d.field_attr(m, "V")
+        let .Some(sig) = val.dict() else { continue }
+        for r in d.get_arr(sig, "Reference") ?? [] {
+            let .Some(x) = d.resolve(r).dict() else { continue }
+            for k in ["DigestLocation", "DigestMethod", "DigestValue"] {
+                if x.has(k) { v.bad("", "6.1.12-2", "", "a signature reference has the key $k") }
+            }
+        }
+    }
+}
+
+priv fn Pdfa.check_layers(mut v: Pdfa, d: Doc, c: Dict) {
+    if v.part == 1 { return }
+    let .Some(o) = d.get_dict(c, "OCProperties") else { return }
+    let groups: Vec<u32> = []
+    for g in d.get_arr(o, "OCGs") ?? [] { if g is .Ref(n, _) { groups.push(n) } }
+    let configs: Vec<Obj> = []
+    if o.has("D") { configs.push(o.take_copy("D")) }
+    for x in d.get_arr(o, "Configs") ?? [] { configs.push(x.clone()) }
+    let names: Vec<str> = []
+    for x in configs {
+        let .Some(m) = d.resolve(x).dict() else { continue }
+        let n = d.get_text(m, "Name") ?? ""
+        if n == "" && (v.part != 4 || !m.has("Name")) { v.bad("", "6.9-1", "6.10-1", "an optional content configuration has no Name") }
+        else if names.contains(n) { v.bad("", "6.9-2", "6.10-2", "two optional content configurations have the same Name") }
+        names.push(n)
+        if m.has("AS") { v.bad("", "6.9-4", "", "an optional content configuration has the key AS") }
+        if d.get_arr(m, "Order") is .Some(xs) {
+            let listed: Set<u32> = Set.new()
+            order_ids(d, xs, mut listed, 0)
+            for g in groups { if !listed.contains(g) { v.bad("", "6.9-3", "6.10-3", "Order doesn't list the optional content group in object $g") } }
+        }
+    }
+}
+
+priv fn order_ids(d: Doc, xs: [Obj], mut out: Set<u32>, depth: u64) {
+    if depth > 50 { return }
+    for x in xs {
+        if d.resolve(x) is .Arr(ys) { order_ids(d, ys, mut out, depth + 1) } else if x is .Ref(n, _) { let _ = out.insert(n) }
+    }
+}
+
+/// `/AA`. Parts 1 to 3 don't allow it; part 4 limits its triggers outside form fields.
+fn Pdfa.check_additional(mut v: Pdfa, d: Doc, m: Dict, what: str, rules: (str, str)) {
+    if !m.has("AA") { return }
+    v.bad(rules.0, rules.1, "", "$what has additional actions")
+    let .Some(a) = d.get_dict(m, "AA") else { return }
+    for i in 0..a.len() {
+        let k: view str = a.keys[i]
+        let free = d.get_name(m, "Subtype") == "Widget" || m.has("FT")
+        if !free && !(k is "E" | "X" | "D" | "U" | "Fo" | "Bl") { v.bad("", "", "6.6.3-1", "$what has an additional action for $k") }
+        v.check_action(d, a.vals[i], 0)
+    }
+}
+
+/// An action and the ones that follow it. A destination array is ignored.
+fn Pdfa.check_action(mut v: Pdfa, d: Doc, o: Obj, depth: u64) {
+    if depth > 32 { return }
+    let .Dict(m) = d.resolve(o) else { return }
+    let s = d.get_name(m, "S")
+    let ok = match s {
+        "GoTo" | "GoToR" | "Thread" | "URI" | "Named" | "SubmitForm" => true
+        "GoToE" => v.part != 1
+        "JavaScript" | "RichMediaExecute" | "GoToDp" => v.part == 4
+        "SetOCGState" | "GoTo3DView" => v.level is .A4e
+        _ => false
+    }
+    if !ok { v.bad("6.6.1-1", "6.5.1-1", "6.6.1-1", if s == "" { "an action has no type" } else { "there is an action of type $s" }) }
+    if s == "Named" {
+        let n = d.get_name(m, "N")
+        if !(n is "NextPage" | "PrevPage" | "FirstPage" | "LastPage") { v.bad("6.6.1-2", "6.5.1-2", "6.6.1-2", "there is a named action $n") }
+    }
+    match m.get("Next") {
+        .Some(x) => { if d.resolve(x) is .Arr(xs) { for y in xs { v.check_action(d, y, depth + 1) } } else { v.check_action(d, x, depth + 1) } }
+        .None => {}
+    }
+}
+
+priv fn Pdfa.check_outline(mut v: Pdfa, d: Doc, m: Dict, mut seen: Set<u32>, depth: u64) {
+    if depth > 100 { return }
+    let next: Obj = m.take_copy("First")
+    while next is .Ref(n, _) {
+        if !seen.insert(n) { return }
+        let .Some(x) = d.resolve(next).dict() else { return }
+        v.place = "bookmark in object $n"
+        if x.get("A") is .Some(a) { v.check_action(d, a, 0) }
+        v.check_outline(d, x, mut seen, depth + 1)
+        let after = x.take_copy("Next")
+        next = after
+    }
+    v.place = ""
+}
+
+priv fn Pdfa.check_form(mut v: Pdfa, d: Doc, c: Dict) {
+    let .Some(f) = d.get_dict(c, "AcroForm") else { return }
+    if d.get_bool(f, "NeedAppearances", false) { v.bad("6.9-1", "6.4.1-3", "6.4.1-2", "the form has NeedAppearances set") }
+    if f.has("XFA") { v.bad("", "6.4.2-1", "6.4.2-1", "the form has XFA data") }
+    let seen: Set<u32> = Set.new()
+    for x in d.get_arr(f, "Fields") ?? [] { v.check_field(d, x, mut seen, 0) }
+    v.place = ""
+}
+
+priv fn Pdfa.check_field(mut v: Pdfa, d: Doc, o: Obj, mut seen: Set<u32>, depth: u64) {
+    if depth > 100 { return }
+    if o is .Ref(n, _) {
+        if !seen.insert(n) { return }
+        v.place = "field in object $n"
+    }
+    let .Some(m) = d.resolve(o).dict() else { return }
+    // A widget that is no field of its own is checked with its page.
+    if m.has("T") || m.has("FT") || m.has("Kids") {
+        if m.has("AA") { v.bad("6.6.2-2", "6.4.1-2", "", "a form field has additional actions") }
+        if d.get_dict(m, "AA") is .Some(a) { for x in a.vals { v.check_action(d, x, 0) } }
+    }
+    for k in d.get_arr(m, "Kids") ?? [] { v.check_field(d, k, mut seen, depth + 1) }
+}
+
+priv fn Pdfa.check_signatures(mut v: Pdfa, d: Doc) {
+    if v.part == 1 || v.part == 4 { return }
+    for s in d.signatures() {
+        v.place = "signature ${s.field}"
+        let whole = false
+        if s.range.len() == 4 && s.range[0] == 0 {
+            let file = d.original.view_of()
+            let a = s.range[1]
+            let b = s.range[2]
+            let end = b + s.range[3]
+            // Later updates may follow, but what is signed must end where a revision ended.
+            if a < b && b <= file.len() && end <= file.len() && end > 5 {
+                let e = end
+                while e > 5 && is_space(file[e - 1]) { e -= 1 }
+                whole = file[a] == '<' && file[b - 1] == '>' && file[e - 1] == 'F' && file[e - 2] == 'O' && file[e - 3] == 'E'
+                if end < file.len() && whole { whole = end - e > 0 || !is_space(file[end]) }
+                for i in a + 1..b - 1 { if !is_hex(file[i]) && !is_space(file[i]) { whole = false } }
+            }
+        }
+        if !whole { v.bad("", "6.4.3-1", "", "the signature doesn't cover the whole file") }
+        if s.contents.len() == 0 { continue }
+        let (certs, signers) = pkcs7_counts(s.contents) catch { _ => (0u64, 0u64) }
+        if certs == 0 { v.bad("", "6.4.3-2", "", "the signature doesn't include the signer's certificate") }
+        if signers != 1 { v.bad("", "6.4.3-3", "", "the signature has $signers signers instead of one") }
+    }
+}
+
+/// How many certificates and signers a PKCS#7 object holds.
+priv fn pkcs7_counts(c: [u8]) -> (u64, u64) fails { Error } {
+    let top = der_kids(c, der_at(c, 0, c.len())?)?
+    if top.len() < 2 { fail .Invalid("not PKCS#7") }
+    let sd = der_kids(c, der_at(c, top[1].body.0, top[1].body.1)?)?
+    if sd.len() < 4 { fail .Invalid("not PKCS#7") }
+    let certs: u64 = 0
+    for e in sd { if e.tag == 0xA0 { certs += der_kids(c, e)?.len() } }
+    (certs, der_kids(c, sd[sd.len() - 1])?.len())
+}
+
+// Structure and language.
+
+const STD_TAGS_14: str = " Document Part Art Sect Div BlockQuote Caption TOC TOCI Index NonStruct Private P H H1 H2 H3 H4 H5 H6 L LI Lbl LBody Table TR TH TD Span Quote Note Reference BibEntry Code Link Figure Formula Form "
+const STD_TAGS_17: str = " THead TBody TFoot Annot Ruby RB RT RP Warichu WT WP "
+
+fn Pdfa.standard_tag(v: Pdfa, s: str) -> bool { STD_TAGS_14.contains(" $s ") || (v.part != 1 && STD_TAGS_17.contains(" $s ")) }
+
+priv fn Pdfa.check_structure(mut v: Pdfa, d: Doc, c: Dict) {
+    let .Some(root) = d.get_dict(c, "StructTreeRoot") else {
+        if v.tagged() { v.bad("6.8.3.3-1", "6.7.3.3-1", "", "the document has no structure tree") }
+        v.check_marked(d, c)
+        return
+    }
+    v.check_marked(d, c)
+    let roles: Dict = if d.get_dict(root, "RoleMap") is .Some(r) { r.to_owned() } else { Dict.new() }
+    let seen: Set<u32> = Set.new()
+    v.check_elements(d, root.take_copy("K"), roles, mut seen, 0)
+    v.place = ""
+}
+
+priv fn Pdfa.check_marked(mut v: Pdfa, d: Doc, c: Dict) {
+    if !v.tagged() { return }
+    let on = if d.get_dict(c, "MarkInfo") is .Some(m) { d.get_bool(m, "Marked", false) } else { false }
+    if !on { v.bad("6.8.2.2-1", "6.7.2.2-1", "", "MarkInfo doesn't say that the document is marked") }
+    if d.get(c, "Lang") is .Str(s) { v.check_language(s) }
+}
+
+/// Checks a language tag; empty means unknown and is allowed.
+fn Pdfa.check_language(mut v: Pdfa, s: [u8]) {
+    if !v.tagged() { return }
+    let t = decode_text(s)
+    if t == "" { return }
+    let first = true
+    let ok = true
+    for part in t.split("-") {
+        let b: [u8] = part
+        if b.len() == 0 || b.len() > 8 { ok = false }
+        for x in b {
+            let letter = (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z')
+            if !letter && (first || v.part == 1 || !is_digit(x)) { ok = false }
+        }
+        first = false
+    }
+    if !ok { v.bad("6.8.4-1", "6.7.4-1", "", "$t isn't a language tag") }
+}
+
+priv fn Pdfa.check_elements(mut v: Pdfa, d: Doc, o: Obj, roles: Dict, mut seen: Set<u32>, depth: u64) {
+    if depth > 200 { return }
+    if o is .Ref(n, _) { if !seen.insert(n) { return } }
+    let r = d.resolve(o)
+    if r is .Arr(xs) {
+        for x in xs { v.check_elements(d, x, roles, mut seen, depth + 1) }
+        return
+    }
+    let .Dict(m) = r else { return }
+    let s = d.get_name(m, "S")
+    if s == "" { return }
+    if o is .Ref(n, _) { v.place = "structure element in object $n" }
+    v.check_utf8_name(s, "the structure type")
+    if v.tagged() {
+        v.check_role(d, s, roles)
+        if d.get(m, "Lang") is .Str(l) { v.check_language(l) }
+    }
+    if v.part == 4 { if d.get(m, "ActualText") is .Str(t) { v.check_actual_text(t) } }
+    v.check_elements(d, m.take_copy("K"), roles, mut seen, depth + 1)
+}
+
+fn Pdfa.check_actual_text(mut v: Pdfa, t: [u8]) {
+    if has_private(decode_text(t)) { v.bad("", "", "6.2.10.8-1", "an ActualText entry has characters from a private use area") }
+}
+
+fn has_private(s: str) -> bool {
+    for ch in s.chars() {
+        let c: u32 = ch
+        if (c >= 0xE000 && c <= 0xF8FF) || c >= 0xF0000 { return true }
+    }
+    false
+}
+
+/// Names that stand for text must be UTF-8 (parts 2 to 4).
+fn Pdfa.check_utf8_name(mut v: Pdfa, n: str, what: str) {
+    if v.part == 1 { return }
+    let ok = true
+    let _ = std.text.from_utf8_slice(name_bytes(n)) catch { _ => {
+        ok = false
+        ""
+    } }
+    if !ok { v.bad("", "6.1.8-1", "6.1.7-1", "$what $n isn't valid UTF-8") }
+}
+
+priv fn Pdfa.check_role(mut v: Pdfa, d: Doc, tag: str, roles: Dict) {
+    let std_tag = v.standard_tag(tag)
+    if std_tag {
+        if roles.has(tag) { v.bad("", "6.7.3.4-3", "", "the standard structure type $tag is mapped to another") }
+        return
+    }
+    let cur = tag.clone()
+    let been: Vec<str> = []
+    while !v.standard_tag(cur) {
+        if been.contains(cur) {
+            v.bad("6.8.3.4-2", "6.7.3.4-2", "", "the role map goes round in a circle at $tag")
+            return
+        }
+        been.push(cur.clone())
+        let next = d.get_name(roles, cur)
+        if next == "" {
+            v.bad("6.8.3.4-1", "6.7.3.4-1", "", "the structure type $tag isn't mapped to a standard one")
+            return
+        }
+        cur = next
+    }
+}
+
+// Output intents.
+
+/// The profile class, colour space and major version from an ICC header.
+fn icc_header(data: [u8]) -> Option<(str, str, u8)> {
+    if data.len() < 128 { return .None }
+    .Some((std.text.from_utf8_lossy(data[12..16]), std.text.from_utf8_lossy(data[16..20]), data[8]))
+}
+
+/// Checks the output intents of a catalog or page and returns the PDF/A one.
+fn Pdfa.check_intents(mut v: Pdfa, d: Doc, owner: Dict) -> Output {
+    let out = Output { hash: [] }
+    let first: Option<Id> = .None
+    let mixed = false
+    let count: u64 = 0
+    for x in d.get_arr(owner, "OutputIntents") ?? [] {
+        let .Some(m) = d.resolve(x).dict() else { continue }
+        let s = d.get_name(m, "S")
+        let pdfa = s == "GTS_PDFA1"
+        if m.has("DestOutputProfileRef") && (v.part == 4 || s == "GTS_PDFX") { v.bad("", "6.2.3-3", "6.2.3-3", "an output intent has DestOutputProfileRef") }
+        if pdfa { count += 1 }
+        let .Some(p) = m.get("DestOutputProfile") else { continue }
+        let id = p.as_ref() ?? Id { num: 0 }
+        if first is .Some(f) { if f != id || id.num == 0 { mixed = true } } else { first = .Some(id) }
+        let data: Vec<u8> = if d.resolve(p) is .Stream(st) { d.decode(st) catch { _ => [] } } else { [] }
+        let good = false
+        if icc_header(data) is .Some(h) {
+            good = (h.0 == "prtr" || h.0 == "mntr") && (h.1 == "RGB " || h.1 == "CMYK" || h.1 == "GRAY") && h.2 < (if v.part == 1 { 3u8 } else { 5 })
+            if pdfa && out.space == "" {
+                out.space = h.1.clone()
+                out.num = id.num
+                out.hash = hash_bytes("SHA-256", data)
+            }
+        }
+        if !good { v.bad("6.2.2-1", "6.2.3-1", "6.2.3-1", "the output intent's profile isn't a printer or monitor profile for grey, RGB or CMYK of an allowed version") }
+    }
+    if mixed { v.bad("6.2.2-2", "6.2.3-2", "6.2.3-2", "the output intents have different profiles") }
+    if count > 1 { v.bad("", "", "6.2.3-4", "there is more than one PDF/A output intent") }
+    out
+}

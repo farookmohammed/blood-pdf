@@ -84,7 +84,7 @@ priv fn read_version(d: [u8]) -> (u8, u8) {
     if d.len() >= 8 && is_digit(d[5]) && d[6] == '.' && is_digit(d[7]) { (d[5] - '0', d[7] - '0') } else { (1, 4) }
 }
 
-priv fn find_startxref(d: [u8]) -> Option<u64> {
+fn find_startxref(d: [u8]) -> Option<u64> {
     let w: [u8] = "startxref"
     if d.len() < 12 { return .None }
     let i = d.len() - 9
@@ -113,7 +113,7 @@ priv fn Xref.set(mut x: Xref, n: u64, l: Loc, gen: u32) {
 }
 
 /// Follows `/Prev` and `/XRefStm` from the newest section to the oldest.
-priv fn read_chain(d: [u8], start: u64, mut x: Xref) -> bool fails { Error } {
+fn read_chain(d: [u8], start: u64, mut x: Xref) -> bool fails { Error } {
     let todo: Vec<u64> = [start]
     let seen: Vec<u64> = []
     let first = true
@@ -223,7 +223,7 @@ pub fn be_uint(d: [u8], at: u64, n: u64) -> u64 {
 }
 
 /// Every in-use entry must point at its own `N G obj`.
-priv fn check_xref(d: [u8], x: Xref) -> bool {
+fn check_xref(d: [u8], x: Xref) -> bool {
     for n in 1..std.num.max(x.locs.len(), 1) {
         if x.locs[n] is .At(off) {
             let p = off
@@ -391,7 +391,7 @@ priv fn unpack(doc: Doc, s: Stream) -> Vec<(u64, Obj)> fails { Error } {
 }
 
 /// Rebuilds the cross-reference by scanning for `N G obj`. The last definition of a number wins.
-priv fn rebuild(d: [u8]) -> Xref {
+fn rebuild(d: [u8]) -> Xref {
     let x = Xref { locs: [.Free], gens: [0], trailer: Dict.new() }
     let stms: Vec<(u64, u64)> = []
     let i: u64 = 0

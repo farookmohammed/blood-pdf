@@ -1,0 +1,489 @@
+/// XMP packets as the XMP specification models them: properties in namespaces, with simple,
+/// structured and array values. Stricter than `xml.blood`, which only looks values up.
+namespace bloodpdf
+
+@derive(Copy, Eq, Show)
+enum XmpForm { Simple, Struct, Bag, Seq, Alt }
+
+struct XmpNode {
+    ns: str
+    name: str
+    /// The prefix the packet writes the name with.
+    prefix: str
+    value: str = ""
+    form: XmpForm = XmpForm.Simple
+    lang: Option<str> = .None
+    kids: Vec<XmpNode>
+    /// Other qualifiers, only to notice duplicates.
+    quals: Vec<str>
+}
+
+struct XmpPacket {
+    props: Vec<XmpNode>
+    /// What follows `<?xpacket`.
+    header: str
+    utf8: bool
+    /// The packet has an `rdf:RDF` element.
+    found: bool
+}
+
+const NS_RDF: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+const NS_XML: str = "http://www.w3.org/XML/1998/namespace"
+
+fn XmpNode.is_array(n: XmpNode) -> bool { n.form is .Bag | .Seq | .Alt }
+/// A language alternative; an empty one counts.
+fn XmpNode.is_lang_alt(n: XmpNode) -> bool {
+    if !(n.form is .Alt) { return false }
+    for k in n.kids { if k.lang is .Some(_) { return true } }
+    n.kids.len() == 0
+}
+
+fn XmpNode.child(n: XmpNode, ns: str, key: str) -> Option<view XmpNode> { find_prop(n.kids, ns, key) }
+
+fn find_prop(xs: [XmpNode], ns: str, key: str) -> Option<view XmpNode> {
+    for i in 0..xs.len() { if xs[i].name == key && xs[i].ns == ns { return .Some(xs[i]) } }
+    .None
+}
+
+fn XmpPacket.prop(p: XmpPacket, ns: str, key: str) -> Option<view XmpNode> { find_prop(p.props, ns, key) }
+
+/// An attribute's value in the packet header, as in `<?xpacket begin="" bytes="1234"?>`.
+fn XmpPacket.header_attr(p: XmpPacket, key: str) -> bool {
+    let b: [u8] = p.header
+    let at: u64 = 0
+    while (try p.header.find_from(key, at)).ok() is .Some(i) {
+        let j = i + key.len()
+        while j < b.len() && is_space(b[j]) { j += 1 }
+        if j < b.len() && b[j] == '=' {
+            j += 1
+            while j < b.len() && is_space(b[j]) { j += 1 }
+            if j < b.len() && (b[j] == '"' || b[j] == '\'') { return true }
+        }
+        at = i + key.len()
+    }
+    false
+}
+
+// Namespace-aware XML.
+
+struct XAttr { ns: str, prefix: str, name: str, value: str }
+
+struct XElem {
+    ns: str
+    prefix: str
+    name: str
+    attrs: Vec<XAttr>
+    kids: Vec<XElem>
+    text: str
+    /// Something other than plain character data and elements, such as a CDATA section.
+    odd: bool
+}
+
+struct XReader { b: Vec<u8>, at: u64, ns: Vec<(str, str)>, header: str, before_rdf: bool }
+
+priv fn xml_bad(what: str, at: u64) -> Error { .Syntax { what: "XML: $what", at } }
+
+priv fn XReader.has(r: XReader, s: str) -> bool {
+    let k: [u8] = s
+    if r.at + k.len() > r.b.len() { return false }
+    r.b[r.at..r.at + k.len()] == k
+}
+
+priv fn XReader.skip(mut r: XReader) { while r.at < r.b.len() && is_space(r.b[r.at]) { r.at += 1 } }
+
+/// Moves past `end` and returns what was before it.
+priv fn XReader.until(mut r: XReader, end: str) -> str fails { Error } {
+    let k: [u8] = end
+    let from = r.at
+    while r.at + k.len() <= r.b.len() {
+        if r.b[r.at] == k[0] && r.b[r.at..r.at + k.len()] == k {
+            let s = std.text.from_utf8_lossy(r.b[from..r.at])
+            r.at += k.len()
+            return s
+        }
+        r.at += 1
+    }
+    fail xml_bad("missing $end", from)
+}
+
+priv fn XReader.word(mut r: XReader) -> str fails { Error } {
+    let from = r.at
+    while r.at < r.b.len() {
+        let c = r.b[r.at]
+        let first = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' || c >= 128
+        if !(first || (r.at > from && (is_digit(c) || c == '-' || c == '.'))) { break }
+        r.at += 1
+    }
+    if r.at == from { fail xml_bad("a name was expected", from) }
+    std.text.from_utf8_lossy(r.b[from..r.at])
+}
+
+/// Character data with its references resolved.
+priv fn xml_chars(b: [u8], at: u64, attr: bool) -> str fails { Error } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '<' { fail xml_bad("< in a value", at + i) }
+        if c != '&' {
+            out.push(if attr && is_space(c) { 32u8 } else { c })
+            i += 1
+            continue
+        }
+        let e = i + 1
+        while e < b.len() && b[e] != ';' { e += 1 }
+        if e >= b.len() { fail xml_bad("a reference without an end", at + i) }
+        let n = std.text.from_utf8_lossy(b[i + 1..e])
+        match n {
+            "amp" => out.push('&')
+            "lt" => out.push('<')
+            "gt" => out.push('>')
+            "quot" => out.push('"')
+            "apos" => out.push('\'')
+            _ => {
+                let k: [u8] = n
+                if k.len() < 2 || k[0] != '#' { fail xml_bad("the unknown entity $n", at + i) }
+                let hex = k[1] == 'x'
+                let v: u64 = 0
+                let from: u64 = if hex { 2 } else { 1 }
+                if from >= k.len() { fail xml_bad("a bad reference", at + i) }
+                for x in k[from..] {
+                    if hex && is_hex(x) { v = v * 16 + hex_val(x).to_u64() }
+                    else if !hex && is_digit(x) { v = v * 10 + (x - '0').to_u64() }
+                    else { fail xml_bad("a bad reference", at + i) }
+                    if v > 0x10FFFF { fail xml_bad("a reference to no character", at + i) }
+                }
+                let s: str = ""
+                push_cp(mut s, if v < 32 && v != 9 && v != 10 && v != 13 { 32 } else { v.to_u32() })
+                out.push_str(s)
+            }
+        }
+        i = e + 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn split_name(n: str, at: u64) -> (str, str) fails { Error } {
+    let p = n.split(":")
+    if p.len() == 1 { return ("", n.clone()) }
+    if p.len() > 2 || p[0] == "" || p[1] == "" { fail xml_bad("the name $n", at) }
+    (p[0].clone(), p[1].clone())
+}
+
+priv fn XReader.lookup(r: XReader, prefix: str) -> str fails { Error } {
+    if prefix == "xml" { return NS_XML.clone() }
+    let i = r.ns.len()
+    while i > 0 {
+        i -= 1
+        if r.ns[i].0 == prefix { return r.ns[i].1.clone() }
+    }
+    if prefix == "" { return "" }
+    fail xml_bad("the prefix $prefix isn't declared", r.at)
+}
+
+/// `<?target data?>`, with the reader after `<?`.
+priv fn XReader.instruction(mut r: XReader) fails { Error } {
+    let from = r.at
+    let s = r.until("?>")?
+    if s.starts_with("xpacket") && r.before_rdf { r.header = s[7..].clone() }
+    if from > 2 && s.starts_with("xml") && (s.len() == 3 || is_space(s.byte(3))) { fail xml_bad("an XML declaration that isn't at the start", from) }
+}
+
+priv fn XReader.element(mut r: XReader, depth: u64) -> XElem fails { Error } {
+    if depth > 200 { fail .Limit("XML nesting") }
+    let from = r.at
+    let tag = r.word()?
+    let scope = r.ns.len()
+    let raw: Vec<(str, str)> = []
+    let empty = false
+    while true {
+        let gap = r.at
+        r.skip()
+        if r.at >= r.b.len() { fail xml_bad("an unfinished tag", from) }
+        if r.has("/>") {
+            r.at += 2
+            empty = true
+            break
+        }
+        if r.b[r.at] == '>' {
+            r.at += 1
+            break
+        }
+        if r.at == gap { fail xml_bad("a space is missing between attributes", gap) }
+        let k = r.word()?
+        r.skip()
+        if !r.has("=") { fail xml_bad("an attribute without a value", r.at) }
+        r.at += 1
+        r.skip()
+        if !r.has("\"") && !r.has("'") { fail xml_bad("an attribute without quotes", r.at) }
+        let q: str = if r.has("\"") { "\"" } else { "'" }
+        r.at += 1
+        let p = r.at
+        while r.at < r.b.len() && r.b[r.at] != q.byte(0) { r.at += 1 }
+        if r.at >= r.b.len() { fail xml_bad("an unfinished attribute", p) }
+        let val = xml_chars(r.b[p..r.at], p, true)?
+        r.at += 1
+        for x in raw { if x.0 == k { fail xml_bad("the attribute $k twice", p) } }
+        if k == "xmlns" { r.ns.push(("", val.clone())) }
+        else if k.starts_with("xmlns:") {
+            if val == "" { fail xml_bad("an empty namespace", p) }
+            r.ns.push((k[6..].clone(), val.clone()))
+        }
+        raw.push((k, val))
+    }
+    let (prefix, name) = split_name(tag, from)?
+    let e = XElem { ns: r.lookup(prefix)?, prefix, name, attrs: [], kids: [], text: "", odd: false }
+    for x in raw {
+        if x.0 == "xmlns" || x.0.starts_with("xmlns:") { continue }
+        let (p, n) = split_name(x.0, from)?
+        let ns: str = if p == "" { "" } else { r.lookup(p)? }
+        for y in e.attrs { if y.ns == ns && y.name == n { fail xml_bad("the attribute $n twice", from) } }
+        e.attrs.push(XAttr { ns, prefix: p, name: n, value: x.1.clone() })
+    }
+    if e.ns == NS_RDF && e.name == "RDF" { r.before_rdf = false }
+    while !empty {
+        let p = r.at
+        while r.at < r.b.len() && r.b[r.at] != '<' { r.at += 1 }
+        if r.at >= r.b.len() { fail xml_bad("the element $tag isn't closed", from) }
+        if r.at > p { e.text.push(xml_chars(r.b[p..r.at], p, false)?) }
+        if r.has("</") {
+            r.at += 2
+            let end = r.word()?
+            r.skip()
+            if end != tag || !r.has(">") { fail xml_bad("$tag is closed by $end", r.at) }
+            r.at += 1
+            break
+        }
+        if r.has("<!--") {
+            r.at += 4
+            let _ = r.until("-->")?
+        } else if r.has("<![CDATA[") {
+            r.at += 9
+            let t = r.until("]]>")?
+            e.text.push(t)
+            e.odd = true
+        } else if r.has("<?") {
+            r.at += 2
+            r.instruction()?
+            e.odd = true
+        } else {
+            r.at += 1
+            e.kids.push(r.element(depth + 1)?)
+        }
+    }
+    r.ns.truncate(scope)
+    e
+}
+
+/// The bytes as UTF-8, and whether they were.
+priv fn xmp_utf8(data: [u8]) -> (Vec<u8>, bool) {
+    let n = data.len()
+    let wide = n >= 2 && ((data[0] == 0xFE && data[1] == 0xFF) || (data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0) != (data[1] == 0))
+    if wide {
+        let big = data[0] == 0xFE || data[0] == 0
+        if n >= 4 && ((data[2] == 0 && data[3] == 0) || (data[0] == 0 && data[1] == 0)) { return ([], false) }
+        let skip: u64 = if data[0] >= 0xFE { 2 } else { 0 }
+        let s: [u8] = utf16_text(data[skip..], big)
+        return (s.to_vec(), false)
+    }
+    let from: u64 = if n >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { 3 } else { 0 }
+    let out = data[from..].to_vec()
+    let latin = false
+    let head = std.text.from_utf8_lossy(data[from..std.num.min(n, from + 200)])
+    if head.starts_with("<?xml") {
+        if (try head.find("?>")).ok() is .Some(e) {
+            let first: str = head[..e].clone()
+            let decl = std.text.ascii_lower_str(first)
+            latin = decl.contains("iso-8859-1") || decl.contains("windows-1252")
+        }
+    }
+    if latin || (try std.text.from_utf8_slice(out)).ok() is .None {
+        let s: [u8] = std.text.from_windows_1252(out)
+        return (s.to_vec(), !latin)
+    }
+    (out, true)
+}
+
+/// Reads a packet. Fails when it isn't well-formed XML, or not RDF as XMP restricts it.
+fn read_xmp(data: [u8]) -> XmpPacket fails { Error } {
+    let (b, utf8) = xmp_utf8(data)
+    for i in 0..b.len() { if b[i] < 32 && b[i] != 9 && b[i] != 10 && b[i] != 13 { b[i] = 32 } }
+    let r = XReader { b, at: 0, ns: [], header: "", before_rdf: true }
+    let root: Option<XElem> = .None
+    while true {
+        r.skip()
+        if r.at >= r.b.len() { break }
+        if r.has("<?") {
+            r.at += 2
+            r.instruction()?
+        } else if r.has("<!--") {
+            r.at += 4
+            let _ = r.until("-->")?
+        } else if r.has("<!") || !r.has("<") || root is .Some(_) { fail xml_bad("content outside the root element", r.at) }
+        else {
+            r.at += 1
+            root = .Some(r.element(0)?)
+        }
+    }
+    let .Some(top) = root else { fail xml_bad("no element", 0) }
+    let p = XmpPacket { props: [], header: r.header.clone(), utf8, found: false }
+    if find_rdf(top) is .Some(rdf) {
+        p.found = true
+        if !only_space(rdf.text) { fail .Invalid("text in rdf:RDF") }
+        let about: str = ""
+        for k in rdf.kids {
+            if !is_rdf(k, "Description") { fail .Invalid("rdf:RDF holds ${k.name}") }
+            node_attrs(k, mut p.props, true, .Struct, mut about)?
+            prop_list(k, mut p.props, true, .Struct, 0)?
+        }
+    }
+    p
+}
+
+priv fn only_space(s: str) -> bool { s.trim().len() == 0 }
+
+priv fn is_rdf(e: XElem, n: str) -> bool { e.ns == NS_RDF && e.name == n }
+
+priv fn find_rdf(e: XElem) -> Option<view XElem> {
+    if is_rdf(e, "RDF") { return .Some(e) }
+    for i in 0..e.kids.len() { if find_rdf(e.kids[i]) is .Some(x) { return .Some(x) } }
+    .None
+}
+
+// RDF, as far as XMP allows it.
+
+/// The RDF term an attribute is, or empty.
+priv fn attr_term(e: XElem, a: XAttr) -> str {
+    let rdf = a.ns == NS_RDF || (a.ns == "" && a.name is "about" | "ID" && e.ns == NS_RDF)
+    if rdf && a.name is "about" | "ID" | "nodeID" | "li" | "parseType" | "Description" | "resource" | "RDF" | "datatype" | "aboutEach" | "aboutEachPrefix" | "bagID" { a.name.clone() } else { "" }
+}
+
+priv fn add_prop(mut out: Vec<XmpNode>, move n: XmpNode, top: bool, form: XmpForm) fails { Error } {
+    if n.ns == "" { fail .Invalid("${n.name} has no namespace") }
+    if n.ns == "http://purl.org/dc/1.1/" { n.ns = "http://purl.org/dc/elements/1.1/" }
+    let rdf = n.ns == NS_RDF
+    if rdf && n.name == "value" && (top || !(form is .Struct)) { fail .Invalid("a misplaced rdf:value") }
+    if rdf && n.name == "li" { if top || form is .Struct | .Simple { fail .Invalid("a misplaced rdf:li") } }
+    else if find_prop(out, n.ns, n.name) is .Some(_) { fail .Invalid("${n.name} is there twice") }
+    out.push(n)
+}
+
+priv fn node_attrs(e: XElem, mut out: Vec<XmpNode>, top: bool, form: XmpForm, mut about: str) fails { Error } {
+    let only: u64 = 0
+    for a in e.attrs {
+        match attr_term(e, a) {
+            "about" | "ID" | "nodeID" => {
+                only += 1
+                if only > 1 { fail .Invalid("about, ID and nodeID together") }
+                if top && attr_term(e, a) == "about" && a.value != "" {
+                    if about != "" && about != a.value { fail .Invalid("different rdf:about values") }
+                    about = a.value.clone()
+                }
+            }
+            "" => add_prop(mut out, XmpNode { ns: a.ns.clone(), name: a.name.clone(), prefix: a.prefix.clone(), value: a.value.clone(), kids: [], quals: [] }, top, form)?
+            _ => fail .Invalid("the attribute rdf:${a.name} on ${e.name}")
+        }
+    }
+}
+
+priv fn prop_list(e: XElem, mut out: Vec<XmpNode>, top: bool, form: XmpForm, depth: u64) fails { Error } {
+    if !only_space(e.text) || e.odd { fail .Invalid("text between the properties in ${e.name}") }
+    for k in e.kids { if !(top && k.prefix == "iX" && k.name == "changes") { add_prop(mut out, read_prop(k, depth + 1)?, top, form)? } }
+}
+
+priv fn read_prop(e: XElem, depth: u64) -> XmpNode fails { Error } {
+    if depth > 100 { fail .Limit("XMP nesting") }
+    let n = XmpNode { ns: e.ns.clone(), name: e.name.clone(), prefix: e.prefix.clone(), kids: [], quals: [] }
+    if e.ns == NS_RDF && e.name is "RDF" | "ID" | "about" | "parseType" | "resource" | "nodeID" | "datatype" | "Description" | "aboutEach" | "aboutEachPrefix" | "bagID" { fail .Invalid("rdf:${e.name} as a property") }
+    let full = e.kids.len() > 0 || e.text.len() > 0 || e.odd
+    // The first attribute that isn't xml:lang says what this is.
+    let kind: str = if e.attrs.len() > 3 { "empty" } else { "" }
+    for a in e.attrs {
+        if a.ns == NS_XML && a.name == "lang" {
+            n.lang = .Some(std.text.ascii_lower_str(a.value))
+            continue
+        }
+        if kind != "" { continue }
+        kind = if a.ns != NS_RDF { "empty" } else if a.name == "datatype" { "text" } else if a.name == "parseType" { a.value.clone() } else { "empty" }
+        if a.ns == NS_RDF && a.name == "parseType" && a.value != "Resource" { fail .Invalid("rdf:parseType ${a.value}") }
+    }
+    if kind == "" { kind = if !full { "empty" } else if e.kids.len() > 0 || e.odd { "node" } else { "text" } }
+    let none: str = ""
+    if kind == "text" || kind == "node" || kind == "Resource" {
+        for a in e.attrs {
+            let ok = (a.ns == NS_XML && a.name == "lang") || (a.ns == NS_RDF && (a.name == "ID" || (kind == "text" && a.name == "datatype") || (kind == "Resource" && a.name == "parseType")))
+            if !ok { fail .Invalid("the attribute ${a.name} on ${e.name}") }
+        }
+    }
+    match kind {
+        "text" => {
+            if e.kids.len() > 0 || e.odd { fail .Invalid("markup in the text of ${e.name}") }
+            n.value = e.text.clone()
+        }
+        "Resource" => {
+            n.form = .Struct
+            prop_list(e, mut n.kids, false, .Struct, depth)?
+            lift_value(mut n)?
+        }
+        "node" => {
+            if e.kids.len() != 1 || !only_space(e.text) || e.odd { fail .Invalid("${e.name} should hold one element") }
+            let k = e.kids[0]
+            n.form = if is_rdf(k, "Bag") { XmpForm.Bag } else if is_rdf(k, "Seq") { .Seq } else if is_rdf(k, "Alt") { .Alt } else { .Struct }
+            if k.ns == NS_RDF && k.name is "RDF" | "ID" | "about" | "parseType" | "resource" | "nodeID" | "datatype" | "li" | "aboutEach" | "aboutEachPrefix" | "bagID" { fail .Invalid("rdf:${k.name} as a node") }
+            if k.ns == "" { fail .Invalid("${k.name} has no namespace") }
+            node_attrs(k, mut n.kids, false, n.form, mut none)?
+            prop_list(k, mut n.kids, false, n.form, depth)?
+            lift_value(mut n)?
+        }
+        _ => {
+            if full { fail .Invalid("${e.name} has both content and property attributes") }
+            let value = false
+            let resource = false
+            let node = false
+            let fields = false
+            for a in e.attrs {
+                match attr_term(e, a) {
+                    "ID" => {}
+                    "resource" => {
+                        resource = true
+                        n.value = a.value.clone()
+                    }
+                    "nodeID" => node = true
+                    "" => {
+                        if a.ns == NS_RDF && a.name == "value" {
+                            value = true
+                            n.value = a.value.clone()
+                        } else if !(a.ns == NS_XML && a.name == "lang") { fields = true }
+                    }
+                    _ => fail .Invalid("the attribute rdf:${a.name} on ${e.name}")
+                }
+            }
+            if resource && (node || value) { fail .Invalid("rdf:resource together with rdf:value or rdf:nodeID") }
+            if fields && !value && !resource {
+                n.form = .Struct
+                for a in e.attrs {
+                    if attr_term(e, a) != "" || (a.ns == NS_XML && a.name == "lang") { continue }
+                    add_prop(mut n.kids, XmpNode { ns: a.ns.clone(), name: a.name.clone(), prefix: a.prefix.clone(), value: a.value.clone(), kids: [], quals: [] }, false, .Struct)?
+                }
+            }
+        }
+    }
+    n
+}
+
+/// A structure with an `rdf:value` field is really that value, and its other fields qualify it.
+priv fn lift_value(mut n: XmpNode) fails { Error } {
+    if !(n.form is .Struct) { return }
+    let at: Option<u64> = .None
+    for i in 0..n.kids.len() { if n.kids[i].ns == NS_RDF && n.kids[i].name == "value" { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let v = n.kids[i].clone()
+    if v.lang is .Some(_) {
+        if n.lang is .Some(_) { fail .Invalid("two languages for ${n.name}") }
+        n.lang = v.lang.clone()
+    }
+    for k in n.kids { if k.ns == NS_XML && k.name == "lang" { n.lang = .Some(k.value.clone()) } }
+    n.form = v.form
+    n.value = v.value.clone()
+    n.kids = v.kids.clone()
+}

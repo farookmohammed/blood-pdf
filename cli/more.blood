@@ -188,3 +188,13 @@ priv fn sign_file(a: [str], mut d: bloodpdf.Doc) needs { std.sys.Fs } fails { st
     let o = bloodpdf.SignInfo { name: k.certs[0].subject.clone(), reason: if a.len() > 5 { a[5].clone() } else { "" } }
     std.sys.Fs.write(a[2], d.sign(field, k, o)?)?
 }
+
+/// Prints every broken PDF/A rule, one on a line, and the verdict. An empty level takes the
+/// one the file names.
+priv fn validate(data: [u8], name: str) needs { std.sys.Stdio } fails { std.sys.IoError, bloodpdf.Error, Usage } {
+    let level = bloodpdf.PdfaLevel.from_name(name)
+    if name != "" && level is .None { fail Usage {} }
+    let r = bloodpdf.check_pdfa(data, level)?
+    for p in r.problems { say("${p.rule}\t${p.place}\t${p.message}")? }
+    say("${if r.conforms() { "conforms to" } else { "does not conform to" }} ${r.level.name()}")?
+}

@@ -1,0 +1,599 @@
+/// PDF/A checks on fonts and on the text shown with them.
+///
+/// A font is checked when text is shown with it. Text in rendering mode 3 is invisible, and
+/// most rules, embedding among them, don't apply to it.
+namespace bloodpdf
+
+/// A font that content uses, and what is known about it so far.
+struct PdfaFont {
+    kind: FontKind
+    m: Dict
+    /// The dictionary with the metrics and the descriptor: the descendant of a Type 0 font.
+    base: Dict
+    desc: Dict
+    subtype: str
+    name: str
+    key: str
+    /// The font program, if it is embedded under the right key and can be read.
+    program: Program
+    embedded: bool
+    symbolic: bool
+    /// Glyph names the PDF gives by code; empty where it gives none.
+    given: Vec<str>
+    has_enc: bool
+    widths: Vec<f64>
+    first: i64
+    missing: f64
+    /// Type 0: codes to CIDs, and the CID widths.
+    cmap: CMap
+    cid_widths: Map<u32, f64>
+    to_unicode: Option<CMap>
+    cid_unicode: Option<CMap>
+    /// Type 0: the CIDToGIDMap stream.
+    gids: Option<Vec<u8>>
+    /// Checked for visible text, and for invisible text.
+    seen: (bool, bool)
+    place: str
+    /// CIDs shown visibly, and glyph names.
+    used: Set<u32>
+    used_names: Set<str>
+}
+
+/// The predefined CMaps of ISO 32000 (Table 118), each group led by its character collection
+/// and the supplement in ISO 32000-1 and -2.
+const PDFA_CMAPS: str = "GB1 0 5 GB-EUC-H GB-EUC-V GBpc-EUC-H GBpc-EUC-V
+GB1 2 5 GBK-EUC-H GBK-EUC-V GBKp-EUC-H GBKp-EUC-V
+GB1 4 5 GBK2K-H GBK2K-V UniGB-UCS2-H UniGB-UCS2-V UniGB-UTF16-H UniGB-UTF16-V
+CNS1 0 7 B5pc-H B5pc-V ETen-B5-H ETen-B5-V ETenms-B5-H ETenms-B5-V CNS-EUC-H CNS-EUC-V
+CNS1 3 7 HKscs-B5-H HKscs-B5-V UniCNS-UCS2-H UniCNS-UCS2-V
+CNS1 4 7 UniCNS-UTF16-H UniCNS-UTF16-V
+Japan1 1 7 83pv-RKSJ-H 90pv-RKSJ-H Add-RKSJ-H Add-RKSJ-V EUC-H EUC-V H V
+Japan1 2 7 90ms-RKSJ-H 90ms-RKSJ-V 90msp-RKSJ-H 90msp-RKSJ-V Ext-RKSJ-H Ext-RKSJ-V
+Japan1 4 7 UniJIS-UCS2-H UniJIS-UCS2-V UniJIS-UCS2-HW-H UniJIS-UCS2-HW-V
+Japan1 5 7 UniJIS-UTF16-H UniJIS-UTF16-V
+Korea1 0 2 KSC-EUC-H KSC-EUC-V KSCpc-EUC-H
+Korea1 1 2 KSCms-UHC-H KSCms-UHC-V KSCms-UHC-HW-H KSCms-UHC-HW-V UniKS-UCS2-H UniKS-UCS2-V
+Korea1 2 2 UniKS-UTF16-H UniKS-UTF16-V
+Identity 0 0 Identity-H Identity-V"
+
+/// The ordering and supplement of a predefined CMap.
+priv fn cmap_collection(n: str, part: u64) -> Option<(str, i64)> {
+    for l in PDFA_CMAPS.lines() {
+        let w = l.split(" ")
+        for i in 3..w.len() {
+            if w[i] == n { return .Some((w[0].clone(), std.num.parse_i64(w[if part == 4 { 2u64 } else { 1u64 }]) ?? 0)) }
+        }
+    }
+    .None
+}
+
+/// A subset's name starts with six capitals and a plus sign.
+priv fn is_subset(n: str) -> bool {
+    let b: [u8] = n
+    if b.len() < 7 || b[6] != '+' { return false }
+    for c in b[0..6] { if c < 'A' || c > 'Z' { return false } }
+    true
+}
+
+/// The embedded program, if the descriptor has it under a key that suits the font.
+priv fn read_program(d: Doc, desc: Dict, subtype: str) -> (Program, bool) {
+    let old: str = match subtype { "TrueType" | "CIDFontType2" => "FontFile2", "Type1" | "MMType1" => "FontFile", _ => "" }
+    for k in ["FontFile3", old] {
+        if k == "" { continue }
+        if d.get(desc, k) is .Stream(s) {
+            if k == "FontFile3" {
+                let t = d.get_name(s.dict, "Subtype")
+                let ok = match subtype {
+                    "Type1" | "MMType1" => t is "Type1C" | "OpenType"
+                    "CIDFontType0" => t is "CIDFontType0C" | "OpenType"
+                    _ => t == "OpenType"
+                }
+                if !ok { continue }
+            }
+            let data: Vec<u8> = d.decode(s) catch { _ => [] }
+            if data.len() < 4 { return (.None, true) }
+            return (load_program(data), true)
+        }
+    }
+    (.None, false)
+}
+
+/// Finds a font the content selects, reading it the first time.
+fn PdfaWalk.load(mut w: PdfaWalk, d: Doc, o: Obj) -> Option<u64> {
+    let .Some(m) = d.resolve(o).dict() else { return .None }
+    let key = obj_key(o)
+    if w.font_keys.lookup(key) is .Some(i) { return .Some(i) }
+    let sub = d.get_name(m, "Subtype")
+    let kind: FontKind = match sub { "Type0" => .Type0, "Type3" => .Type3, "TrueType" => .TrueType, _ => .Type1 }
+    let base: Dict = m.to_owned()
+    if kind is .Type0 {
+        base = Dict.new()
+        if d.get_arr(m, "DescendantFonts") is .Some(xs) {
+            if xs.len() > 0 { if d.resolve(xs[0]).dict() is .Some(b) { base = b.to_owned() } }
+        }
+    }
+    let desc: Dict = if d.get_dict(base, "FontDescriptor") is .Some(x) { x.to_owned() } else { Dict.new() }
+    let subtype = d.get_name(base, "Subtype")
+    let (program, embedded) = read_program(d, desc, subtype)
+    let f = PdfaFont {
+        kind, m: m.to_owned(), base, desc, subtype, name: d.get_name(m, "BaseFont"), key: key.clone(), program, embedded
+        symbolic: false, given: Vec.filled(256, ""), has_enc: false, widths: [], first: 0, missing: 0.0
+        cmap: CMap.identity(false), cid_widths: Map.new(), to_unicode: .None, cid_unicode: .None, gids: .None
+        seen: (false, false), place: "", used: Set.new(), used_names: Set.new()
+    }
+    f.symbolic = (d.get_int(f.desc, "Flags", 0) & 4) != 0
+    if d.get(m, "ToUnicode") is .Stream(s) {
+        let data: Vec<u8> = d.decode(s) catch { _ => [] }
+        f.to_unicode = .Some(CMap.parse(data))
+    }
+    if kind is .Type0 {
+        // The library's own reader knows CMaps and widths.
+        let r = try d.load_font(m, w.names, [])
+        if move r is .Ok(g) {
+            f.cmap = g.cmap.clone()
+            f.cid_widths = g.cid_widths.clone()
+        }
+        f.missing = d.get_f64(f.base, "DW", 1000.0)
+        if d.get_dict(f.base, "CIDSystemInfo") is .Some(si) {
+            let ord = d.get_text(si, "Ordering") ?? ""
+            if ord is "Japan1" | "CNS1" | "GB1" | "Korea1" | "KR" { f.cid_unicode = CMap.collection_unicode("Adobe-$ord") }
+        }
+        if d.get(f.base, "CIDToGIDMap") is .Stream(s) {
+            let data: Vec<u8> = d.decode(s) catch { _ => [] }
+            f.gids = .Some(move data)
+        }
+    } else {
+        f.missing = d.get_f64(f.desc, "MissingWidth", 0.0)
+        f.first = d.get_int(m, "FirstChar", 0)
+        f.widths = d.get_nums(m, "Widths")
+        f.read_encoding(d)
+    }
+    w.fonts.push(move f)
+    let i = w.fonts.len() - 1
+    w.font_keys.insert(key, i)
+    .Some(i)
+}
+
+/// The glyph names the PDF itself gives.
+priv fn PdfaFont.read_encoding(mut f: PdfaFont, d: Doc) {
+    let e = d.get(f.m, "Encoding")
+    let b: Option<Vec<str>> = .None
+    if e is .Name(n) { b = base_encoding(n) }
+    if e is .Dict(x) { b = base_encoding(d.get_name(x, "BaseEncoding")) }
+    if b is .Some(t) {
+        f.has_enc = true
+        f.given = t.clone()
+        for i in 0..256 { if f.given[i] == "" { f.given[i] = ".notdef" } }
+    }
+    let .Dict(x) = e else { return }
+    let .Some(xs) = d.get_arr(x, "Differences") else { return }
+    f.has_enc = true
+    let code: u64 = 0
+    for o in xs {
+        match d.resolve(o) {
+            .Name(n) => {
+                if code < 256 { f.given[code] = n.clone() }
+                code += 1
+            }
+            v => { if v.as_int() is .Some(i) { code = std.num.max(i, 0).to_u64() } }
+        }
+    }
+}
+
+/// What the font program has for one code.
+struct PdfaGlyph { present: bool, gid: u32, name: str, width: Option<f64> }
+
+/// The width of a glyph in thousandths, or `None` when there's no telling.
+priv fn glyph_width(p: Program, gid: u32) -> Option<f64> {
+    match p {
+        .TrueType(t) => .Some(t.advance(gid) * 1000.0 / t.units)
+        .Cff(c) => {
+            let (_, w) = c.outline(gid)
+            match w { .Some(x) => .Some(x * c.matrix.a * 1000.0), .None => .None }
+        }
+        .None => .None
+    }
+}
+
+/// The glyph of a simple font for a code.
+priv fn PdfaFont.simple_glyph(f: PdfaFont, names: GlyphNames, code: u32) -> PdfaGlyph {
+    let n = f.given[code.to_u64()].clone()
+    match f.program {
+        .None => PdfaGlyph { present: true, gid: 0, name: n, width: .None }
+        .Cff(c) => {
+            if n == "" { n = c.encoding[code.to_u64()].clone() }
+            if n == "" { n = ".notdef" }
+            let g = c.glyph_named(n)
+            // A program that only keeps `.notdef` for the code has no glyph for it.
+            let has = if g is .Some(_) { true } else { false }
+            PdfaGlyph { present: has, gid: g ?? 0, name: n, width: glyph_width(f.program, g ?? 0) }
+        }
+        .TrueType(t) => {
+            let g: u32 = 0
+            if f.has_enc && !f.symbolic {
+                if n != "" && n != ".notdef" {
+                    let cp = names.code_point(n)
+                    if t.has_cmap(3, 1) && cp != 0 { g = t.map(3, 1, cp) }
+                    if g == 0 && t.has_cmap(1, 0) {
+                        let mac = table_names(ENC_MACROMAN)
+                        for k in 0..256 { if g == 0 && mac[k] == n { g = t.map(1, 0, k.to_u32()) } }
+                    }
+                    if g == 0 { g = t.glyph_named(n) }
+                }
+            } else {
+                if t.has_cmap(3, 0) { for hi in [0u32, 0xF000, 0xF100, 0xF200] { if g == 0 { g = t.map(3, 0, hi + code) } } }
+                if g == 0 { g = t.map(1, 0, code) }
+            }
+            let has = g != 0 && g.to_u64() < t.glyphs
+            if n == "" && !has { n = ".notdef" }
+            if f.symbolic && has { n = "" }
+            PdfaGlyph { present: has, gid: g, name: n, width: glyph_width(f.program, g) }
+        }
+    }
+}
+
+/// The glyph of a Type 0 font for a CID.
+priv fn PdfaFont.cid_glyph(f: PdfaFont, cid: u32) -> PdfaGlyph {
+    let (gid, has): (u32, bool) = match f.program {
+        .None => (0, true)
+        .Cff(c) => if c.is_cid {
+            let g = c.glyph_for_cid(cid)
+            (g, g != 0)
+        } else { (cid, cid != 0 && cid.to_u64() < c.glyph_count()) }
+        .TrueType(t) => {
+            let g = f.mapped(cid)
+            (g, g != 0 && g.to_u64() < t.glyphs)
+        }
+    }
+    PdfaGlyph { present: has, gid, name: if has { "" } else { ".notdef" }, width: glyph_width(f.program, gid) }
+}
+
+priv fn PdfaFont.mapped(f: PdfaFont, cid: u32) -> u32 {
+    if f.gids is .Some(m) {
+        let at = cid.to_u64() * 2
+        return if at + 1 < m.len() { u16_at(m, at).to_u32() } else { 0 }
+    }
+    cid
+}
+
+// Text.
+
+/// Text-showing operators: the strings among `xs`.
+fn Pdfa.show(mut v: Pdfa, mut w: PdfaWalk, d: Doc, xs: [Obj], res: PdfaRes, depth: u64) {
+    let mode = w.st.mode
+    if mode is 0 | 2 | 4 | 6 { v.use_color(mut w, d, res, true, depth) }
+    if mode is 1 | 2 | 5 | 6 { v.use_color(mut w, d, res, false, depth) }
+    let .Some(i) = w.st.font else { return }
+    let hidden = mode == 3
+    let done = if hidden { w.fonts[i].seen.1 } else { w.fonts[i].seen.0 }
+    if !done {
+        if hidden { w.fonts[i].seen.1 = true } else { w.fonts[i].seen.0 = true }
+        if w.fonts[i].place == "" { w.fonts[i].place = v.place.clone() }
+        v.check_font(d, w.names, w.fonts[i], hidden)
+    }
+    let speaks = w.marks.contains(true)
+    for x in xs {
+        let .Str(s) = x else { continue }
+        let at: u64 = 0
+        while at < s.len() {
+            let code = s[at].to_u32()
+            let n: u64 = 1
+            if w.fonts[i].kind is .Type0 {
+                let r = w.fonts[i].cmap.next_code(s, at)
+                code = r.0
+                n = std.num.max(r.1, 1)
+            }
+            at += n
+            let k = (i << 40) | (n << 36) | ((if hidden { 1u64 } else { 0 }) << 35) | ((if speaks { 1u64 } else { 0 }) << 34) | code.to_u64()
+            if !w.glyphs.insert(k) { continue }
+            v.check_glyph(mut w, d, i, code, n, hidden, speaks, res, depth)
+        }
+    }
+}
+
+priv fn Pdfa.check_glyph(mut v: Pdfa, mut w: PdfaWalk, d: Doc, i: u64, code: u32, n: u64, hidden: bool, speaks: bool, res: PdfaRes, depth: u64) {
+    let g = PdfaGlyph { present: true, gid: 0, name: "", width: .None }
+    let cid = code
+    let fname = w.fonts[i].name.clone()
+    let kind = w.fonts[i].kind
+    let want = w.fonts[i].missing
+    if kind is .Type0 {
+        cid = w.fonts[i].cmap.lookup(code, n) ?? 0
+        g = w.fonts[i].cid_glyph(cid)
+        want = w.fonts[i].cid_widths.lookup(cid) ?? want
+    } else {
+        let at = code.to_i64() - w.fonts[i].first
+        if at >= 0 && at.to_u64() < w.fonts[i].widths.len() { want = w.fonts[i].widths[at.to_u64()] }
+        if kind is .Type3 {
+            g.name = w.fonts[i].given[code.to_u64()].clone()
+            g.present = false
+            let proc: Obj = .Null
+            if d.get_dict(w.fonts[i].m, "CharProcs") is .Some(cp) { proc = cp.take_copy(g.name) }
+            if d.resolve(proc) is .Stream(s) {
+                g.present = true
+                let data: Vec<u8> = d.decode(s) catch { _ => [] }
+                let at: u64 = 0
+                if next_op(data, mut at) is .Some(op) {
+                    if op.name is "d0" | "d1" { if op.args.len() > 0 { g.width = op.args[0].as_f64() } }
+                }
+                let own = if d.get_dict(w.fonts[i].m, "Resources") is .Some(r) { PdfaRes { m: r.to_owned(), own: true } } else { PdfaRes { m: res.m.clone(), own: res.own } }
+                v.nested(mut w, d, s, "${w.fonts[i].key} ${g.name}", own, depth)
+            }
+        } else { g = w.fonts[i].simple_glyph(w.names, code) }
+    }
+    let known = kind is .Type3 || !(w.fonts[i].program is .None)
+    if !hidden && known {
+        if !g.present && code != 0 { v.bad("6.3.5-1", "6.2.11.4.1-2", "6.2.10.4.1-2", "font $fname has no glyph for the code $code") }
+        let _ = w.fonts[i].used.insert(cid)
+        if g.present && g.name != "" { let _ = w.fonts[i].used_names.insert(g.name.clone()) }
+        if g.width is .Some(have) {
+            if fabs(have - want) > 1.0 {
+                v.bad("6.3.6-1", "6.2.11.5-1", "6.2.10.5-1", "font $fname gives the code $code the width $want, but its program says ${std.f64.round(have)}")
+            }
+        }
+    }
+    if g.name == ".notdef" { v.bad("", "6.2.11.8-1", "6.2.10.9-1", "text refers to the .notdef glyph of the font $fname, by the code $code") }
+    v.check_meaning(w, i, code, n, cid, g.name, speaks)
+}
+
+/// The Unicode value of a code.
+priv fn Pdfa.check_meaning(mut v: Pdfa, w: PdfaWalk, i: u64, code: u32, n: u64, cid: u32, glyph: str, speaks: bool) {
+    if !v.unicode() && v.part != 4 { return }
+    let text: Option<str> = .None
+    if w.fonts[i].to_unicode is .Some(u) { text = u.text(code, n) }
+    let fname: view str = w.fonts[i].name
+    if text is .None && v.part != 4 {
+        let fine = false
+        if w.fonts[i].kind is .Type0 {
+            if w.fonts[i].cid_unicode is .Some(u) { fine = u.lookup(cid, 2) is .Some(_) }
+        } else {
+            let given: view str = w.fonts[i].given[code.to_u64()]
+            let nm: view str = if given != "" { given } else { glyph }
+            fine = (w.fonts[i].kind is .TrueType && (w.fonts[i].symbolic || !w.fonts[i].has_enc)) || w.names.listed(nm)
+        }
+        if !fine { v.bad("6.3.8-1", "6.2.11.7.2-1", "", "the code $code of the font $fname can't be mapped to Unicode") }
+    }
+    let .Some(t) = text else { return }
+    for c in t.chars() {
+        let u: u32 = c
+        if u == 0 || u == 0xFFFE || u == 0xFEFF { v.bad("", "6.2.11.7.2-2", "6.2.10.7-1", "ToUnicode of the font $fname maps the code $code to U+0000, U+FFFE or U+FEFF") }
+        let private = (u >= 0xE000 && u <= 0xF8FF) || (u >= 0xF0000 && u <= 0x10FFFD)
+        if private && !speaks && v.tagged() { v.bad("", "6.2.11.7.3-1", "", "the code $code of the font $fname means a private-use character, and there is no ActualText") }
+    }
+}
+
+/// The name is in the Adobe Glyph List or the ZapfDingbats list as it stands.
+priv fn GlyphNames.listed(g: GlyphNames, n: str) -> bool { g.to.contains(n) || g.dings.contains(n) }
+
+// Font dictionaries.
+
+priv fn Pdfa.check_font(mut v: Pdfa, d: Doc, names: GlyphNames, f: PdfaFont, hidden: bool) {
+    v.check_font_dict(d, f, f.m)
+    if f.kind is .Type0 {
+        v.check_font_dict(d, f, f.base)
+        v.check_composite(d, f, hidden)
+    }
+    if hidden || f.kind is .Type3 { return }
+    let fname: view str = f.name
+    if !f.embedded { v.bad("6.3.4-1", "6.2.11.4.1-1", "6.2.10.4.1-1", "the font $fname isn't embedded") }
+    else if f.program is .None { v.bad("6.3.4-1", "6.2.11.4.1-1", "6.2.10.4.1-1", "the program of the font $fname can't be read") }
+    if f.kind is .TrueType { v.check_truetype(d, names, f) }
+}
+
+priv fn Pdfa.check_font_dict(mut v: Pdfa, d: Doc, f: PdfaFont, m: Dict) {
+    let fname: view str = f.name
+    let sub = d.get_name(m, "Subtype")
+    if d.get_name(m, "Type") != "Font" { v.bad("6.3.2-1", "6.2.11.2-1", "6.2.10.2-1", "the font $fname has no Type, or not Font") }
+    if !(sub is "Type1" | "MMType1" | "TrueType" | "Type3" | "Type0" | "CIDFontType0" | "CIDFontType2") {
+        v.bad("6.3.2-2", "6.2.11.2-2", "6.2.10.2-2", "the font $fname has the Subtype $sub")
+    }
+    if sub != "Type3" && !(d.get(m, "BaseFont") is .Name(_)) { v.bad("6.3.2-3", "6.2.11.2-3", "6.2.10.2-3", "a font has no BaseFont") }
+    if sub is "Type1" | "MMType1" | "TrueType" | "Type3" {
+        let core = sub == "Type1" && !f.embedded && (if core_font_name(f.name) is .Some(c) { c == f.name } else { false })
+        if !core {
+            let a = d.get(m, "FirstChar").as_int()
+            let b = d.get(m, "LastChar").as_int()
+            if a is .None { v.bad("6.3.2-4", "6.2.11.2-4", "6.2.10.2-4", "the font $fname has no FirstChar") }
+            if b is .None { v.bad("6.3.2-5", "6.2.11.2-5", "6.2.10.2-5", "the font $fname has no LastChar") }
+            let n: i64 = if d.get_arr(m, "Widths") is .Some(xs) { xs.len().to_i64() } else { -1 }
+            if n < 0 || n != (b ?? 0) - (a ?? 0) + 1 { v.bad("6.3.2-6", "6.2.11.2-6", "6.2.10.2-6", "the font $fname has no Widths, or not one for each code from FirstChar to LastChar") }
+        }
+    }
+    if sub == "Type0" { return }
+    if d.get(f.desc, "FontFile3") is .Stream(s) {
+        let t = d.get_name(s.dict, "Subtype")
+        if !(t is "" | "Type1C" | "CIDFontType0C") && !(t == "OpenType" && v.part != 1) {
+            v.bad("6.3.2-7", "6.2.11.2-7", "6.2.10.2-7", "the program of the font $fname has the Subtype $t")
+        }
+    }
+}
+
+/// CMaps and the descendant of a Type 0 font.
+priv fn Pdfa.check_composite(mut v: Pdfa, d: Doc, f: PdfaFont, hidden: bool) {
+    let fname: view str = f.name
+    let enc = d.get(f.m, "Encoding")
+    let cname: str = match enc {
+        .Name(n) => n.clone()
+        .Stream(s) => d.get_name(s.dict, "CMapName")
+        _ => ""
+    }
+    let stream = if enc is .Stream(_) { true } else { false }
+    let identity = cname is "Identity-H" | "Identity-V"
+    if !identity {
+        let info = Dict.new()
+        if d.get_dict(f.base, "CIDSystemInfo") is .Some(x) { info = x.to_owned() }
+        let reg = d.get_text(info, "Registry") ?? ""
+        let ord = d.get_text(info, "Ordering") ?? ""
+        let sup = d.get_int(info, "Supplement", 0)
+        let creg = ""
+        let cord = ""
+        let csup: i64 = 0
+        if enc is .Stream(s) {
+            let ci = Dict.new()
+            match d.get(s.dict, "CIDSystemInfo") {
+                .Dict(x) => ci = x.clone()
+                .Arr(xs) => { if xs.len() > 0 { if d.resolve(xs[0]).dict() is .Some(x) { ci = x.to_owned() } } }
+                _ => {}
+            }
+            creg = d.get_text(ci, "Registry") ?? ""
+            cord = d.get_text(ci, "Ordering") ?? ""
+            csup = d.get_int(ci, "Supplement", 0)
+        } else if cmap_collection(cname, v.part) is .Some(c) {
+            creg = "Adobe"
+            cord = c.0.clone()
+            csup = c.1
+        }
+        if reg != creg || ord != cord || reg == "" || (v.part != 1 && sup > csup) {
+            v.bad("6.3.3.1-1", "6.2.11.3.1-1", "6.2.10.3.1-1", "the font $fname is for the character collection $reg-$ord-$sup, but its CMap for $creg-$cord-$csup")
+        }
+    }
+    if f.subtype == "CIDFontType2" && (if v.part == 1 { !hidden } else { f.embedded }) {
+        let g = d.get(f.base, "CIDToGIDMap")
+        if !(g is .Stream(_)) && !g.is_name("Identity") { v.bad("6.3.3.2-1", "6.2.11.3.2-1", "6.2.10.3.2-1", "the font $fname has no CIDToGIDMap") }
+    }
+    let known = identity || (v.part != 1 && cmap_collection(cname, v.part) is .Some(_))
+    if !stream && !known { v.bad("6.3.3.3-1", "6.2.11.3.3-1", "6.2.10.3.3-1", "the CMap $cname of the font $fname must be embedded") }
+    if enc is .Stream(s) {
+        let data: Vec<u8> = d.decode(s) catch { _ => [] }
+        let c = CMap.parse(data)
+        if (d.get_int(s.dict, "WMode", 0) == 1) != c.vertical { v.bad("6.3.3.3-2", "6.2.11.3.3-2", "6.2.10.3.3-2", "the CMap of the font $fname has another WMode in its dictionary than inside") }
+        for r in c.ranges {
+            if r.to.to_u64() + (r.hi - r.lo).to_u64() > 65535 { v.bad("6.1.12-10", "6.1.13-10", "", "the CMap of the font $fname has a CID over 65,535") }
+        }
+        let u = d.get(s.dict, "UseCMap")
+        if !(u is .Null) {
+            let n: str = match u {
+                .Name(x) => x.clone()
+                .Stream(x) => d.get_name(x.dict, "CMapName")
+                _ => ""
+            }
+            if cmap_collection(n, v.part) is .None { v.bad("", "6.2.11.3.3-3", "6.2.10.3.3-3", "the CMap of the font $fname uses the CMap $n, which isn't a predefined one") }
+        }
+    }
+}
+
+priv fn Pdfa.check_truetype(mut v: Pdfa, d: Doc, names: GlyphNames, f: PdfaFont) {
+    let fname: view str = f.name
+    let e = d.get(f.m, "Encoding")
+    let maps: u64 = 0
+    let sym = false
+    let win = false
+    let mac = false
+    let read = false
+    if f.program is .TrueType(t) {
+        maps = t.cmaps.len()
+        sym = t.has_cmap(3, 0)
+        win = t.has_cmap(3, 1)
+        mac = t.has_cmap(1, 0)
+        read = true
+    }
+    if f.symbolic {
+        if !(e is .Null) { v.bad("6.3.7-2", "6.2.11.6-3", "6.2.10.6-3", "the symbolic TrueType font $fname has an Encoding") }
+        if read {
+            if if v.part == 1 { maps != 1 } else if v.part == 4 { !sym && !mac } else { maps != 1 && !sym } {
+                v.bad("6.3.7-3", "6.2.11.6-4", "6.2.10.6-4", "the program of the symbolic TrueType font $fname has the wrong character maps")
+            }
+        }
+        return
+    }
+    let diffs = false
+    let odd: str = ""
+    let base: str = match e {
+        .Name(n) => n.clone()
+        .Dict(x) => {
+            if d.get_arr(x, "Differences") is .Some(xs) {
+                diffs = true
+                for o in xs { if d.resolve(o) is .Name(n) { if odd == "" && !names.to.contains(n) && n != ".notdef" { odd = n.clone() } } }
+            }
+            d.get_name(x, "BaseEncoding")
+        }
+        _ => ""
+    }
+    let ok = base is "MacRomanEncoding" | "WinAnsiEncoding"
+    if diffs { if v.part == 1 || (read && !win) || odd != "" { ok = false } }
+    if !ok { v.bad("6.3.7-1", "6.2.11.6-2", "6.2.10.6-2", "the TrueType font $fname isn't symbolic, and its Encoding isn't a plain MacRomanEncoding or WinAnsiEncoding") }
+    if read {
+        if if v.part == 4 { !win && !mac } else if sym { maps < 2 } else { maps == 0 } {
+            v.bad("", "6.2.11.6-1", "6.2.10.6-1", "the program of the TrueType font $fname has no character map for text")
+        }
+    }
+}
+
+/// CharSet and CIDSet, once every use of a font is known.
+fn Pdfa.finish_fonts(mut v: Pdfa, mut w: PdfaWalk, d: Doc) {
+    if v.part == 4 { return }
+    for i in 0..w.fonts.len() {
+        if !w.fonts[i].seen.0 || !is_subset(w.fonts[i].name) { continue }
+        v.place = w.fonts[i].place.clone()
+        if w.fonts[i].subtype is "Type1" | "MMType1" { v.check_charset(d, w.fonts[i]) }
+        if w.fonts[i].kind is .Type0 { v.check_cidset(d, w.fonts[i]) }
+    }
+}
+
+priv fn Pdfa.check_charset(mut v: Pdfa, d: Doc, f: PdfaFont) {
+    let fname: view str = f.name
+    let .Cff(c) = f.program else { return }
+    let listed: Set<str> = Set.new()
+    let cs = d.get(f.desc, "CharSet")
+    let there = false
+    if cs is .Str(s) {
+        there = true
+        for n in std.text.from_utf8_lossy(s).split("/") {
+            let t = std.text.trim(n)
+            if t != "" { let _ = listed.insert(t.clone()) }
+        }
+    }
+    if v.part == 1 {
+        if !there { v.bad("6.3.5-2", "", "", "the subset font $fname has no CharSet") } else {
+            for n in f.used_names.items() { if n != ".notdef" && !listed.contains(n) { v.bad("6.3.5-2", "", "", "the CharSet of the font $fname doesn't list $n") } }
+        }
+        return
+    }
+    if !there { return }
+    let real: Set<str> = Set.new()
+    for n in c.names { if n != ".notdef" && n != "" { let _ = real.insert(n.clone()) } }
+    let same = true
+    for n in real.items() { if !listed.contains(n) { same = false } }
+    for n in listed.items() { if n != ".notdef" && !real.contains(n) { same = false } }
+    if !same { v.bad("", "6.2.11.4.2-1", "", "the CharSet of the font $fname doesn't list just the glyphs in its program") }
+}
+
+priv fn Pdfa.check_cidset(mut v: Pdfa, d: Doc, f: PdfaFont) {
+    let fname: view str = f.name
+    if f.program is .None { return }
+    let set: Vec<u8> = []
+    let there = false
+    if d.get(f.desc, "CIDSet") is .Stream(s) {
+        there = true
+        set = d.decode(s) catch { _ => [] }
+    }
+    if v.part == 1 {
+        if !there { v.bad("6.3.5-3", "", "", "the subset font $fname has no CIDSet") } else {
+            for c in f.used.items() { if !bit_set(set, c.to_u64()) && f.cid_glyph(c).present { v.bad("6.3.5-3", "", "", "the CIDSet of the font $fname doesn't list the CID $c") } }
+        }
+        return
+    }
+    if !there { return }
+    let real: Set<u32> = Set.new()
+    match f.program {
+        .Cff(c) => {
+            if c.is_cid { for x in c.cids { let _ = real.insert(x) } }
+            else { for g in 0..c.glyph_count() { let _ = real.insert(g.to_u32()) } }
+        }
+        .TrueType(t) => {
+            let n = if f.gids is .Some(m) { m.len() / 2 } else { t.glyphs }
+            for c in 0..n {
+                let g = f.mapped(c.to_u32())
+                if g.to_u64() < t.glyphs && (g != 0 || f.gids is .None) { let _ = real.insert(c.to_u32()) }
+            }
+        }
+        .None => {}
+    }
+    let wrong = false
+    for c in real.items() { if c != 0 && !bit_set(set, c.to_u64()) { wrong = true } }
+    for c in 1..set.len() * 8 { if bit_set(set, c) && !real.contains(c.to_u32()) { wrong = true } }
+    if wrong { v.bad("", "6.2.11.4.2-2", "", "the CIDSet of the font $fname doesn't list just the CIDs in its program") }
+}
+
+/// Bits count from the high end of each byte.
+priv fn bit_set(b: [u8], i: u64) -> bool { i / 8 < b.len() && ((b[i / 8].to_u64() >> (7 - i % 8)) & 1) != 0 }
