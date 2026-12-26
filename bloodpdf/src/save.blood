@@ -10,6 +10,8 @@ pub struct SaveOptions {
     pub garbage: bool = true
     /// Encrypt the output; `None` keeps the document's own encryption, if any.
     pub encrypt: Option<EncryptOptions> = .None
+    /// Encrypt to certificates instead of with passwords; not together with `encrypt`.
+    pub encrypt_to: Option<CertEncryptOptions> = .None
 }
 
 /// Writes one object in PDF syntax.
@@ -199,15 +201,28 @@ pub fn Doc.save(d: Doc, o: SaveOptions) -> Vec<u8> fails { Error } {
     let version = d.version
     let salt: Vec<u8> = []
     if o.encrypt is .Some(e) { salt = e.entropy.clone() }
+    if o.encrypt_to is .Some(e) {
+        if o.encrypt is .Some(_) { fail .Invalid("choose either passwords or certificates") }
+        salt = e.entropy.clone()
+    }
     let (id0, id1) = id_pair(d, salt)
     let crypt: Option<Crypt> = d.crypt.clone()
     let rng = Rng.new(id1)
-    if o.encrypt is .Some(e) {
+    let how: Cipher = .None
+    if o.encrypt is .Some(_) || o.encrypt_to is .Some(_) {
         // Attachments that couldn't be decrypted would end up encrypted twice.
         if crypt is .Some(c) { if c.files_locked { fail .WrongPassword } }
-        rng = Rng.new(e.entropy)
-        crypt = .Some(make_crypt(e, id0, mut rng)?)
-        let need: u8 = if e.cipher is .Aes256 { 7 } else if e.cipher is .Aes128 { 6 } else { 4 }
+        if o.encrypt is .Some(e) {
+            rng = Rng.new(e.entropy)
+            crypt = .Some(make_crypt(e, id0, mut rng)?)
+            how = e.cipher
+        }
+        if o.encrypt_to is .Some(e) {
+            rng = Rng.new(e.entropy)
+            crypt = .Some(make_pubsec(e, mut rng)?)
+            how = e.cipher
+        }
+        let need: u8 = if how is .Aes256 { 7 } else if how is .Aes128 { 6 } else { 4 }
         if version.0 == 1 && version.1 < need { version = (1, need) }
     } else if crypt is .Some(c) { rng = Rng.new(fresh_seed(c, id1, d)) }
     if o.object_streams && version.0 == 1 && version.1 < 5 { version = (1, 5) }

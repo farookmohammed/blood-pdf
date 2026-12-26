@@ -355,6 +355,7 @@ pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } {
             let .Some(cv) = curve_named(o) else { fail .Unsupported("elliptic curve $o") }
             (der(0x30, der_oid("1.2.840.10045.4.3.2")), ecdsa_sign(cv, k, h)?)
         }
+        .X25519(_) => fail .Unsupported("signing with an X25519 key")
     }
     if !c.checks(alg, "SHA-256", der(0x31, body), sig)? { fail .Invalid("the private key does not belong to the first certificate") }
     let si = der_join(0x30, [

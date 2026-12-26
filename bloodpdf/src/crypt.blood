@@ -80,7 +80,7 @@ pub fn Permissions.from_bits(bits: i32) -> Permissions {
     }
 }
 
-/// The permissions the current password grants; everything when unencrypted or opened as owner.
+/// The permissions the current password or key grants; everything when unencrypted or opened as owner.
 pub fn Doc.permissions(d: Doc) -> Permissions {
     match d.crypt {
         .Some(c) => if c.owner { Permissions {} } else { Permissions.from_bits(c.p) }
@@ -206,6 +206,13 @@ priv fn cf_named(d: Doc, enc: Dict, n: str) -> Cipher {
     .None
 }
 
+fn Crypt.read_filters(mut c: Crypt, d: Doc, enc: Dict) {
+    c.strings = cf_cipher(d, enc, "StrF")
+    c.streams = cf_cipher(d, enc, "StmF")
+    if d.get(enc, "CF") is .Dict(m) { for k in m.keys { c.named.push((k.clone(), cf_named(d, enc, k))) } }
+    c.files = if enc.has("EFF") { cf_cipher(d, enc, "EFF") } else { c.streams }
+}
+
 priv fn str_bytes(d: Doc, m: Dict, k: str) -> Vec<u8> {
     if d.get(m, k) is .Str(s) { s.clone() } else { [] }
 }
@@ -230,10 +237,7 @@ pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
         v, r, key: [], strings: .Rc4, streams: .Rc4, files: .Rc4, files_locked: false, named: [], p, encrypt_metadata: enc_meta, owner: false, dict: resolved_dict(d, enc, 0)
     }
     if v >= 4 {
-        c.strings = cf_cipher(d, enc, "StrF")
-        c.streams = cf_cipher(d, enc, "StmF")
-        if d.get(enc, "CF") is .Dict(m) { for k in m.keys { c.named.push((k.clone(), cf_named(d, enc, k))) } }
-        c.files = if enc.has("EFF") { cf_cipher(d, enc, "EFF") } else { c.streams }
+        c.read_filters(d, enc)
     }
     // With the page content in the clear, a missing password only closes the attachments.
     let only_files = c.strings is .None && c.streams is .None
@@ -492,7 +496,15 @@ priv fn resolved_dict(d: Doc, m: Dict, depth: u64) -> Dict {
     let out = Dict.new()
     for k in m.keys {
         let v = d.get(m, k)
-        if v is .Dict(x) { if depth < 4 { out.set(k, .Dict(resolved_dict(d, x, depth + 1))) } } else { out.set(k, v.to_owned()) }
+        match v {
+            .Dict(x) => { if depth < 4 { out.set(k, .Dict(resolved_dict(d, x, depth + 1))) } }
+            .Arr(xs) => {
+                let ys: Vec<Obj> = []
+                for x in xs { ys.push(d.resolve(x).to_owned()) }
+                out.set(k, .Arr(ys))
+            }
+            x => out.set(k, x.to_owned())
+        }
     }
     out
 }

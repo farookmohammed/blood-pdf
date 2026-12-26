@@ -39,6 +39,18 @@ let file = n.save(bloodpdf.SaveOptions {})?
 Encrypting needs unpredictable bytes. The library has no random source of its own, so pass 32
 of them in `EncryptOptions.entropy`, for example from `std.sys.Random`.
 
+Files can also be encrypted to certificates, so that only the owners of the matching private
+keys can open them:
+
+```blood
+let ann = bloodpdf.Recipient { cert: bloodpdf.read_certificates(ann_pem)?[0].clone(), owner: true }
+let bob = bloodpdf.Recipient { cert: bloodpdf.read_certificates(bob_pem)?[0].clone(), permissions: bloodpdf.Permissions { print: false } }
+let o = bloodpdf.CertEncryptOptions { recipients: [ann, bob], entropy: random_32_bytes }
+let locked = d.save(bloodpdf.SaveOptions { encrypt_to: .Some(o) })?
+
+let e = bloodpdf.open_with_key(locked, bloodpdf.Signer.from_pem(bob_key_and_certificate)?)?
+```
+
 ## Command line
 
 `cli` is a program built on the library. It has commands for most of what the library does.
@@ -50,6 +62,8 @@ blood build --release -o bpdf
 ./bpdf text in.pdf
 ./bpdf render in.pdf page 150
 ./bpdf merge out.pdf a.pdf b.pdf
+./bpdf encryptto in.pdf out.pdf ann.pem bob.pem
+./bpdf text out.pdf key=bob-key.pem key=bob.pem
 ```
 
 ## Tests
@@ -60,14 +74,15 @@ blood test
 
 The tests need nothing but the compiler. They check the code against published vectors and
 against files made by other programs (libjpeg, OpenJPEG, libtiff, jbig2enc, ReportLab, qpdf,
-PDFium, pyHanko), which are stored in `bloodpdf/src/data/fixtures.blood`.
+PDFium, pyHanko, PDFBox, OpenSSL), which are stored in `bloodpdf/src/data/fixtures.blood` and
+`cert_fixtures.blood`.
 
 ## Layout
 
 | Files in `bloodpdf/src` | What they do |
 | --- | --- |
 | `obj` `lexer` `open` `save` `filters` `textstring` | Objects, parsing, repair, writing |
-| `cipher` `crypt` `der` `sign` | Encryption, certificates, signatures |
+| `cipher` `cipher_old` `crypt` `pubsec` `der` `sign` | Encryption, certificates, signatures |
 | `page` `merge` | Page tree, import, split, overlay, merge |
 | `encoding` `cmap` `ttf` `cff` `font` `outfont` | Fonts, for reading and for writing |
 | `text` `bidi` | Text extraction and search |
@@ -76,7 +91,7 @@ PDFium, pyHanko), which are stored in `bloodpdf/src/data/fixtures.blood`.
 | `canvas` `annot` `annot_draw` `forms` `nav` `docinfo` `xml` | Drawing, annotations, forms, bookmarks, metadata |
 | `*_tests` | Tests |
 
-`tools/gen_data.py` and `tools/gen_fixtures.py` rebuild the tables in `src/data`. Their sources
+`tools/gen_data.py`, `tools/gen_fixtures.py` and `tools/gen_cert_fixtures.py` rebuild the tables in `src/data`. Their sources
 and licenses are in [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## License
