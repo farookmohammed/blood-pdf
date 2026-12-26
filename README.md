@@ -78,3 +78,8 @@ PDFium, pyHanko), which are stored in `bloodpdf/src/data/fixtures.blood`.
 
 `tools/gen_data.py` and `tools/gen_fixtures.py` rebuild the tables in `src/data`. Their sources
 and licenses are in [THIRD-PARTY.md](THIRD-PARTY.md).
+
+## License
+
+[MIT](LICENSE). The bundled font and character data keeps its own licenses, listed in
+[THIRD-PARTY.md](THIRD-PARTY.md).
