@@ -92,6 +92,13 @@ priv fn read_program(d: Doc, desc: Dict, subtype: str) -> (Program, bool) {
             }
             let data: Vec<u8> = d.decode(s) catch { _ => [] }
             if data.len() < 4 { return (.None, true) }
+            // The bytes must be in the format the key stands for: no bare CFF in OpenType
+            // clothes, no font collections, no PFB segment headers.
+            let bare = data[0] == 1
+            let kind = d.get_name(s.dict, "Subtype")
+            if k == "FontFile3" && kind != "OpenType" && !bare { return (.None, true) }
+            if k == "FontFile2" && u32_at(data, 0) == 0x74746366 { return (.None, true) }
+            if k == "FontFile" && data[0] == 0x80 { return (.None, true) }
             return (load_program(data), true)
         }
     }
@@ -160,9 +167,15 @@ priv fn PdfaFont.read_encoding(mut f: PdfaFont, d: Doc) {
     let b: Option<Vec<str>> = .None
     if e is .Name(n) { b = base_encoding(n) }
     if e is .Dict(x) { b = base_encoding(d.get_name(x, "BaseEncoding")) }
+    if b is .Some(_) { f.has_enc = true } else if !f.embedded && !(f.kind is .Type3) {
+        // Nothing but the font's usual encoding to go by.
+        let own = core_font_name(f.name) ?? ""
+        b = base_encoding("StandardEncoding")
+        if own == "Symbol" || own == "ZapfDingbats" { if CoreFont.load(own) is .Some(c) { b = .Some(c.encoding.clone()) } }
+    }
     if b is .Some(t) {
-        f.has_enc = true
         f.given = t.clone()
+        if f.kind is .TrueType && f.given[202] == "space" { for p in MAC_EXTRAS { f.given[p.0] = p.1.clone() } }
         for i in 0..256 { if f.given[i] == "" { f.given[i] = ".notdef" } }
     }
     let .Dict(x) = e else { return }
@@ -179,6 +192,13 @@ priv fn PdfaFont.read_encoding(mut f: PdfaFont, d: Doc) {
         }
     }
 }
+
+/// The names that TrueType fonts add to MacRomanEncoding (ISO 32000-1, 9.6.6.4).
+const MAC_EXTRAS: [(u64, str); 16] = [
+    (173, "notequal"), (176, "infinity"), (178, "lessequal"), (179, "greaterequal"), (182, "partialdiff"), (183, "summation")
+    (184, "product"), (185, "pi"), (186, "integral"), (189, "Omega"), (195, "radical"), (197, "approxequal"), (198, "Delta")
+    (215, "lozenge"), (219, "Euro"), (240, "apple")
+]
 
 /// What the font program has for one code.
 struct PdfaGlyph { present: bool, gid: u32, name: str, width: Option<f64> }
@@ -214,10 +234,11 @@ priv fn PdfaFont.simple_glyph(f: PdfaFont, names: GlyphNames, code: u32) -> Pdfa
                 // Without a base encoding, Differences build on StandardEncoding.
                 if n == "" { n = table_names(ENC_STANDARD)[code.to_u64()].clone() }
                 if n != "" && n != ".notdef" {
-                    let cp = names.code_point(n)
+                    let cp = names.exact_point(n)
                     if t.has_cmap(3, 1) && cp != 0 { g = t.map(3, 1, cp) }
                     if g == 0 && t.has_cmap(1, 0) {
                         let mac = table_names(ENC_MACROMAN)
+                        for p in MAC_EXTRAS { mac[p.0] = p.1.clone() }
                         for k in 0..256 { if g == 0 && mac[k] == n { g = t.map(1, 0, k.to_u32()) } }
                     }
                     if g == 0 { g = t.glyph_named(n) }
@@ -227,8 +248,7 @@ priv fn PdfaFont.simple_glyph(f: PdfaFont, names: GlyphNames, code: u32) -> Pdfa
                 if g == 0 { g = t.map(1, 0, code) }
             }
             let has = g != 0 && g.to_u64() < t.glyphs
-            if n == "" && !has { n = ".notdef" }
-            if f.symbolic && has { n = "" }
+            if f.symbolic { n = "" } else if n == "" && !has { n = ".notdef" }
             PdfaGlyph { present: has, gid: g, name: n, width: glyph_width(f.program, g) }
         }
     }
@@ -238,7 +258,10 @@ priv fn PdfaFont.simple_glyph(f: PdfaFont, names: GlyphNames, code: u32) -> Pdfa
 priv fn PdfaFont.cid_glyph(f: PdfaFont, cid: u32) -> PdfaGlyph {
     let (gid, has): (u32, bool) = match f.program {
         .None => (0, true)
-        .Cff(c) => if c.is_cid {
+        .Cff(c) => if f.subtype == "CIDFontType2" {
+            let g = f.mapped(cid)
+            (g, g != 0 && g.to_u64() < c.glyph_count())
+        } else if c.is_cid {
             let g = c.glyph_for_cid(cid)
             (g, g != 0)
         } else { (cid, cid != 0 && cid.to_u64() < c.glyph_count()) }
@@ -353,6 +376,7 @@ priv fn Pdfa.check_meaning(mut v: Pdfa, w: PdfaWalk, i: u64, code: u32, n: u64, 
             let nm: view str = if given != "" { given } else { glyph }
             fine = w.names.listed(nm)
         }
+        if fine && !(w.fonts[i].kind is .Type0) { text = w.names.to.lookup(if w.fonts[i].given[code.to_u64()] != "" { w.fonts[i].given[code.to_u64()].clone() } else { glyph.clone() }) }
         if !fine { v.bad("6.3.8-1", "6.2.11.7.2-1", "", "the code $code of the font $fname can't be mapped to Unicode") }
     }
     let .Some(t) = text else { return }
@@ -584,7 +608,8 @@ priv fn Pdfa.check_cidset(mut v: Pdfa, d: Doc, f: PdfaFont) {
             else { for g in 0..c.glyph_count() { let _ = real.insert(g.to_u32()) } }
         }
         .TrueType(t) => {
-            let n = if f.gids is .Some(m) { m.len() / 2 } else { t.glyphs }
+            // Glyphs after the last one with metrics of its own may be left out.
+            let n = if f.gids is .Some(m) { m.len() / 2 } else { std.num.min(t.glyphs, t.hmetrics) }
             for c in 0..n {
                 let g = f.mapped(c.to_u32())
                 if g.to_u64() < t.glyphs && (g != 0 || f.gids is .None) { let _ = real.insert(c.to_u32()) }
@@ -594,7 +619,7 @@ priv fn Pdfa.check_cidset(mut v: Pdfa, d: Doc, f: PdfaFont) {
     }
     let wrong = false
     for c in real.items() { if c != 0 && !bit_set(set, c.to_u64()) { wrong = true } }
-    for c in 1..set.len() * 8 { if bit_set(set, c) && !real.contains(c.to_u32()) { wrong = true } }
+    for c in 1..set.len() * 8 { if bit_set(set, c) && !real.contains(c.to_u32()) && !f.cid_glyph(c.to_u32()).present { wrong = true } }
     if wrong { v.bad("", "6.2.11.4.2-2", "", "the CIDSet of the font $fname doesn't list just the CIDs in its program") }
 }
 

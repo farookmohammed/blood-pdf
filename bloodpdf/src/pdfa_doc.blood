@@ -356,6 +356,10 @@ priv fn Pdfa.check_structure(mut v: Pdfa, d: Doc, c: Dict) {
     }
     v.check_marked(d, c)
     let roles: Dict = if d.get_dict(root, "RoleMap") is .Some(r) { r.to_owned() } else { Dict.new() }
+    for i in 0..roles.len() {
+        v.check_utf8_name(roles.keys[i], "the structure type")
+        v.check_utf8_name(d.resolve(roles.vals[i]).name_str(), "the structure type")
+    }
     let seen: Set<u32> = Set.new()
     v.check_elements(d, root.take_copy("K"), roles, mut seen, 0)
     v.place = ""

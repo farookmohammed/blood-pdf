@@ -227,6 +227,8 @@ fn check_xref(d: [u8], x: Xref) -> bool {
     for n in 1..std.num.max(x.locs.len(), 1) {
         if x.locs[n] is .At(off) {
             let p = off
+            // Some producers list a missing object at offset 0.
+            if off == 0 { continue }
             if off >= d.len() { return false }
             let ok = (read_uint(d, mut p) ?? 0) == n && read_uint(d, mut p) is .Some(_) && eat_word(d, mut p, "obj")
             if !ok { return false }
@@ -364,7 +366,7 @@ priv fn refs_in(doc: Doc, m: Dict, depth: u64, mut out: Vec<u32>) {
     }
 }
 
-priv fn load_one(d: [u8], off: u64, locs: [Loc]) -> Obj {
+fn load_one(d: [u8], off: u64, locs: [Loc]) -> Obj {
     let p = off
     let _ = read_uint(d, mut p)
     let _ = read_uint(d, mut p)

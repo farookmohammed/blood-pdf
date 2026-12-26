@@ -44,6 +44,7 @@ fn Pdfa.check_file(mut v: Pdfa, doc: Doc, raw: [u8]) {
         if !xr.trailer.has("ID") { v.bad("6.1.3-1", "6.1.3-1", "6.1.3-1", "the trailer has no ID") }
     }
     let live: u64 = 0
+    let packs: Set<u32> = Set.new()
     for n in 1..std.num.max(xr.locs.len(), 1) {
         match xr.locs[n] {
             .At(off) => {
@@ -51,7 +52,13 @@ fn Pdfa.check_file(mut v: Pdfa, doc: Doc, raw: [u8]) {
                 v.place = "object $n"
                 v.check_object_bytes(doc, d, off)
             }
-            .Packed { .. } => live += 1
+            .Packed { stm, .. } => {
+                live += 1
+                if packs.insert(stm) && stm.to_u64() < xr.locs.len() {
+                    v.place = "object $stm"
+                    if xr.locs[stm.to_u64()] is .At(off) { v.check_packed(doc, load_one(d, off, xr.locs)) }
+                }
+            }
             _ => {}
         }
     }
@@ -244,7 +251,7 @@ priv fn Pdfa.check_stream_bytes(mut v: Pdfa, doc: Doc, d: [u8], body: u64, mut p
     }
     // One end-of-line marker, which isn't part of the data, comes before endstream.
     let k = p
-    let ended = if fits { eat_eol(d, mut k) } else { p > start && is_eol(d[p - 1]) }
+    let ended = if fits { eat_eol(d, mut k) || len == 0 } else { p > start && is_eol(d[p - 1]) }
     if fits {
         let w = k
         if !(eat_word(d, mut w, "endstream") && w == k + 9) { ended = false }
@@ -252,6 +259,14 @@ priv fn Pdfa.check_stream_bytes(mut v: Pdfa, doc: Doc, d: [u8], body: u64, mut p
     if !eol || !ended {
         v.bad("6.1.7-2", "6.1.7.1-2", "", "the stream and endstream keywords aren't set off by end-of-line markers")
     }
+}
+
+/// The syntax of the objects in an object stream.
+priv fn Pdfa.check_packed(mut v: Pdfa, doc: Doc, o: Obj) {
+    let .Stream(s) = o else { return }
+    let data: Vec<u8> = doc.decode(s) catch { _ => [] }
+    let p = std.num.clamp(doc.get_int(s.dict, "First", 0), 0, data.len().to_i64()).to_u64()
+    while p < data.len() { if v.scan_syntax(data, mut p) == "" { break } }
 }
 
 /// Goes over the tokens from `p` until a bare `endobj`, `stream` or the end, and returns that

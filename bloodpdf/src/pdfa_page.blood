@@ -18,6 +18,11 @@ struct PdfaState {
     over_mode: i64 = 0
     /// An uncoloured pattern or glyph: colour operators have no effect.
     plain: bool = false
+    /// What makes painting transparent: a soft mask, a blend mode, or an alpha below 1.
+    masked: bool = false
+    mixed: bool = false
+    thin_fill: bool = false
+    thin_stroke: bool = false
 }
 
 /// Named resources, and whether they really belong to the stream that uses them.
@@ -171,8 +176,9 @@ priv fn Pdfa.check_page_dict(mut v: Pdfa, d: Doc, p: Id, m: Dict) {
     for k in ["MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox"] {
         let o = if k == "MediaBox" || k == "CropBox" { d.page_attr(p, k) } else { d.get(m, k) }
         if !(o is .Arr(_)) { continue }
-        let .Some(r) = Rect.from_nums(d.nums(o)) else { continue }
-        for n in [r.width(), r.height()] {
+        let b = d.nums(o)
+        if b.len() < 4 { continue }
+        for n in [fabs(b[2] - b[0]), fabs(b[3] - b[1])] {
             if n < 3.0 || n > 14400.0 { v.bad("", "6.1.13-11", "", "$k is $n units on one side; 3 to 14,400 is allowed") }
         }
     }
@@ -237,6 +243,9 @@ priv fn Pdfa.resource(mut v: Pdfa, w: PdfaWalk, d: Doc, res: PdfaRes, kind: str,
 }
 
 priv fn op_name(op: Op) -> str { if op.args.len() > 0 { op.args[op.args.len() - 1].name_str().to_owned() } else { "" } }
+
+/// Something is painted with the fill alpha.
+priv fn PdfaWalk.fade(mut w: PdfaWalk) { if w.st.masked || w.st.mixed || w.st.thin_fill { w.clear = true } }
 
 fn Pdfa.walk(mut v: Pdfa, mut w: PdfaWalk, d: Doc, data: [u8], res: PdfaRes, depth: u64) {
     if depth > 24 { return }
@@ -314,11 +323,15 @@ fn Pdfa.walk(mut v: Pdfa, mut w: PdfaWalk, d: Doc, data: [u8], res: PdfaRes, dep
                 v.use_color(mut w, d, res, false, depth)
             }
             "sh" => {
+                w.fade()
                 let s = v.resource(w, d, res, "Shading", op_name(op))
                 v.check_shading(mut w, d, s, res)
             }
-            "BI" => { if op.args.len() == 1 { if op.args[0] is .Stream(s) { v.check_image(mut w, d, s, res, true, depth) } } }
+            "BI" => {
+                w.fade()
+                if op.args.len() == 1 { if op.args[0] is .Stream(s) { v.check_image(mut w, d, s, res, true, depth) } } }
             "Do" => {
+                w.fade()
                 let x = v.resource(w, d, res, "XObject", op_name(op))
                 v.check_xobject(mut w, d, x, res, depth)
             }
@@ -381,17 +394,21 @@ priv fn Pdfa.check_state(mut v: Pdfa, mut w: PdfaWalk, d: Doc, o: Obj, res: Pdfa
     if g.has("HTO") { v.bad("", "", "6.2.5-3", "a graphics state has the key HTO") }
     if g.get("HT") is .Some(h) { v.check_halftone(d, h, "", 0) }
     if d.get(g, "RI") is .Name(n) { v.check_intent_name(n) }
+    let masked = w.st.masked
     match d.get(g, "SMask") {
         .Null => {}
-        .Name(n) => { if n != "None" { v.bad("6.4-1", "", "", "a graphics state has a soft mask") } }
+        .Name(n) => {
+            masked = false
+            if n != "None" { v.bad("6.4-1", "", "", "a graphics state has a soft mask") } }
         .Dict(_) => {
             v.bad("6.4-1", "", "", "a graphics state has a soft mask")
-            w.clear = true
+            masked = true
         }
         _ => v.bad("6.4-1", "", "", "a graphics state has a soft mask")
     }
     if g.get("BM") is .Some(b) {
         let modes: Vec<str> = []
+        let mixed = false
         match d.resolve(b) {
             .Name(n) => modes.push(n.clone())
             .Arr(xs) => { for x in xs { modes.push(d.resolve(x).name_str().to_owned()) } }
@@ -400,17 +417,19 @@ priv fn Pdfa.check_state(mut v: Pdfa, mut w: PdfaWalk, d: Doc, o: Obj, res: Pdfa
         for n in modes {
             if n != "Normal" && n != "Compatible" {
                 v.bad("6.4-4", "", "", "a graphics state has the blend mode $n")
-                w.clear = true
+                mixed = true
             }
             if !PDFA_BLENDS.contains(" $n ") { v.bad("", "6.2.10-1", "6.2.9-1", "there is an unknown blend mode $n") }
         }
+        w.st.mixed = mixed
     }
+    w.st.masked = masked
     for k in ["CA", "ca"] {
         let a = d.get_f64(g, k, 1.0)
         if fabs(a - 1.0) >= 0.000001 {
             v.bad(if k == "CA" { "6.4-5" } else { "6.4-6" }, "", "", "a graphics state has $k $a")
-            w.clear = true
         }
+        if g.has(k) { if k == "CA" { w.st.thin_stroke = a < 1.0 } else { w.st.thin_fill = a < 1.0 } }
     }
     if d.get_arr(g, "Font") is .Some(xs) { if xs.len() > 0 { w.st.font = w.load(d, xs[0]) } }
     if g.has("OP") {
@@ -441,7 +460,10 @@ priv fn Pdfa.check_halftone(mut v: Pdfa, d: Doc, o: Obj, colorant: str, depth: u
 // Colour.
 
 /// The current colour is painted with.
-fn Pdfa.use_color(mut v: Pdfa, mut w: PdfaWalk, d: Doc, res: PdfaRes, fill: bool, depth: u64) { v.check_color(mut w, d, res, fill, true, depth) }
+fn Pdfa.use_color(mut v: Pdfa, mut w: PdfaWalk, d: Doc, res: PdfaRes, fill: bool, depth: u64) {
+    if w.st.masked || w.st.mixed || (if fill { w.st.thin_fill } else { w.st.thin_stroke }) { w.clear = true }
+    v.check_color(mut w, d, res, fill, true, depth)
+}
 
 /// The current colour. It counts as soon as it is set, even if nothing is painted with it;
 /// only overprinting waits for `painted`.
@@ -746,7 +768,10 @@ priv fn Pdfa.check_jpx(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream, alone: b
             }
         }
     }
-    if comps == 0 { return }
+    if comps == 0 {
+        v.bad("", "6.2.8.3-1", "6.2.7.3-1", "JPEG 2000 data has no image header, as when it isn't in a JP2 file format")
+        return
+    }
     let color = comps - std.num.min(extra, comps)
     if color != 1 && color != 3 && color != 4 { v.bad("", "6.2.8.3-1", "6.2.7.3-1", "JPEG 2000 data has $color colour channels") }
     if depth != 255 { depths = [depth] }
