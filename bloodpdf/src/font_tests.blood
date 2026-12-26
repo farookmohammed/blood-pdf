@@ -99,3 +99,10 @@ test "bidirectional text comes out in reading order" {
     assert order == [3u64, 4, 2, 1, 0]
     assert Forms.load().expand("\u{FEFB}\u{FB01}") == "لاfi"
 }
+
+test "superscript digits in WinAnsi" {
+    let names = GlyphNames.load()
+    let enc = table_names(ENC_WINANSI)
+    assert enc[0xB2] == "twosuperior" && enc[0xB3] == "threesuperior" && enc[0xB9] == "onesuperior"
+    for i in 32..256u64 { assert enc[i] != "" }
+}

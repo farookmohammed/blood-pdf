@@ -24,6 +24,7 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Annotations | List, add, remove, flatten; appearances for markup, note, shape, line, ink, free text and stamp |
 | Forms | Read, fill, reset, create, flatten; text, checkbox, radio, choice, button, signature fields; FDF and XFDF in and out |
 | Signatures | Verify and create; RSA (PKCS#1 and PSS) and ECDSA P-256, P-384, P-521; PAdES and CMS; several per file |
+| PDF/A validation | ISO 19005 parts 1 to 4, levels 1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e and 4f. Reports each broken rule with its place, under veraPDF's rule numbers |
 | Document | Bookmarks, destinations, actions, page labels, properties, XMP, attachments, layers, structure tree |
 
 ## Partial
@@ -35,13 +36,13 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Colour | ICC profiles based on lookup tables use the alternate or device colour space |
 | New text | One glyph per character: no ligatures, Arabic joining or Indic shaping |
 | Substitute fonts | The standard 14 are built in. Chinese, Japanese, Korean and other text without an embedded font needs a font passed in `RenderOptions.fallbacks` |
+| PDF/A | Validates, but doesn't convert files to PDF/A. What a machine can't judge, such as whether tags describe the content well, isn't checked |
 | Repair | A few badly broken files that PDFium opens don't open here |
 
 ## Missing
 
 - Running JavaScript, and XFA forms (PDFium has both as options)
 - Encryption with certificates instead of passwords
-- PDF/A validation (PDFBox's preflight)
 - Printing, and progressive rendering that can be paused
 - Embedding Type 1 fonts in new documents
 - Brotli filter, arithmetic-coded and 12-bit JPEG, high-throughput JPEG 2000, random-access JBIG2 files
@@ -49,7 +50,7 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 
 ## How it was checked
 
-`blood test` runs 65 tests. Besides those, the command line tool was run against the public test
+`blood test` runs 81 tests. Besides those, the command line tool was run against the public test
 files of pdf.js (1,134) and PDFium, on 2026-12-25:
 
 | Check | Result |
@@ -60,3 +61,34 @@ files of pdf.js (1,134) and PDFium, on 2026-12-25:
 | Text compared with PDFium | At least 98% the same characters in 1,044 of 1,110 files |
 | First page rendered at 72 dpi, compared with PDFium on 1,362 pages | About 70% differ in under 0.5% of pixels, 85% in under 2%. The larger differences that were looked at were mostly missing Asian fonts or places where PDFium departs from the specification |
 | Signatures checked with pyHanko, both ways | All valid; a tampered file is detected |
+
+### PDF/A
+
+The validator was compared with [veraPDF](https://verapdf.org) 1.28.2 on 2026-12-26. A file
+counts as the same only if both find exactly the same set of broken rules.
+
+| Files | Same |
+| --- | --- |
+| veraPDF corpus, with the Isartor and TWG suites (2,454) | 2,442 |
+| pdf.js test files as PDF/A-1a, the 1,030 that veraPDF can read | 899 |
+| The same as PDF/A-2a, the 1,077 that veraPDF can read | 951 |
+| The same as PDF/A-4, the 1,077 that veraPDF can read | 994 |
+
+188 of the corpus files, which break 227 different rules between them, are part of `blood test`.
+
+The 12 corpus files that differ, by the end of their names:
+
+- `6-2-4-3-t01-fail-h` (2b and 4): veraPDF also reports colours in Type 3 glyphs that are never shown.
+- `6-2-8-3-t02-fail-a` (2b): veraPDF adds a second finding for the same JPEG 2000 colour box.
+- `6-2-10-4-1-t02-fail-c` (4): veraPDF adds a finding about the Unicode value of code 0.
+- `6-2-2-t02-pass-e`, `6-2-2-t03-pass-a` (4): veraPDF rejects these files, which its corpus says pass.
+- `6-2-2-t02-fail-a`, `6-3-2-t01-fail-c` (Isartor): veraPDF adds a finding that follows from the first one.
+- `6-2-11-3-3-t03-fail-b` (2b): this library also reports a misspelt CMap name.
+- `6-2-3-t02-fail-a`, `6-7-3-t05-fail-a` (4) and `A014-pdfa1-fail-a` (TWG): this library reports a problem that veraPDF misses.
+
+veraPDF can't read two more, `6-4-t04-fail-a` (1b) and Isartor's `6-4-t03-fail-a`; this library reports rule 6.4-4 for both.
+
+Among the pdf.js files, most differences that were looked at are damaged fonts or files that the
+two programs read differently, and Asian fonts whose characters veraPDF can't map to Unicode.
+Not all of them were looked at. Like veraPDF, the validator doesn't check what is drawn inside a
+soft mask.

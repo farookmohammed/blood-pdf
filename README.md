@@ -26,6 +26,10 @@ d.set_field("person.name", ["Ann"])?
 d.set_rotation(page, 90)
 let updated = d.save_incremental()?                 // or d.save(bloodpdf.SaveOptions {})?
 
+// Check for PDF/A
+let report = bloodpdf.check_pdfa(bytes, .Some(.A2b))?  // .None takes the level the file names
+if !report.conforms() { for p in report.problems { /* p.rule, p.place, p.message */ } }
+
 // Create
 let n = bloodpdf.Doc.new()
 let p = n.add_page(595.0, 842.0)
@@ -50,6 +54,7 @@ blood build --release -o bpdf
 ./bpdf text in.pdf
 ./bpdf render in.pdf page 150
 ./bpdf merge out.pdf a.pdf b.pdf
+./bpdf validate in.pdf 2b               # PDF/A; the level is optional
 ```
 
 ## Tests
@@ -61,6 +66,7 @@ blood test
 The tests need nothing but the compiler. They check the code against published vectors and
 against files made by other programs (libjpeg, OpenJPEG, libtiff, jbig2enc, ReportLab, qpdf,
 PDFium, pyHanko), which are stored in `bloodpdf/src/data/fixtures.blood`.
+The PDF/A tests use files of the veraPDF corpus, in `pdfa_fixtures.blood`.
 
 ## Layout
 
@@ -74,9 +80,10 @@ PDFium, pyHanko), which are stored in `bloodpdf/src/data/fixtures.blood`.
 | `jpeg` `jpx` `jbig2` `mq` `ccitt` `png` `raster` `image` | Images |
 | `path` `function` `color` `content` `interp` `scan` `shading` `render` | Content streams and rendering |
 | `canvas` `annot` `annot_draw` `forms` `nav` `docinfo` `xml` | Drawing, annotations, forms, bookmarks, metadata |
+| `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |
 | `*_tests` | Tests |
 
-`tools/gen_data.py` and `tools/gen_fixtures.py` rebuild the tables in `src/data`. Their sources
+`tools/gen_data.py`, `tools/gen_fixtures.py` and `tools/gen_pdfa_fixtures.py` rebuild the tables in `src/data`. Their sources
 and licenses are in [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## License

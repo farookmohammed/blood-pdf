@@ -1,0 +1,97 @@
+namespace bloodpdf
+
+/// The corpus files for one level whose broken rules aren't exactly the ones listed for them.
+priv fn pdfa_differences(level: str) -> Vec<str> {
+    let all = unpack_data(PDFA_DATA)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let tried: u64 = 0
+    for line in PDFA_FILES.split("\n") {
+        let w = line.split(" ")
+        let len = std.text.parse_u64(w[2]) ?? 0
+        let from = at
+        at += len
+        if w[0] != level { continue }
+        tried += 1
+        let want: Vec<str> = []
+        for i in 3..w.len() { want.push(w[i].clone()) }
+        let got = check_pdfa(all[from..at], PdfaLevel.from_name(level)) catch { e => {
+            out.push("${w[1]}: $e")
+            continue
+        } }
+        let rules = got.rules()
+        for r in want { if !rules.contains(r) { out.push("${w[1]}: $r not found") } }
+        for r in rules { if !want.contains(r) { out.push("${w[1]}: $r found") } }
+    }
+    if tried == 0 || at != all.len() { out.push("the list of files is wrong") }
+    out
+}
+
+/// A corpus file, by its level and name.
+priv fn pdfa_file(level: str, file: str) -> Vec<u8> {
+    let all = unpack_data(PDFA_DATA)
+    let at: u64 = 0
+    for line in PDFA_FILES.split("\n") {
+        let w = line.split(" ")
+        let len = std.text.parse_u64(w[2]) ?? 0
+        if w[0] == level && w[1] == file { return all[at..at + len].to_vec() }
+        at += len
+    }
+    []
+}
+
+test "pdf/a-1a: same broken rules as veraPDF" { assert pdfa_differences("1a") == [] }
+test "pdf/a-1b: same broken rules as veraPDF" { assert pdfa_differences("1b") == [] }
+test "pdf/a-2a: same broken rules as veraPDF" { assert pdfa_differences("2a") == [] }
+test "pdf/a-2b: same broken rules as veraPDF" { assert pdfa_differences("2b") == [] }
+test "pdf/a-2u: same broken rules as veraPDF" { assert pdfa_differences("2u") == [] }
+test "pdf/a-3b: same broken rules as veraPDF" { assert pdfa_differences("3b") == [] }
+test "pdf/a-4: same broken rules as veraPDF" { assert pdfa_differences("4") == [] }
+test "pdf/a-4e: same broken rules as veraPDF" { assert pdfa_differences("4e") == [] }
+test "pdf/a-4f: same broken rules as veraPDF" { assert pdfa_differences("4f") == [] }
+
+test "pdf/a: level names" {
+    for l in PDFA_LEVELS { assert PdfaLevel.from_name(l.name()) == .Some(l) }
+    assert PdfaLevel.from_name("2B") == .Some(.A2b) && PdfaLevel.from_name("a-4f") == .Some(.A4f)
+    assert PdfaLevel.from_name("4").is_some() && PdfaLevel.from_name("5b").is_none() && PdfaLevel.from_name("").is_none()
+}
+
+test "pdf/a: the level comes from the file's own metadata" {
+    let r = check_pdfa(pdfa_file("2b", "6-1-13-t09-pass-b"), .None)?
+    assert r.level == .A2b && r.claimed == .Some(.A2b) && r.conforms()
+    // The same file isn't what it doesn't claim to be.
+    let other = check_pdfa(pdfa_file("2b", "6-1-13-t09-pass-b"), .Some(.A4))?
+    assert other.level == .A4 && other.claimed == .Some(.A2b) && !other.conforms()
+}
+
+test "pdf/a: an ordinary new file, and where its problems are" {
+    let d = Doc.new()
+    let p = d.add_page(200.0, 200.0)
+    let f = d.standard_font("Helvetica")?
+    let c = Canvas.new()
+    c.text(mut f, 24.0, 20.0, 100.0, "Hello")
+    d.draw(p, c, false)
+    let r = check_pdfa(d.save(SaveOptions {})?, .None)?
+    assert r.level == .A2b && r.claimed.is_none() && !r.conforms()
+    let found = false
+    for x in r.problems { if x.rule == "6.2.11.4.1-1" { found = x.place == "page 1" && x.message == "the font Helvetica isn't embedded" } }
+    assert found
+    assert r.rules().contains("6.6.2.1-1")
+}
+
+test "pdf/a: a change by the library is noticed, and a harmless one isn't" {
+    let d = open(pdfa_file("2b", "6-1-13-t09-pass-b"))?
+    let page = d.page(0)?
+    d.set_rotation(page, 90)
+    assert check_pdfa(d.save_incremental()?, .None)?.rules() == []
+    let c = Canvas.new()
+    c.fill_color(Color.Rgb(1.0, 0.0, 0.0))
+    c.fill_rect(10.0, 10.0, 20.0, 20.0)
+    d.draw(page, c, false)
+    let s = d.save_incremental()?
+    assert check_pdfa(s, .None)?.rules() == ["6.2.4.3-2"]
+}
+
+test "pdf/a: bytes that aren't a PDF are an error" {
+    assert (try check_pdfa([1, 2, 3], .None)).is_err()
+}
