@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Runs the built command line on files it makes itself.
+# usage: smoke.sh PATH_TO_BPDF     (also checks the files with qpdf when it is installed)
+set -euo pipefail
+
+bpdf=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+
+die() { echo "smoke: $*" >&2; exit 1; }
+has() { grep -qF -- "$2" "$1" || die "'$2' is missing from $1"; }
+
+"$bpdf" formdemo form.pdf
+"$bpdf" info form.pdf > info.txt
+has info.txt "pages 2"
+
+"$bpdf" fill form.pdf filled.pdf "person.name=Ann Example"
+"$bpdf" fields filled.pdf > fields.txt
+has fields.txt "Ann Example"
+
+"$bpdf" merge merged.pdf form.pdf filled.pdf
+"$bpdf" info merged.pdf > merged.txt
+has merged.txt "pages 4"
+
+"$bpdf" text form.pdf > plain.txt
+[ -s plain.txt ] || die "no text came out of form.pdf"
+"$bpdf" encrypt form.pdf locked.pdf user owner aes256
+"$bpdf" text locked.pdf pass=user > unlocked.txt
+cmp plain.txt unlocked.txt || die "encryption changed the text"
+if "$bpdf" text locked.pdf > /dev/null 2>&1; then die "locked.pdf opened without its password"; fi
+
+"$bpdf" render form.pdf page 72
+for n in 1 2; do
+  [ "$(head -c 4 "page-$n.png" | tail -c 3)" = PNG ] || die "page-$n.png is not a PNG"
+done
+
+if command -v qpdf > /dev/null; then
+  for f in form filled merged; do qpdf --check "$f.pdf"; done
+  qpdf --password=user --check locked.pdf
+fi
+echo "smoke: ok"
