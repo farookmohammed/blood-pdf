@@ -1,5 +1,7 @@
 # bloodpdf
 
+[![CI](https://github.com/farookmohammed/blood-pdf/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/farookmohammed/blood-pdf/actions/workflows/ci.yml)
+
 A PDF library written in [Blood](https://blood-lang.org). It reads, renders, creates, edits,
 encrypts and signs PDF files. PDFBox and PDFium were the reference for what it should do.
 
@@ -76,6 +78,15 @@ The tests need nothing but the compiler. They check the code against published v
 against files made by other programs (libjpeg, OpenJPEG, libtiff, jbig2enc, ReportLab, qpdf,
 PDFium, pyHanko, PDFBox, OpenSSL), which are stored in `bloodpdf/src/data/fixtures.blood` and
 `cert_fixtures.blood`.
+
+GitHub Actions runs them on Linux (x86-64 and Arm) and macOS (Arm) for every push and pull
+request, then builds the command line and tries it on a few files.
+
+## Releases
+
+Set the same `version` in `bloodpdf/package.blood` and `cli/package.blood`, then push a tag that
+matches it, such as `v0.1.0`. If every build passes, the workflow publishes a GitHub release with
+the command line for each platform, the source and checksums.
 
 ## Layout
 
