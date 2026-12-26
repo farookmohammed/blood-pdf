@@ -6,7 +6,7 @@ namespace bloodpdf
 struct Output {
     /// The profile's colour space as ICC writes it (`RGB `, `CMYK`, `GRAY`), or empty.
     space: str = ""
-    /// The profile's object number and contents, to recognise it elsewhere.
+    /// The profile's object number and ID, to recognise it elsewhere.
     num: u32 = 0
     hash: Vec<u8>
 }
@@ -44,6 +44,7 @@ priv fn Pdfa.check_value(mut v: Pdfa, d: Doc, o: Obj, num: u32, linked: Set<u32>
     let .Some(m) = o.dict() else { return }
     if m.len() > 4095 { v.bad("6.1.12-6", "", "", "a dictionary has ${m.len()} entries") }
     if o is .Stream(s) { v.check_stream_dict(d, s) }
+    if d.get_name(m, "Type") == "Font" { if d.get(m, "BaseFont") is .Name(n) { v.check_utf8_name(n, "the font name") } }
     if m.has("EF") && (d.get_name(m, "Type") == "Filespec" || d.get_name(m, "Type") == "F" || d.get_dict(m, "EF") is .Some(_)) {
         v.check_file_spec(d, m, num != 0 && linked.contains(num))
     }
@@ -433,7 +434,7 @@ fn Pdfa.check_utf8_name(mut v: Pdfa, n: str, what: str) {
 priv fn Pdfa.check_role(mut v: Pdfa, d: Doc, tag: str, roles: Dict) {
     let std_tag = v.standard_tag(tag)
     if std_tag {
-        if roles.has(tag) { v.bad("", "6.7.3.4-3", "", "the standard structure type $tag is mapped to another") }
+        if roles.has(tag) && d.get_name(roles, tag) != tag { v.bad("", "6.7.3.4-3", "", "the standard structure type $tag is mapped to another") }
         return
     }
     let cur = tag.clone()
@@ -461,6 +462,16 @@ fn icc_header(data: [u8]) -> Option<(str, str, u8)> {
     .Some((std.text.from_utf8_lossy(data[12..16]), std.text.from_utf8_lossy(data[16..20]), data[8]))
 }
 
+/// A profile's ID: the one it holds, or the MD5 that ICC.1 (7.2.18) tells how to compute.
+fn profile_id(data: [u8]) -> Vec<u8> {
+    if data.len() < 128 { return hash_bytes("MD5", data) }
+    for b in data[84..100] { if b != 0 { return data[84..100].to_vec() } }
+    let c = data.to_vec()
+    for i in 44..48 { c[i] = 0 }
+    for i in 64..68 { c[i] = 0 }
+    hash_bytes("MD5", c)
+}
+
 /// Checks the output intents of a catalog or page and returns the PDF/A one.
 fn Pdfa.check_intents(mut v: Pdfa, d: Doc, owner: Dict) -> Output {
     let out = Output { hash: [] }
@@ -483,7 +494,9 @@ fn Pdfa.check_intents(mut v: Pdfa, d: Doc, owner: Dict) -> Output {
             if pdfa && out.space == "" {
                 out.space = h.1.clone()
                 out.num = id.num
-                out.hash = hash_bytes("SHA-256", data)
+                out.hash = profile_id(data)
+                let n = if d.resolve(p) is .Stream(st) { d.get_int(st.dict, "N", 0) } else { 0 }
+                if v.part == 1 && n != (match h.1 { "GRAY" => 1i64, "CMYK" => 4, "RGB " | "Lab " => 3, _ => 0 }) { v.bad("6.2.3.2-2", "", "", "the output intent's profile doesn't have the N components its stream says") }
             }
         }
         if !good { v.bad("6.2.2-1", "6.2.3-1", "6.2.3-1", "the output intent's profile isn't a printer or monitor profile for grey, RGB or CMYK of an allowed version") }

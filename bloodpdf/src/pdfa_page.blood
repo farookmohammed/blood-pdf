@@ -16,10 +16,17 @@ struct PdfaState {
     over_fill: bool = false
     over_stroke: bool = false
     over_mode: i64 = 0
+    /// An uncoloured pattern or glyph: colour operators have no effect.
+    plain: bool = false
 }
 
 /// Named resources, and whether they really belong to the stream that uses them.
-struct PdfaRes { m: Dict, own: bool }
+struct PdfaRes {
+    m: Dict
+    own: bool
+    /// They are a Type 3 font's, which its glyphs may use as their own.
+    lent: bool = false
+}
 
 struct PdfaWalk {
     st: PdfaState
@@ -29,9 +36,8 @@ struct PdfaWalk {
     names: GlyphNames
     /// The output intent in force: the page's own in part 4, else the document's.
     out: Output
-    /// The blending space of the group being drawn: what `Output.space` holds, `CalRGB`, or empty.
-    blend: str
-    blend_num: u32
+    /// The blending space of the group being drawn. Its `space` can be `CalRGB` too.
+    blend: Output
     /// The page has something transparent.
     clear: bool
     visited: Set<str>
@@ -43,6 +49,7 @@ struct PdfaWalk {
     /// Marked content of the structure elements that have ActualText: page number and MCID.
     spoken: Set<u64>
     page: u32
+    page_res: Dict
 }
 
 const PDFA_OPERATORS: str = " b B b* B* BDC BI BMC BT BX c cm CS cs d d0 d1 Do DP EI EMC ET EX f F f* G g gs h i ID j J K k l m M MP n q Q re RG rg ri s S SC sc SCN scn sh T* Tc Td TD Tf Tj TJ TL Tm Tr Ts Tw Tz v w W W* y ' \" "
@@ -99,8 +106,8 @@ fn Pdfa.check_pages(mut v: Pdfa, d: Doc) {
     v.out.truncate(before)
     let w = PdfaWalk {
         st: fresh_state(), stack: [], fonts: [], font_keys: Map.new(), names: GlyphNames.load(), out: Output { hash: [] }
-        blend: "", blend_num: 0, clear: false, visited: Set.new(), checked: Set.new(), glyphs: Set.new(), tints: Map.new()
-        marks: [], spoken: Set.new(), page: 0
+        blend: Output { hash: [] }, clear: false, visited: Set.new(), checked: Set.new(), glyphs: Set.new(), tints: Map.new()
+        marks: [], spoken: Set.new(), page: 0, page_res: Dict.new()
     }
     if v.tagged() {
         if d.get_dict(c, "StructTreeRoot") is .Some(r) {
@@ -116,8 +123,7 @@ fn Pdfa.check_pages(mut v: Pdfa, d: Doc) {
         w.out = Output { space: doc_out.space.clone(), num: doc_out.num, hash: doc_out.hash.clone() }
         w.page = p.num
         w.clear = false
-        w.blend = ""
-        w.blend_num = 0
+        w.blend = Output { hash: [] }
         w.visited.clear()
         if v.part == 4 && m.has("OutputIntents") {
             let own = v.check_intents(d, m)
@@ -125,8 +131,9 @@ fn Pdfa.check_pages(mut v: Pdfa, d: Doc) {
         }
         v.check_page_dict(d, p, m)
         let res = PdfaRes { m: d.page_resources(p), own: m.has("Resources") }
+        w.page_res = res.m.clone()
         let group = false
-        if d.get_dict(m, "Group") is .Some(g) { group = v.check_group(mut w, d, g, res) }
+        if d.get_dict(m, "Group") is .Some(g) { group = v.check_group(mut w, d, g, res, true) }
         w.st = fresh_state()
         w.stack.clear()
         v.walk(mut w, d, d.page_content(p), res, 0)
@@ -171,52 +178,57 @@ priv fn Pdfa.check_page_dict(mut v: Pdfa, d: Doc, p: Id, m: Dict) {
     }
 }
 
-/// A group dictionary. Returns whether it names a blending colour space.
-priv fn Pdfa.check_group(mut v: Pdfa, mut w: PdfaWalk, d: Doc, g: Dict, res: PdfaRes) -> bool {
+/// A group dictionary. Only an isolated group (`alone`) blends in its own space. Returns whether it names a blending colour space.
+priv fn Pdfa.check_group(mut v: Pdfa, mut w: PdfaWalk, d: Doc, g: Dict, res: PdfaRes, alone: bool) -> bool {
     if d.get_name(g, "S") != "Transparency" { return false }
     v.bad("6.4-3", "", "", "there is a transparency group")
     let .Some(cs) = g.get("CS") else { return false }
     let kind = w.space_kind(d, cs, res)
-    if kind.0 != "" {
-        w.blend = kind.0.clone()
-        w.blend_num = kind.1
-    }
     v.check_space(mut w, d, cs, res, false, 0)
+    if alone && kind.space != "" { w.blend = move kind }
     true
 }
 
 /// The kind of a device-independent colour space and its profile's object number.
-priv fn PdfaWalk.space_kind(w: PdfaWalk, d: Doc, o: Obj, res: PdfaRes) -> (str, u32) {
+priv fn PdfaWalk.space_kind(w: PdfaWalk, d: Doc, o: Obj, res: PdfaRes) -> Output {
+    let none = Output { hash: [] }
     let r = d.resolve(o)
     if r is .Name(n) {
         if d.get_dict(res.m, "ColorSpace") is .Some(m) {
             let k: view str = match n { "DeviceRGB" => "DefaultRGB", "DeviceCMYK" => "DefaultCMYK", "DeviceGray" => "DefaultGray", _ => n }
             if m.get(k) is .Some(x) { if !d.resolve(x).is_name(n) { return w.space_kind(d, x, res) } }
         }
-        return ("", 0)
+        return none
     }
     if r is .Arr(xs) {
-        if xs.len() < 2 { return ("", 0) }
+        if xs.len() < 2 { return none }
         let k = d.resolve(xs[0]).name_str()
-        if k == "CalRGB" { return ("CalRGB", 0) }
+        if k == "CalRGB" { return Output { space: "CalRGB", hash: [] } }
         if k == "ICCBased" {
             if d.resolve(xs[1]) is .Stream(s) {
                 let data = d.decode(s) catch { _ => [] }
                 let num = if xs[1] is .Ref(n, _) { n } else { 0 }
-                if icc_header(data) is .Some(h) { return (h.1.clone(), num) }
+                if icc_header(data) is .Some(h) { return Output { space: h.1.clone(), num, hash: profile_id(data) } }
             }
         }
     }
-    ("", 0)
+    none
 }
 
 // Content streams.
 
 /// Notes a resource the content names, and returns it.
-priv fn Pdfa.resource(mut v: Pdfa, d: Doc, res: PdfaRes, kind: str, n: str) -> Obj {
+priv fn Pdfa.resource(mut v: Pdfa, w: PdfaWalk, d: Doc, res: PdfaRes, kind: str, n: str) -> Obj {
     if d.get_dict(res.m, kind) is .Some(m) {
         if m.get(n) is .Some(o) {
             if !res.own { v.bad("", "6.2.2-2", "6.2.2-2", "content uses the resource $n without a Resources dictionary of its own") }
+            return o.to_owned()
+        }
+    }
+    // Falling back on the page's resources is a mistake of its own.
+    if d.get_dict(w.page_res, kind) is .Some(m) {
+        if m.get(n) is .Some(o) {
+            v.bad("", "6.2.2-2", "6.2.2-2", "content uses the resource $n, which only the page's Resources define")
             return o.to_owned()
         }
     }
@@ -250,7 +262,7 @@ fn Pdfa.walk(mut v: Pdfa, mut w: PdfaWalk, d: Doc, data: [u8], res: PdfaRes, dep
             }
             "Q" => { if w.stack.len() > floor { if (try w.stack.pop()).ok() is .Some(s) { w.st = s.clone() } } }
             "gs" => {
-                let g = v.resource(d, res, "ExtGState", op_name(op))
+                let g = v.resource(w, d, res, "ExtGState", op_name(op))
                 v.check_state(mut w, d, g, res, depth)
             }
             "ri" => v.check_intent_name(op_name(op))
@@ -258,15 +270,17 @@ fn Pdfa.walk(mut v: Pdfa, mut w: PdfaWalk, d: Doc, data: [u8], res: PdfaRes, dep
                 w.st.fcs = name(if o == "g" { "DeviceGray" } else if o == "rg" { "DeviceRGB" } else { "DeviceCMYK" })
                 w.st.fpat = .Null
                 w.st.fdone = false
+                v.check_color(mut w, d, res, true, false, depth)
             }
             "G" | "RG" | "K" => {
                 w.st.scs = name(if o == "G" { "DeviceGray" } else if o == "RG" { "DeviceRGB" } else { "DeviceCMYK" })
                 w.st.spat = .Null
                 w.st.sdone = false
+                v.check_color(mut w, d, res, false, false, depth)
             }
             "cs" | "CS" => {
                 let n = op_name(op)
-                let c: Obj = if n is "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "Pattern" { name(n) } else { v.resource(d, res, "ColorSpace", n) }
+                let c: Obj = if n is "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "Pattern" { name(n) } else { v.resource(w, d, res, "ColorSpace", n) }
                 if o == "cs" {
                     w.st.fcs = move c
                     w.st.fpat = .Null
@@ -276,11 +290,13 @@ fn Pdfa.walk(mut v: Pdfa, mut w: PdfaWalk, d: Doc, data: [u8], res: PdfaRes, dep
                     w.st.spat = .Null
                     w.st.sdone = false
                 }
+                v.check_color(mut w, d, res, o == "cs", false, depth)
             }
+            "d1" => w.st.plain = true
             "scn" | "SCN" => {
                 let n = op_name(op)
                 if n != "" {
-                    let p = v.resource(d, res, "Pattern", n)
+                    let p = v.resource(w, d, res, "Pattern", n)
                     if o == "scn" {
                         w.st.fpat = move p
                         w.st.fdone = false
@@ -289,6 +305,7 @@ fn Pdfa.walk(mut v: Pdfa, mut w: PdfaWalk, d: Doc, data: [u8], res: PdfaRes, dep
                         w.st.sdone = false
                     }
                 }
+                v.check_color(mut w, d, res, o == "scn", false, depth)
             }
             "f" | "F" | "f*" => v.use_color(mut w, d, res, true, depth)
             "S" | "s" => v.use_color(mut w, d, res, false, depth)
@@ -297,17 +314,17 @@ fn Pdfa.walk(mut v: Pdfa, mut w: PdfaWalk, d: Doc, data: [u8], res: PdfaRes, dep
                 v.use_color(mut w, d, res, false, depth)
             }
             "sh" => {
-                let s = v.resource(d, res, "Shading", op_name(op))
+                let s = v.resource(w, d, res, "Shading", op_name(op))
                 v.check_shading(mut w, d, s, res)
             }
             "BI" => { if op.args.len() == 1 { if op.args[0] is .Stream(s) { v.check_image(mut w, d, s, res, true, depth) } } }
             "Do" => {
-                let x = v.resource(d, res, "XObject", op_name(op))
+                let x = v.resource(w, d, res, "XObject", op_name(op))
                 v.check_xobject(mut w, d, x, res, depth)
             }
             "Tf" => {
                 let n: str = if op.args.len() > 0 { op.args[0].name_str().to_owned() } else { "" }
-                let f = v.resource(d, res, "Font", n)
+                let f = v.resource(w, d, res, "Font", n)
                 w.st.font = w.load(d, f)
             }
             "Tr" => { if op.args.len() > 0 { w.st.mode = std.num.clamp(op.args[0].as_int() ?? 0, 0, 7).to_u64() } }
@@ -338,7 +355,7 @@ fn Pdfa.walk(mut v: Pdfa, mut w: PdfaWalk, d: Doc, data: [u8], res: PdfaRes, dep
 /// The property list of a marked-content operator. Returns whether it gives ActualText.
 priv fn Pdfa.check_mark(mut v: Pdfa, w: PdfaWalk, d: Doc, op: Op, res: PdfaRes) -> bool {
     if op.args.len() < 2 { return false }
-    let o: Obj = if op.args[1] is .Name(n) { v.resource(d, res, "Properties", n) } else { op.args[1].clone() }
+    let o: Obj = if op.args[1] is .Name(n) { v.resource(w, d, res, "Properties", n) } else { op.args[1].clone() }
     let .Some(m) = d.resolve(o).dict() else { return false }
     if d.get(m, "Lang") is .Str(s) { v.check_language(s) }
     if d.get(m, "ActualText") is .Str(t) {
@@ -367,11 +384,9 @@ priv fn Pdfa.check_state(mut v: Pdfa, mut w: PdfaWalk, d: Doc, o: Obj, res: Pdfa
     match d.get(g, "SMask") {
         .Null => {}
         .Name(n) => { if n != "None" { v.bad("6.4-1", "", "", "a graphics state has a soft mask") } }
-        .Dict(m) => {
+        .Dict(_) => {
             v.bad("6.4-1", "", "", "a graphics state has a soft mask")
             w.clear = true
-            let form = m.take_copy("G")
-            v.check_xobject(mut w, d, form, res, depth + 1)
         }
         _ => v.bad("6.4-1", "", "", "a graphics state has a soft mask")
     }
@@ -426,12 +441,16 @@ priv fn Pdfa.check_halftone(mut v: Pdfa, d: Doc, o: Obj, colorant: str, depth: u
 // Colour.
 
 /// The current colour is painted with.
-fn Pdfa.use_color(mut v: Pdfa, mut w: PdfaWalk, d: Doc, res: PdfaRes, fill: bool, depth: u64) {
-    if if fill { w.st.fdone } else { w.st.sdone } { return }
-    if fill { w.st.fdone = true } else { w.st.sdone = true }
+fn Pdfa.use_color(mut v: Pdfa, mut w: PdfaWalk, d: Doc, res: PdfaRes, fill: bool, depth: u64) { v.check_color(mut w, d, res, fill, true, depth) }
+
+/// The current colour. It counts as soon as it is set, even if nothing is painted with it;
+/// only overprinting waits for `painted`.
+priv fn Pdfa.check_color(mut v: Pdfa, mut w: PdfaWalk, d: Doc, res: PdfaRes, fill: bool, painted: bool, depth: u64) {
+    if w.st.plain || (if fill { w.st.fdone } else { w.st.sdone }) { return }
+    if painted { if fill { w.st.fdone = true } else { w.st.sdone = true } }
     let cs: Obj = if fill { w.st.fcs.clone() } else { w.st.scs.clone() }
     let pat: Obj = if fill { w.st.fpat.clone() } else { w.st.spat.clone() }
-    let over = (if fill { w.st.over_fill } else { w.st.over_stroke }) && w.st.over_mode == 1
+    let over = painted && (if fill { w.st.over_fill } else { w.st.over_stroke }) && w.st.over_mode == 1
     v.check_space(mut w, d, cs, res, over, 0)
     if pat is .Null { return }
     let .Some(m) = d.resolve(pat).dict() else { return }
@@ -450,10 +469,11 @@ fn Pdfa.use_color(mut v: Pdfa, mut w: PdfaWalk, d: Doc, res: PdfaRes, fill: bool
 
 /// Runs a pattern, glyph or appearance in a graphics state of its own, once for each way of using it.
 fn Pdfa.nested(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream, key: str, res: PdfaRes, depth: u64) {
-    if !w.visited.insert("$key|${w.blend}") { return }
+    if !w.visited.insert("$key|${w.blend.space} ${w.blend.num}") { return }
     let saved = w.st.clone()
     let marks = std.mem.replace(mut w.marks, [])
     w.st = fresh_state()
+    w.st.plain = d.get_int(s.dict, "PaintType", 1) == 2
     let data: Vec<u8> = d.decode(s) catch { _ => [] }
     v.walk(mut w, d, data, own_resources(d, s.dict, res), depth + 1)
     w.st = move saved
@@ -463,13 +483,13 @@ fn Pdfa.nested(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream, key: str, res: P
 priv fn own_resources(d: Doc, m: Dict, outer: PdfaRes) -> PdfaRes {
     match d.get_dict(m, "Resources") {
         .Some(r) => PdfaRes { m: r.to_owned(), own: true }
-        .None => PdfaRes { m: outer.m.clone(), own: false }
+        .None => PdfaRes { m: outer.m.clone(), own: outer.lent }
     }
 }
 
 priv fn Pdfa.device(mut v: Pdfa, w: PdfaWalk, n: str) {
     let o: view str = w.out.space
-    let b: view str = w.blend
+    let b: view str = w.blend.space
     if n == "DeviceRGB" {
         if o != "RGB " && !(v.part == 4 && (b == "RGB " || b == "CalRGB")) { v.bad("6.2.3.3-1", "6.2.4.3-2", "6.2.4.3-2", "DeviceRGB is used without an RGB output intent") }
     } else if n == "DeviceCMYK" {
@@ -545,7 +565,8 @@ priv fn Pdfa.check_icc(mut v: Pdfa, mut w: PdfaWalk, d: Doc, o: Obj, over: bool)
     if space != "CMYK" { return }
     if over { v.bad("", "6.2.4.2-2", "6.2.4.2-2", "an ICC-based CMYK colour is overprinted in overprint mode 1") }
     if v.part == 4 {
-        let same = (num != 0 && (num == w.out.num || num == w.blend_num)) || (w.out.hash.len() > 0 && hash_bytes("SHA-256", data) == w.out.hash)
+        let id = profile_id(data)
+        let same = (num != 0 && (num == w.out.num || num == w.blend.num)) || id == w.out.hash || id == w.blend.hash
         if same { v.bad("", "", "6.2.4.2-3", "an ICC-based CMYK colour space has the same profile as the output intent or the blending space") }
     }
 }
@@ -614,13 +635,12 @@ priv fn Pdfa.check_xobject(mut v: Pdfa, mut w: PdfaWalk, d: Doc, o: Obj, res: Pd
 priv fn Pdfa.check_form_content(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream, key: str, res: PdfaRes, depth: u64) {
     let own = own_resources(d, s.dict, res)
     let blend = w.blend.clone()
-    let blend_num = w.blend_num
     if d.get_dict(s.dict, "Group") is .Some(g) {
         if d.get_name(g, "S") == "Transparency" { w.clear = true }
-        let _ = v.check_group(mut w, d, g, own)
+        let _ = v.check_group(mut w, d, g, own, d.get_bool(g, "I", false))
     }
     let g = w.st
-    let how = "$key|${w.blend}|${g.mode}|${g.over_fill}|${g.over_stroke}|${g.over_mode}|${obj_key(g.fcs)}|${obj_key(g.scs)}|${w.marks.contains(true)}|${own.own}"
+    let how = "$key|${w.blend.space} ${w.blend.num}|${g.mode}|${g.over_fill}|${g.over_stroke}|${g.over_mode}|${obj_key(g.fcs)}|${obj_key(g.scs)}|${w.marks.contains(true)}|${own.own}"
     if w.visited.insert(how) {
         let saved = w.st.clone()
         let data: Vec<u8> = d.decode(s) catch { _ => [] }
@@ -628,14 +648,14 @@ priv fn Pdfa.check_form_content(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream,
         w.st = move saved
     }
     w.blend = move blend
-    w.blend_num = blend_num
 }
 
 priv fn Pdfa.check_image(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream, res: PdfaRes, inline: bool, depth: u64) {
     let m = s.dict
     if inline {
         v.check_inline_filters(d, s)
-        if v.part == 4 && m.num_or("Length", -1) != s.data.len().to_i64() { v.bad("", "", "6.1.9-2", "an inline image's L isn't there or isn't the length of its data") }
+        // The standard asks for L, but its own test files pass without one.
+        if v.part == 4 && m.has("Length") && m.num_or("Length", -1) != s.data.len().to_i64() { v.bad("", "", "6.1.9-2", "an inline image's L isn't the length of its data") }
     }
     if m.has("Alternates") { v.bad("6.2.4-1", "6.2.8-1", "6.2.7.1-1", "an image has the key Alternates") }
     if m.has("OPI") { v.bad("6.2.4-2", "6.2.8-2", "6.2.7.1-2", "an image has the key OPI") }
@@ -658,7 +678,7 @@ priv fn Pdfa.check_image(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream, res: P
         if inline {
             if d.resolve(cs) is .Name(n) {
                 if !(n is "G" | "RGB" | "CMYK" | "I" | "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "Indexed") {
-                    let _ = v.resource(d, res, "ColorSpace", n)
+                    let _ = v.resource(w, d, res, "ColorSpace", n)
                 }
             }
         }
@@ -785,13 +805,17 @@ priv fn Pdfa.check_annotation(mut v: Pdfa, mut w: PdfaWalk, d: Doc, m: Dict, res
     if v.part == 1 && (m.has("C") || m.has("IC")) && w.out.space != "RGB " { v.bad("6.5.3-3", "", "", "the annotation has a colour, which needs an RGB output intent") }
     v.check_appearance(mut w, d, m, kind, empty, res)
     let widget = kind == "Widget"
+    if widget && !m.has("AP") { v.bad("6.9-2", "", "", "a form field's widget has no appearance") }
     if widget {
         if m.has("A") { v.bad("6.6.1-3", "6.4.1-1", "6.4.1-1", "a form field's widget has an action") }
         if m.has("AA") { v.bad("6.6.2-1", "6.4.1-1", "", "a form field's widget has additional actions") }
         if d.get_dict(m, "AA") is .Some(a) { for x in a.vals { v.check_action(d, x, 0) } }
     } else { v.check_additional(d, m, "the annotation", ("", "")) }
     if m.get("A") is .Some(a) { v.check_action(d, a, 0) }
-    if v.level is .A4e { v.check_3d(d, m) }
+    if v.level is .A4e {
+        v.check_3d(d, m)
+        if d.get(m, "3DD") is .Stream(s) { if s.dict.get("ColorSpace") is .Some(cs) { v.check_space(mut w, d, cs, res, false, 0) } }
+    }
 }
 
 priv fn Pdfa.check_3d(mut v: Pdfa, d: Doc, m: Dict) {

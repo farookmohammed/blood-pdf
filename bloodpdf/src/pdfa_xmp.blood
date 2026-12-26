@@ -552,13 +552,20 @@ priv fn Pdfa.check_info(mut v: Pdfa, d: Doc, c: Dict, packet: Option<XmpPacket>)
         ("Keywords", NS_PDF, "Keywords", "6.7.3-5"), ("Creator", NS_XMP, "CreatorTool", "6.7.3-6"), ("Producer", NS_PDF, "Producer", "6.7.3-7")
     ]
     for r in rows {
-        let .Str(s) = d.get(m, r.0) else { continue }
+        let o = d.get(m, r.0)
+        if o is .Null { continue }
+        let .Str(s) = o else {
+            v.bad(r.3, "", "", "${r.0} in the Info dictionary isn't a string")
+            continue
+        }
         let want = decode_text(s)
         while want.ends_with("\u{0}") { want = want[..want.len() - 1].clone() }
         let have: Option<str> = .None
         if packet is .Some(p) { if p.prop(r.1, r.2) is .Some(n) { have = info_twin(n, r.2) } }
         if (have ?? "\u{0}") != want { v.bad(r.3, "", "", "${r.0} in the Info dictionary and ${r.2} in the metadata differ") }
     }
+    // Without metadata there is nothing to compare; that is reported already.
+    if packet is .None { return }
     for r in [("CreationDate", "CreateDate", "6.7.3-1"), ("ModDate", "ModifyDate", "6.7.3-8")] {
         let .Str(s) = d.get(m, r.0) else { continue }
         let same = false

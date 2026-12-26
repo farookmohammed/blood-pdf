@@ -356,7 +356,13 @@ priv fn Doc.load_type0(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallback
             let c = CMap.parse(d.decode(s)?)
             if c.spaces.len() == 0 { c.spaces = CMap.identity(false).spaces.clone() }
             if d.get_int(s.dict, "WMode", 0) == 1 { c.vertical = true }
-            if s.dict.get("UseCMap") is .Some(b) {
+            if d.get(s.dict, "UseCMap") is .Stream(b) {
+                // The map it builds on is embedded as well.
+                let under = CMap.parse(d.decode(b)?)
+                under.vertical = c.vertical
+                under.overlay(c)
+                                c = move under
+            } else if s.dict.get("UseCMap") is .Some(b) {
                 if c.ranges.len() == 0 { if CMap.predefined(d.resolve(b).name_str()) is .Some(p) { c.ranges = p.ranges.clone() } }
             }
             f.cmap = move c
@@ -459,7 +465,7 @@ pub fn Font.decode(f: Font, s: [u8]) -> Vec<Char> {
     while at < s.len() {
         let (code, n) = f.cmap.next_code(s, at)
         at += std.num.max(n, 1)
-        let cid = f.cmap.lookup(code, n) ?? 0
+        let cid = f.cmap.cid(code, n)
         let text: str = ""
         let known = false
         if f.to_unicode is .Some(u) { if u.text(code, n) is .Some(t) { text = t.clone()

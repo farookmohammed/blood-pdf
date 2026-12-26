@@ -29,8 +29,14 @@ fn Pdfa.check_file(mut v: Pdfa, doc: Doc, raw: [u8]) {
     let d: [u8] = raw[if head < 4096 { head } else { 0 }..]
     let xr = Xref { locs: [], gens: [], trailer: Dict.new() }
     let good = false
-    if find_startxref(d) is .Some(at) { good = read_chain(d, at, mut xr) catch { _ => false } }
-    if good { good = check_xref(d, xr) }
+    // Offsets count from the header, or from the start of the file if something comes before it.
+    for from in [d, raw] {
+        if good { continue }
+        d = from
+        xr = Xref { locs: [], gens: [], trailer: Dict.new() }
+        if find_startxref(d) is .Some(at) { good = read_chain(d, at, mut xr) catch { _ => false } }
+        if good { good = check_xref(d, xr) }
+    }
     if good { v.check_sections(d) } else {
         v.bad("6.1.4-2", "6.1.4-2", "6.1.4-1", "the cross-reference data is damaged")
         xr = rebuild(d)
@@ -225,8 +231,10 @@ priv fn Pdfa.check_stream_bytes(mut v: Pdfa, doc: Doc, d: [u8], body: u64, mut p
     if len >= 0 && start + len.to_u64() <= d.len() {
         let q = start + len.to_u64()
         let r = q
-        if eat_word(d, mut r, "endstream") {
-            fits = true
+        let _ = eat_eol(d, mut r)
+        if find_bytes(d[..std.num.min(r + 9, d.len())], r, "endstream") == r && r + 9 <= d.len() {
+            // An end-of-line marker counted in Length leaves none before endstream.
+            fits = r > q || q == start || !is_eol(d[q - 1])
             p = q
         }
     }
