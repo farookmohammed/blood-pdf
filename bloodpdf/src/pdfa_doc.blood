@@ -438,7 +438,7 @@ fn Pdfa.check_utf8_name(mut v: Pdfa, n: str, what: str) {
 priv fn Pdfa.check_role(mut v: Pdfa, d: Doc, tag: str, roles: Dict) {
     let std_tag = v.standard_tag(tag)
     if std_tag {
-        if roles.has(tag) && d.get_name(roles, tag) != tag { v.bad("", "6.7.3.4-3", "", "the standard structure type $tag is mapped to another") }
+        if roles.has(tag) && !v.standard_tag(d.get_name(roles, tag)) { v.bad("", "6.7.3.4-3", "", "the standard structure type $tag is mapped to one that isn't standard") }
         return
     }
     let cur = tag.clone()

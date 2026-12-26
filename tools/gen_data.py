@@ -128,6 +128,8 @@ for c in range(256):
     if c == 0xA0: n = "space"
     if c == 0xAD: n = "hyphen"
     if c == 127: n = "bullet"
+    # UV2AGL has no names for these.
+    n = {0xB2: "twosuperior", 0xB3: "threesuperior", 0xB9: "onesuperior"}.get(c, n)
     win.append(n)
 j = lambda xs: " ".join(x if x and x != ".notdef" else "-" for x in xs)
 mr = [None if c < 32 else MacRoman[c] for c in range(256)]; mr[0xCA] = "space"
