@@ -3,6 +3,11 @@ namespace bloodpdf.js
 
 fn Js.place_key(mut j: Js, i: u64) -> u64 { if i < 0xFFFF_FFFF { key_index(i.to_u32()) } else { j.intern("$i").to_u64() } }
 
+fn Js.tick(mut j: Js) fails { Stop } {
+    if j.steps == 0 { fail j.halt("the script ran too long") }
+    j.steps -= 1
+}
+
 pub fn Js.length_of(mut j: Js, o: u32) -> u64 fails { Stop } {
     match j.objs[o.to_u64()].kind {
         .Array(n) => n.to_u64()
@@ -15,6 +20,7 @@ pub fn Js.length_of(mut j: Js, o: u32) -> u64 fails { Stop } {
 }
 
 fn Js.item(mut j: Js, o: u32, i: u64) -> Val fails { Stop } {
+    j.tick()?
     let n = o.to_u64()
     if j.objs[n].kind is .Array(_) && i < j.objs[n].elems.len() {
         let v = j.objs[n].elems[i]
@@ -23,11 +29,15 @@ fn Js.item(mut j: Js, o: u32, i: u64) -> Val fails { Stop } {
     j.get_from(o, j.place_key(i), .Obj(o))?
 }
 
-fn Js.put_item(mut j: Js, o: u32, i: u64, v: Val) fails { Stop } { j.set(.Obj(o), j.place_key(i), v, true)? }
+fn Js.put_item(mut j: Js, o: u32, i: u64, v: Val) fails { Stop } {
+    j.tick()?
+    j.set(.Obj(o), j.place_key(i), v, true)? }
 
 fn Js.set_length(mut j: Js, o: u32, n: u64) fails { Stop } { j.set(.Obj(o), K_length, .Num(n.to_f64()), true)? }
 
-fn Js.has_item(mut j: Js, o: u32, i: u64) -> bool fails { Stop } { j.has(o, j.place_key(i))? }
+fn Js.has_item(mut j: Js, o: u32, i: u64) -> bool fails { Stop } {
+    j.tick()?
+    j.has(o, j.place_key(i))? }
 
 /// Adds a property to something being built, failing when it refuses.
 fn Js.make_item(mut j: Js, o: u32, i: u64, v: Val) fails { Stop } {
@@ -35,7 +45,7 @@ fn Js.make_item(mut j: Js, o: u32, i: u64, v: Val) fails { Stop } {
         if n.to_u64() == i && j.objs[o.to_u64()].elems.len() == i && j.objs[o.to_u64()].flags & (FIXED | SPARSE | LENGTH_FIXED) == 0 {
             j.objs[o.to_u64()].elems.push(v)
             j.objs[o.to_u64()].kind = .Array(n + 1)
-            if i & 255 == 0 { j.made += 8 }
+            if i & 255 == 0 { j.made += 128 }
             return
         }
     }
@@ -186,6 +196,7 @@ fn array_pop(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
 }
 
 fn Js.drop_item(mut j: Js, o: u32, i: u64) fails { Stop } {
+    j.tick()?
     let k = j.place_key(i)
     if !j.remove(o, k)? { fail j.type_error("Cannot delete property '$i' of ${j.brief(.Obj(o))}") }
 }
@@ -235,6 +246,7 @@ fn Js.shift_items(mut j: Js, o: u32, from: u64, to: u64, count: u64) fails { Sto
 fn array_unshift(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let o = j.to_obj(t)?
     let n = j.length_of(o)?
+    if n + a.n > 0x1F_FFFF_FFFF_FFFF { fail j.type_error("The total number of elements surpasses 2**53-1") }
     if a.n > 0 {
         if j.dense(o) {
             let xs: Vec<Val> = []
@@ -282,6 +294,7 @@ fn array_splice(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
         let x = j.to_int(j.arg(a, 1))?
         gone = std.f64.min(std.f64.max(x, 0.0), gone.to_f64()).to_u64()
     }
+    if n - gone + add > 0x1F_FFFF_FFFF_FFFF { fail j.type_error("Pushing $add elements on an array-like of length $n is disallowed, as the total surpasses 2**53-1") }
     let out = j.array_like(o, gone)?
     if j.dense(o) && j.dense(out) && from + gone <= j.objs[o.to_u64()].elems.len() {
         let xs = std.mem.replace(mut j.objs[o.to_u64()].elems, [])
@@ -667,6 +680,7 @@ fn array_sort(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let f = j.need_order(a)?
     let o = j.to_obj(t)?
     let n = j.length_of(o)?
+    j.fits(n)?
     let xs = j.sorted(o, n, f, false)?
     for i in 0..xs.len() { j.put_item(o, i, xs[i])? }
     for i in xs.len()..n { if j.has_item(o, i)? { j.drop_item(o, i)? } }
@@ -678,6 +692,7 @@ fn array_to_sorted(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let f = j.need_order(a)?
     let o = j.to_obj(t)?
     let n = j.length_of(o)?
+    j.fits(n)?
     let xs = j.sorted(o, n, f, true)?
     j.array(xs)
 }
@@ -686,6 +701,7 @@ fn array_to_sorted(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
 fn array_to_reversed(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let o = j.to_obj(t)?
     let n = j.length_of(o)?
+    j.fits(n)?
     let xs: Vec<Val> = []
     for i in 0..n { xs.push(j.item(o, n - 1 - i)?) }
     j.array(xs)
@@ -695,6 +711,7 @@ fn array_to_reversed(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
 fn array_to_spliced(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let o = j.to_obj(t)?
     let n = j.length_of(o)?
+    j.fits(n)?
     let from = j.to_place(j.arg(a, 0), n, 0)?
     let gone: u64 = if a.n == 0 { 0 } else { n - from }
     if a.n > 1 { gone = std.f64.min(std.f64.max(j.to_int(j.arg(a, 1))?, 0.0), gone.to_f64()).to_u64() }
@@ -709,6 +726,7 @@ fn array_to_spliced(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
 fn array_with(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let o = j.to_obj(t)?
     let n = j.length_of(o)?
+    j.fits(n)?
     let x = j.to_int(j.arg(a, 0))?
     if x < 0.0 { x += n.to_f64() }
     if x < 0.0 || x >= n.to_f64() { fail j.range_error("Invalid index : ${num_text(x)}") }
@@ -1002,8 +1020,10 @@ fn map_group_by(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let o = j.make(.Map(m), j.protos[P_Map])
     let f = j.need_fn(a, 1)?
     let i: f64 = 0.0
-    for v in j.collect(j.arg(a, 0))? {
-        let k = j.call(f, .Undef, [v, .Num(i)])?
+    let (it, next) = j.iterate(j.arg(a, 0))?
+    while j.step(it, next)? is .Some(v) {
+        j.use_up(1)?
+        let k = j.or_close(it, try j.call(f, .Undef, [v, .Num(i)]))?
         let at = j.table_find(m.to_u64(), k)
         if at == NO {
             let l = j.array([v])
@@ -1012,6 +1032,20 @@ fn map_group_by(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
         i += 1.0
     }
     .Obj(o)
+}
+
+/// Passes a result on, closing the iterator first when it is a failure.
+fn Js.or_close<T>(mut j: Js, it: Val, move r: std.Result<T, Stop>) -> T fails { Stop } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => {
+            if e is .Halt { fail e }
+            let x = j.exc
+            if (try j.close_iter(it)) is .Err(y) { if y is .Halt { fail y } }
+            j.exc = x
+            fail .Throw
+        }
+    }
 }
 
 // js Set.prototype.add/1

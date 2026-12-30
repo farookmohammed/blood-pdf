@@ -361,9 +361,10 @@ fn object_from_entries(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
             j.close_iter(it)?
             fail j.type_error("Iterator value ${j.show(e)} is not an entry object")
         }
-        let k = j.get(e, key_index(0))?
-        let v = j.get(e, key_index(1))?
-        let key = j.to_key(k)?
+        j.use_up(1)?
+        let k = j.or_close(it, try j.get(e, key_index(0)))?
+        let v = j.or_close(it, try j.get(e, key_index(1)))?
+        let key = j.or_close(it, try j.to_key(k))?
         let _ = j.define(o, key, Slot { v })?
     }
     .Obj(o)
@@ -375,9 +376,11 @@ fn object_group_by(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let f = j.arg(a, 1)
     if !j.callable(f) { fail j.type_error("${j.show(f)} is not a function") }
     let i: f64 = 0.0
-    for v in j.collect(j.arg(a, 0))? {
-        let r = j.call(f, .Undef, [v, .Num(i)])?
-        let k = j.to_key(r)?
+    let (it, next) = j.iterate(j.arg(a, 0))?
+    while j.step(it, next)? is .Some(v) {
+        j.use_up(1)?
+        let r = j.or_close(it, try j.call(f, .Undef, [v, .Num(i)]))?
+        let k = j.or_close(it, try j.to_key(r))?
         if j.own(o, k)? is .Some(s) { j.append(s.v, v) } else {
             let l = j.array([v])
             let _ = j.define(o, k, Slot { v: l })?
@@ -520,11 +523,7 @@ fn Js.make_function(mut j: Js, a: Args, word: str) -> Val fails { Stop } {
     // Each part must stand on its own.
     let _ = j.load(utf16("($word anonymous(\n) {\n$body\n})"), Entry { scope: NONE, strict: false, eval: false })?
     let c = j.load(utf16("($word anonymous($params\n) {\n$body\n})"), Entry { scope: NONE, strict: false, eval: false })?
-    let env = j.env
-    j.env = NONE
-    let r = try j.start_script(c, NONE, .Obj(cp(j.global)), j.protos[P_Function])
-    if j.frames.len() == 0 { j.env = env }
-    r?
+    j.start_script(c, NONE, .Obj(cp(j.global)), j.protos[P_Function])?
 }
 
 // js Function.prototype.call/1

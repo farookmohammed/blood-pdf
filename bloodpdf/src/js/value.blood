@@ -1118,7 +1118,12 @@ pub fn Js.gc(mut j: Js) {
     for i in 0..j.objs.len() {
         if j.objs[i].flags & MARK != 0 {
             j.objs[i].flags = j.objs[i].flags & ~MARK
-            live += 2
+            live += 2 + j.objs[i].elems.len() / 2 + j.objs[i].slots.len()
+            match j.objs[i].kind {
+                .Map(t) | .Set(t) | .WeakMap(t) | .WeakSet(t) => { live += j.tables[t.to_u64()].keys.len() * 2 }
+                .Buffer(b) => { live += j.buffers[b.to_u64()].len() / 32 }
+                _ => {}
+            }
             continue
         }
         if j.objs[i].flags & FREE == 0 {

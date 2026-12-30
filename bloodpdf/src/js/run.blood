@@ -107,6 +107,7 @@ fn Js.enter(mut j: Js, at: u64, target: Val, made: bool) -> bool fails { Stop } 
     let .Obj(o) = f else { fail j.not_callable(f, made) }
     if j.steps == 0 { fail j.halt("the script ran too long") }
     j.steps -= 1
+    if j.made > 10_000_000 && j.nested > 1 { fail j.halt("the script used too much memory") }
     match j.objs[o.to_u64()].kind {
         .Func { code, env, .. } => {
             let c = code.to_u64()
@@ -557,7 +558,10 @@ pub fn Js.collect(mut j: Js, v: Val) -> Vec<Val> fails { Stop } {
     if v is .Obj(o) { if j.plain_array(o)? { return j.objs[o.to_u64()].elems.clone() } }
     let out: Vec<Val> = []
     let (it, next) = j.iterate(v)?
-    while j.step(it, next)? is .Some(x) { out.push(x) }
+    while j.step(it, next)? is .Some(x) {
+        out.push(x)
+        j.use_up(1)?
+    }
     out
 }
 
@@ -659,6 +663,7 @@ fn Js.start_script(mut j: Js, c: u32, env: u32, this: Val, func: u32) -> Val fai
 
 /// Parses and compiles; answers the number of the script's code.
 pub fn Js.load(mut j: Js, move src: Vec<u16>, e: Entry) -> u32 fails { Stop } {
+    j.use_up(src.len() / 16)?
     let atoms = std.mem.replace(mut j.atoms, Atoms { map: Map.new(), text: [] })
     let scopes = std.mem.replace(mut j.scopes, [])
     let keep: Option<(Atoms, Vec<Scope>)> = .None
@@ -672,12 +677,13 @@ pub fn Js.load(mut j: Js, move src: Vec<u16>, e: Entry) -> u32 fails { Stop } {
         j.bad_line = line
     } }
     if move parsed is .Some(p) {
-        let (codes, a, s) = compile(move p, j.codes.len().to_u32(), j.sources.len().to_u32())
+        let (codes, a, s, deep) = compile(move p, j.codes.len().to_u32(), j.sources.len().to_u32())
         j.atoms = move a
         j.scopes = move s
         j.sources.push(move text)
         let first = j.codes.len().to_u32()
         for c in move codes { j.codes.push(c) }
+        if deep { fail j.range_error("Maximum call stack size exceeded") }
         return first
     }
     if move keep is .Some(k) {
@@ -1623,6 +1629,17 @@ fn Js.spread_args(mut j: Js) -> u64 {
     at
 }
 
+/// Counts work done and memory taken by native code.
+fn Js.use_up(mut j: Js, n: u64) fails { Stop } {
+    j.made += n
+    if j.steps < n { fail j.halt("the script ran too long") }
+    j.steps -= n
+    if j.made > 10_000_000 { fail j.halt("the script used too much memory") }
+}
+
+/// Says no to a list too long to hold.
+fn Js.fits(mut j: Js, n: u64) fails { Stop } { if n > 0x100_0000 { fail j.range_error("Invalid array length") } }
+
 /// Counts a step, and collects when enough was made since the last time.
 fn Js.collect_if_due(mut j: Js) fails { Stop } {
     if j.steps == 0 { fail j.halt("the script ran too long") }
@@ -1630,8 +1647,8 @@ fn Js.collect_if_due(mut j: Js) fails { Stop } {
     if j.made > j.room {
         if j.nested == 1 {
             j.gc()
-            if j.room > 160_000_000 { fail j.halt("the script used too much memory") }
-        } else if j.made > 80_000_000 { fail j.halt("the script used too much memory") }
+            if j.room > 40_000_000 { fail j.halt("the script used too much memory") }
+        } else if j.made > 10_000_000 { fail j.halt("the script used too much memory") }
     }
 }
 
@@ -1662,4 +1679,15 @@ fn Js.new_proto(mut j: Js, other: u64) -> u32 fails { Stop } {
 fn Js.call_exc(mut j: Js, f: Val) -> Val fails { Stop } {
     let x = j.exc
     j.call(f, .Undef, [x])?
+}
+
+/// Runs a script and the promise jobs it leaves. Answers what went wrong, if anything did.
+pub fn Js.run_text(mut j: Js, text: str) -> Option<str> {
+    let r = try j.eval(text)
+    if r is .Ok(_) {
+        let q = try j.run_jobs()
+        if q is .Ok(_) { return .None }
+    }
+    if j.halted != "" { return .Some(j.halted.clone()) }
+    .Some(j.exception_text())
 }

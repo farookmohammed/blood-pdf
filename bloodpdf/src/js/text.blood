@@ -425,7 +425,7 @@ fn Js.replace_text(mut j: Js, t: Val, a: Args, all: bool) -> Val fails { Stop } 
         if run {
             let r = j.call(to, .Undef, [hit, .Num(i.to_f64()), .Str(s)])?
             out.append_copy(j.to_units(r)?)
-        } else { j.expand(text, s, i, x.len(), [], .Undef, mut out)? }
+        } else { j.expand(text, s, i, if hit is .Str(h) { h } else { s }, [], .Undef, mut out)? }
         from = i + x.len()
         at = i + std.num.max(x.len(), 1)
         if !all { break }

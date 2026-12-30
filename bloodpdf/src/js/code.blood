@@ -277,21 +277,29 @@ priv struct Compiler {
     labels: Vec<u32>
     chain: Vec<u64>
     extra: u32
+    depth: u32
+    deep: bool
 }
 
 /// Compiles a parsed script. Code numbers count from `base`; the script itself comes first.
-pub fn compile(move p: Parsed, base: u32, source: u32) -> (Vec<Code>, Atoms, Vec<Scope>) {
+pub fn compile(move p: Parsed, base: u32, source: u32) -> (Vec<Code>, Atoms, Vec<Scope>, bool) {
     let c = Compiler {
-        p, base, source, codes: [], f: 0, ops: [], calls: [], lines: [], scope: 0, locals: 0, ctl: [], ret: NONE, strict: false, labels: [], chain: [], extra: 0
+        p, base, source, codes: [], f: 0, ops: [], calls: [], lines: [], scope: 0, locals: 0, ctl: [], ret: NONE, strict: false, labels: [], chain: [], extra: 0, depth: 0, deep: false
     }
     for i in 0..c.p.funcs.len() { c.function(i) }
-    let Compiler { p, codes, .. } = c
+    let Compiler { p, codes, deep, .. } = c
     let Parsed { atoms, scopes, .. } = p
-    (codes, atoms, scopes)
+    (codes, atoms, scopes, deep)
 }
 
 fn Compiler.emit(mut c: Compiler, op: Op) { c.ops.push(op) }
 fn Compiler.here(c: Compiler) -> u32 { c.ops.len().to_u32() }
+
+/// Waits for the promise on the stack, leaving its value or throwing.
+fn Compiler.wait(mut c: Compiler) {
+    c.emit(.Await)
+    c.emit(.Resumed(c.here() + 1))
+}
 
 /// Emits a jump to be aimed later.
 fn Compiler.jump(mut c: Compiler, op: Op) -> u64 {
@@ -846,7 +854,7 @@ fn Compiler.statement(mut c: Compiler, n: u32) {
             let out: u64 = 0
             if wait {
                 c.emit(.AsyncNext)
-                c.emit(.Await)
+                c.wait()
                 out = c.jump(.AsyncUnpack(0))
             } else { out = c.jump(.IterNext(0)) }
             c.enter_scope(scope, false)
@@ -866,7 +874,7 @@ fn Compiler.statement(mut c: Compiler, n: u32) {
         .Return(x) => {
             if x == 0 { c.emit(.Undef) } else {
                 c.expr(x)
-                if c.p.funcs[c.f].is_async && c.p.funcs[c.f].is_gen { c.emit(.Await) }
+                if c.p.funcs[c.f].is_async && c.p.funcs[c.f].is_gen { c.wait() }
             }
             c.leave(.Return)
         }
@@ -1016,7 +1024,7 @@ fn Compiler.leave(mut c: Compiler, to: Exit) {
                 c.emit(.EndTry)
                 if sync { c.emit(.IterClose) } else {
                     c.emit(.AsyncClose)
-                    c.emit(.Await)
+                    c.wait()
                     c.emit(.Pop)
                 }
             }
@@ -1183,6 +1191,17 @@ fn Compiler.call_op(mut c: Compiler, f: u32, op: Op) {
 }
 
 fn Compiler.expr(mut c: Compiler, n: u32) {
+    // A chain such as `a + b + c` nests as deeply as it is long.
+    if c.deep || c.depth > 6000 {
+        c.deep = true
+        return
+    }
+    c.depth += 1
+    c.expr_in(n)
+    c.depth -= 1
+}
+
+fn Compiler.expr_in(mut c: Compiler, n: u32) {
     match c.node(n) {
         .Num(x) => c.emit(.Num(x))
         .Str(a) => c.emit(.Str(a))
@@ -1353,17 +1372,17 @@ fn Compiler.expr(mut c: Compiler, n: u32) {
                 c.emit(.Num(0.0))
                 c.emit(.YieldAll)
             } else {
-                if waits { c.emit(.Await) }
+                if waits { c.wait() }
                 c.emit(.Yield)
             }
             let on = c.jump(.Resumed(0))
-            if waits { c.emit(.Await) }
+            if waits { c.wait() }
             c.leave(.Return)
             c.aim(on)
         }
         .Await(x) => {
             c.expr(x)
-            c.emit(.Await)
+            c.wait()
         }
         .Default { x, .. } => c.expr(x)
         _ => c.emit(.Undef)

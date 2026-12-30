@@ -1233,7 +1233,7 @@ fn regexp_search(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
 }
 
 /// Puts what was matched into a replacement text with `$1` and the like.
-fn Js.expand(mut j: Js, to: [u16], s: u32, at: u64, len: u64, caps: [Val], names: Val, mut out: Vec<u16>) fails { Stop } {
+fn Js.expand(mut j: Js, to: [u16], s: u32, at: u64, hit: u32, caps: [Val], names: Val, mut out: Vec<u16>) fails { Stop } {
     let i: u64 = 0
     while i < to.len() {
         let c = to[i]
@@ -1249,8 +1249,8 @@ fn Js.expand(mut j: Js, to: [u16], s: u32, at: u64, len: u64, caps: [Val], names
         } else if k == '&' || k == '`' || k == '\'' {
             j.flat(s)
             let all: [u16] = j.strs[s.to_u64()].u
-            let (x, y): (u64, u64) = if k == '&' { (at, at + len) } else if k == '`' { (0, at) } else { (std.num.min(at + len, all.len()), all.len()) }
-            more(mut out, all[x..y])
+            let len = j.str_len(hit)
+            if k == '&' { more(mut out, j.units(hit)) } else if k == '`' { more(mut out, all[0..std.num.min(at, all.len())]) } else { more(mut out, all[std.num.min(at + len, all.len())..]) }
             i += 2
         } else if is_digit(k) {
             let n = digit_of(k).to_u64()
@@ -1329,7 +1329,7 @@ fn regexp_replace(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
             piece = j.to_units(r)?
         } else {
             if !(names is .Undef) { names = .Obj(j.to_obj(names)?) }
-            j.expand(text, s, at, size, caps, names, mut piece)?
+            j.expand(text, s, at, if hit is .Str(h) { h } else { s }, caps, names, mut piece)?
         }
         if at >= next {
             j.flat(s)
