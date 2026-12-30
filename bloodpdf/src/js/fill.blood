@@ -295,3 +295,8 @@ pub fn Js.show_page(mut j: Js, page: u64) fails { Stop } {
         }
     }
 }
+
+pub fn Js.focus_at(mut j: Js, page: u64, x: f64, y: f64) fails { Stop } {
+    let .Some(p) = j.host.widget_under(page, x, y) else { return j.leave_field()? }
+    j.focus_box(p.0, p.1)?
+}

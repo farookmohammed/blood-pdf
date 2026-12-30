@@ -131,7 +131,7 @@ pub fn Session.fill(mut s: Session, full: str, value: [str]) fails { Error } {
         .Combo | .List => {
             let picks: Vec<i32> = []
             for v in value {
-                let i = s.js.host.find_option(f, v)
+                let i = s.js.host.find_choice(f, v)
                 if i < 0 {
                     if s.js.host.form[f].kind is .Combo && s.js.host.flags(f) & FIELD_EDIT != 0 {
                         r = try s.js.retype(f, v)
@@ -213,6 +213,12 @@ pub fn Session.mouse_down(mut s: Session, page: u64, x: f64, y: f64) {
 
 pub fn Session.mouse_up(mut s: Session, page: u64, x: f64, y: f64) {
     let r = try s.js.lift_mouse(page, x, y)
+    s.done(r)
+}
+
+/// Puts the focus on what is at a place, or takes it away when nothing is there.
+pub fn Session.focus_at(mut s: Session, page: u64, x: f64, y: f64) {
+    let r = try s.js.focus_at(page, x, y)
     s.done(r)
 }
 

@@ -48,7 +48,10 @@ fn Host.name_field(mut h: Host, part: str, i: u64) {
 
 /// The fields under a name: the field itself, or all below it.
 fn Host.under(h: Host, full: str) -> Vec<u64> {
-    if h.by_name.get_view(full) is .Some(v) { return v.to_owned() }
+    // A name ends at an empty part: `a..b` is `a`.
+    let end = std.text.find(full, "..") ?? full.len()
+    if end == full.len() && full.ends_with(".") { end -= 1 }
+    if h.by_name.get_view(full[..end]) is .Some(v) { return v.to_owned() }
     []
 }
 
@@ -140,6 +143,14 @@ fn Host.picks(h: Host, f: u64) -> Vec<i32> {
 fn Host.find_option(h: Host, f: u64, s: str) -> i32 {
     let o = h.options(f)
     for i in 0..o.len() { if o[i].0 == s { return i.to_i32() } }
+    -1
+}
+
+/// The same, by label too.
+pub fn Host.find_choice(h: Host, f: u64, s: str) -> i32 {
+    let at = h.find_option(f, s)
+    if at >= 0 { return at }
+    let o = h.options(f)
     for i in 0..o.len() { if o[i].1 == s { return i.to_i32() } }
     -1
 }
@@ -302,7 +313,6 @@ fn Js.format_field(mut j: Js, f: u64) -> Option<str> fails { Stop } {
     }
     let ev = Event.new(.Format, j.host.form[f].name.clone())
     ev.value = .Some(v)
-    ev.rc = true
     let (r, ok) = j.run_event(move ev, code)?
     if ok { r.value } else { .None }
 }
@@ -366,6 +376,7 @@ fn Js.set_value(mut j: Js, full: str, vs: [str]) fails { Stop } {
                     let i = j.host.find_option(f, v)
                     if i >= 0 && !has_int(want, i) { want.push(i) }
                 }
+                if want.len() > 1 && j.host.flags(f) & bloodpdf.FIELD_MULTI_SELECT == 0 { want = [want[want.len() - 1]] }
                 let have = j.host.picks(f)
                 have.sort()
                 want.sort()
@@ -540,7 +551,7 @@ fn Js.submit(mut j: Js, url: str, which: [u64], encoded: bool) {
         let _ = names.insert(j.host.form[f].name.clone())
     }
     if !encoded {
-        j.host.log.push(.Submit { url: url.clone(), data: j.host.doc.fdf_of(names) })
+        j.host.log.push(.Submit { url: url.clone(), data: j.host.doc.fdf_of(names, j.host.path) })
         return
     }
     let s: str = ""

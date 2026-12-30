@@ -761,11 +761,11 @@ pub fn Doc.add_signature_field(mut d: Doc, page: Id, r: Rect, full: str) -> Id f
 pub fn Doc.export_fdf(d: Doc) -> Vec<u8> {
     let all: Set<str> = Set.new()
     for f in d.fields() { let _ = all.insert(f.name.clone()) }
-    d.fdf_of(all)
+    d.fdf_of(all, "")
 }
 
 /// The values of some of the fields as an FDF file.
-fn Doc.fdf_of(d: Doc, which: Set<str>) -> Vec<u8> {
+fn Doc.fdf_of(d: Doc, which: Set<str>, path: str) -> Vec<u8> {
     let xs: Vec<Obj> = []
     for f in d.fields() {
         if !which.contains(f.name) { continue }
@@ -782,6 +782,12 @@ fn Doc.fdf_of(d: Doc, which: Set<str>) -> Vec<u8> {
         xs.push(.Dict(move m))
     }
     let fdf = Dict.new()
+    if path != "" {
+        let f = Dict.typed("Filespec")
+        f.set("F", text(path))
+        f.set("UF", text(path))
+        fdf.set("F", .Dict(move f))
+    }
     fdf.set("Fields", .Arr(xs))
     let root = Dict.new()
     root.set("FDF", .Dict(move fdf))

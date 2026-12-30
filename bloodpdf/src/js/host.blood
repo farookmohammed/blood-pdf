@@ -204,7 +204,8 @@ pub fn Js.add_document_objects(mut j: Js) {
         // Constructors only refuse, except for what scripts could make many of.
         let made = i == W_Field.to_u64() || i == W_Annot.to_u64() || i == W_Icon.to_u64() || i == W_TimerObj.to_u64()
         let p = j.plain()
-        let c = j.native_fn(.HostCtor, [.Bool(made)])
+        let c = j.native_fn(.HostCtor, [.Bool(made), .Num(i.to_f64())])
+        if c is .Obj(o) { j.objs[o.to_u64()].flags |= CLASS_CTOR }
         j.put_hidden(p, K_constructor, c, HIDDEN)
         j.host.protos.push(p)
         j.host.singles.push(NONE)
@@ -299,13 +300,17 @@ fn host_method(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let f = if w == 0.0 { get } else if w == 1.0 { set } else { call }
     let id: u32 = 0
     if what != NO_CLASS && !(what == W_Document && is_nothing(t)) {
-        let .Obj(o) = t else { return .Undef }
+        let .Obj(o) = t else { fail j.type_error("Illegal invocation") }
         match j.objs[o.to_u64()].kind {
             .Host { what: x, id: y } => {
-                if x != what { return .Undef }
+                if x != what { fail j.type_error("Illegal invocation") }
                 id = y
             }
-            _ => return .Undef
+            _ => {
+                // What a script made with `new icon.constructor()` stands for nothing.
+                if j.objs[o.to_u64()].proto == j.host.protos[what.to_u64()] { return .Undef }
+                fail j.type_error("Illegal invocation")
+            }
         }
     }
     j.host.asked = name.clone()
@@ -328,7 +333,10 @@ fn host_method(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
 // js internal/1
 fn host_ctor(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let words = if j.target is .Undef { "illegal constructor" } else if j.kept(0) is .Bool(true) { "" } else { "not a dynamic object" }
-    if words == "" { return .Obj(j.plain()) }
+    if words == "" {
+        let at: u64 = if j.kept(1) is .Num(n) { n.to_u64() } else { 0 }
+        return .Obj(j.make(.Plain, cp(j.host.protos[at])))
+    }
     let v = j.str(words)
     fail j.throw(v)
 }

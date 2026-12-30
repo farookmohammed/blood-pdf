@@ -866,7 +866,10 @@ pub fn Js.own_keys(mut j: Js, o: u32) -> Vec<u64> fails { Stop } {
         .Wrap => { if j.objs[n].elems[0] is .Str(s) { for i in 0..j.str_len(s) { out.push(key_index(i.to_u32())) } } }
         .View { of, len, .. } => { if of != VIEW_DATA { for i in 0..len { out.push(key_index(i)) } } }
         .Proxy { .. } => return j.proxy_keys(o)?
-        .Host { what, id } => out = j.host_keys(what, id)
+        .Host { what, id } => {
+            out = j.host_keys(what, id)
+            if what == W_global { out.append_copy(j.sorted_names(o)) ; return out }
+        }
         _ => {}
     }
     let idx: Vec<u64> = []

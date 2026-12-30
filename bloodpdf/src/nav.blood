@@ -94,7 +94,7 @@ pub fn Doc.action(d: Doc, o: Obj) -> Option<Action> {
         "URI" => .Some(.Uri(d.get_text(m, "URI") ?? ""))
         "GoToR" => .Some(.Remote(d.file_name(m, "F"), m.take_copy("D")))
         "Launch" => .Some(.Launch(d.file_name(m, "F")))
-        "Named" => .Some(.Named(d.get_name(m, "N")))
+        "Named" => .Some(.Named(if d.get_name(m, "N") != "" { d.get_name(m, "N") } else { d.get_text(m, "N") ?? "" }))
         "JavaScript" => {
             if d.get(m, "JS") is .Stream(s) {
                 let b: Vec<u8> = d.decode(s) catch { _ => [] }

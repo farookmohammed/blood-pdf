@@ -69,7 +69,7 @@ fn console_println(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
 }
 
 // pdf get app.activeDocs
-fn app_active_docs(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { fail j.oops(WRONG_OBJ) }
+fn app_active_docs(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.array([.Obj(j.global)]) }
 
 // pdf get app.calculate
 // pdf get Document.calculate

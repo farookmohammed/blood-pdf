@@ -97,6 +97,7 @@ fn Js.set_proto_of(mut j: Js, o: u32, p: u32) -> bool fails { Stop } {
     let n = o.to_u64()
     if j.objs[n].kind is .Proxy { .. } { return j.proxy_set_proto(o, p)? }
     if j.objs[n].proto == p { return true }
+    if j.objs[n].kind is .Host { .. } { fail j.type_error("Immutable prototype object '[object ${if o == j.global { "global" } else { "Object" }}]' cannot have their prototype set") }
     if j.objs[n].flags & FIXED != 0 || o == j.protos[P_Object] { return false }
     let at = p
     while at != NONE {

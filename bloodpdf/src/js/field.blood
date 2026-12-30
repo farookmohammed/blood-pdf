@@ -15,7 +15,7 @@ fn Js.field_obj(mut j: Js, full: str) -> Val {
             if at > 1 && used > 0 && used == tail.len() {
                 f.name = s[..at - 1].clone()
                 f.box = n.to_i32()
-            }
+            } else { f.name = "" }
         }
         r = j.host.refs.len().to_u32()
         j.host.refs.push(f)
@@ -201,7 +201,6 @@ fn field_doc(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Obj(j.global)
 
 // pdf get Field.name
 fn field_name(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
-    let _ = j.first_of(id)?
     j.str(j.host.refs[id.to_u64()].name.clone())
 }
 

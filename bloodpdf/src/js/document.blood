@@ -224,12 +224,15 @@ fn doc_print(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
 fn doc_goto_named(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
     if a.n != 1 { fail j.oops(PARAMS) }
     let s = j.to_text(j.arg(a, 0))?
-    let .Some(t) = j.host.doc.destination(.Str(bloodpdf.encode_text(s))) else { fail j.oops(GONE) }
+    let .Some(t) = j.host.doc.destination(.Str(bloodpdf.encode_text(s))) else {
+        if j.host.doc.resolve(j.host.doc.named(bloodpdf.encode_text(s), "Dests")) is .Arr(_) { return .Undef }
+        fail j.oops(GONE)
+    }
     j.host.log.push(.GoTo { page: t.page.to_i64(), fit: t.fit.clone(), args: t.args.clone() })
     .Undef
 }
 
-/// The words of a page: runs of letters and digits, and any other mark by itself.
+/// The words of a page, parted by spaces. Chinese characters and the like are each a word.
 fn Js.page_words(mut j: Js, n: i32) -> Vec<str> fails { Stop } {
     if n < 0 || n.to_u64() >= j.host.doc.page_count() { fail j.oops(BAD_VALUE) }
     let s = j.host.doc.page_text(j.host.doc.pages()[n.to_u64()], bloodpdf.TextOptions {})
@@ -237,7 +240,7 @@ fn Js.page_words(mut j: Js, n: i32) -> Vec<str> fails { Stop } {
     let open = false
     for c in s.chars() {
         let v: u32 = c
-        let latin = v == 0x2D || v == 0x27 || (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0xC0 && v <= 0x2AF)
+        let latin = v > 0x20 && v != 0xA0 && v <= 0x28FF
         if latin && open { out[out.len() - 1].push_char(c) } else if v > 0x20 && v != 0xA0 {
             let w: str = ""
             w.push_char(c)
