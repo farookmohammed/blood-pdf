@@ -1,0 +1,50 @@
+namespace bloodpdf
+
+/// The largest difference from Little CMS over a grid of colours, in steps of 1/255.
+priv fn icc_error(profile: str, want: str, n: u64, steps: [u64]) -> f64 fails { Error } {
+    let d = Doc.new()
+    let m = Dict.new()
+    m.set("N", .Int(n.to_i64()))
+    let id = d.add(.Stream(Stream { dict: m, data: unpack_data(profile) }))
+    let cs = d.color_space(.Arr([name("ICCBased"), id.obj()]), Dict.new())?
+    if !(cs is .IccLut(_)) { fail .Invalid("the lookup table wasn't used") }
+    let rgb = unpack_data(want)
+    let count = rgb.len() / 3
+    let worst = 0.0
+    for i in 0..count {
+        let v: Vec<f64> = Vec.filled(n, 0.0)
+        let k = i
+        for j in 0..n {
+            v[n - 1 - j] = steps[k % steps.len()].to_f64() / 255.0
+            k /= steps.len()
+        }
+        let c = cs.to_rgb(v)
+        worst = fmax(worst, fabs(c.r * 255.0 - rgb[i * 3].to_f64()))
+        worst = fmax(worst, fabs(c.g * 255.0 - rgb[i * 3 + 1].to_f64()))
+        worst = fmax(worst, fabs(c.b * 255.0 - rgb[i * 3 + 2].to_f64()))
+    }
+    worst
+}
+
+
+
+test "ICC lookup tables give the same colours as Little CMS" {
+    let cmyk: Vec<u64> = [0, 37, 128, 200, 255]
+    let rgb: Vec<u64> = [0, 20, 64, 128, 190, 230, 255]
+    for c in [
+        icc_error(ICC_CMYK16, ICC_CMYK16_RGB, 4, cmyk)?, icc_error(ICC_CMYK8, ICC_CMYK8_RGB, 4, cmyk)?
+        icc_error(ICC_RGB16, ICC_RGB16_RGB, 3, rgb)?, icc_error(ICC_MAB_LAB, ICC_MAB_LAB_RGB, 3, rgb)?
+        icc_error(ICC_MAB_CMYK, ICC_MAB_CMYK_RGB, 4, cmyk)?, icc_error(ICC_MAB_XYZ, ICC_MAB_XYZ_RGB, 3, rgb)?
+    ] { assert c < 1.5 }
+}
+
+test "a damaged ICC table falls back to the device colours" {
+    let d = Doc.new()
+    let m = Dict.new()
+    m.set("N", .Int(4))
+    let whole = unpack_data(ICC_CMYK16)
+    for n in [0u64, 100, 130, 200, 400, whole.len() / 2, whole.len() - 1] {
+        let id = d.add(.Stream(Stream { dict: m.clone(), data: whole[0..n].to_vec() }))
+        assert d.color_space(.Arr([name("ICCBased"), id.obj()]), Dict.new())? is .Cmyk
+    }
+}
