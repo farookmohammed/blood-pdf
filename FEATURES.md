@@ -117,20 +117,20 @@ this library's validator found no broken rule left.
 
 | Level | Files | Converted | veraPDF agrees |
 | --- | --- | --- | --- |
-| 2b | 1,128 | 1,068 | 1,062 |
-| 1b, every second file | 564 | 532 | 528 |
+| 2b | 1,128 | 1,070 | 1,064 |
+| 1b | 1,128 | 1,069 | 1,061 |
 | 3u, every second file | 564 | 532 | 526 |
 | 4, every second file | 564 | 534 | 532 |
 | 2a, files with tags | | 90 | 90 |
 | 1a, files with tags | | 87 | 87 |
 
-- At level 2b, 16 files can't be opened: 11 need a password, and the others have no catalog or pages.
-  The other 44 have text in a font that isn't in the file and that the built-in fonts can't replace.
+- At level 2b, 13 files can't be opened: 11 need a password, and two have no catalog or no pages.
+  One has a page of 0.004 units. The other 44 have text in a font that isn't in the file and that the built-in fonts can't replace.
   With one Latin, one Japanese and one Chinese font as fallbacks, 24 of 41 such files converted, and veraPDF passed all 24.
 - The six that veraPDF rejects at 2b are `issue14881`, `issue7769`, `issue19532`, `issue7544`, `issue4630` and
   `issue9252`. In the first two it can't read the kind of character table that the font has.
 - Of the veraPDF corpus files made to break a rule, 1,317 of 1,333 converted at their own level, and veraPDF passed 1,315.
   The others mostly break a limit on length or nesting that can't be mended without changing what the file says.
-- First pages drawn by this library before and after conversion to 2b: 10 of 1,112 differ in over 0.2% of pixels.
+- First pages drawn by this library before and after conversion to 2b: 10 of 1,115 differ in over 0.2% of pixels.
   The causes looked at were images that PDF/A doesn't let a reader smooth, icons that notes now have, form fields
   drawn again from their value, transfer functions, and text without its font.
