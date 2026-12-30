@@ -64,7 +64,12 @@ pub fn Bitmap.unpack(d: [u8], w: u64, h: u64, invert: bool) -> Bitmap {
 pub fn decode_image(d: [u8]) -> Raster fails { Error } {
     if d.len() < 12 { fail .Invalid("not an image") }
     if d[0] == 0x89 && d[1] == 'P' { return decode_png(d)?.raster }
-    if d[0] == 0xFF && d[1] == 0xD8 { return decode_jpeg(d, -1)? }
+    if d[0] == 0xFF && d[1] == 0xD8 {
+        let r = decode_jpeg(d, -1)?
+        // Adobe CMYK files hold inverted ink values.
+        if r.n == 4 && jpeg_is_adobe(d) { for i in 0..r.data.len() { r.data[i] = 255 - r.data[i] } }
+        return r
+    }
     if d[0] == 0x97 && d[1] == 'J' && d[2] == 'B' { return decode_jbig2_file(d)?.to_raster() }
     if (d[0] == 0xFF && d[1] == 0x4F) || (d[4] == 'j' && d[5] == 'P') { return decode_jpx(d)? }
     fail .Unsupported("image format")

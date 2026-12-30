@@ -254,3 +254,45 @@ test "cff: written glyphs come back" {
         assert g == 1 && near(w ?? 0.0, 612.0) && near(b.x1, 500.0) && near(b.y1, 700.0)
     }
 }
+
+test "images and streams coded in ways newer than pdf/a are stored in older ones" {
+    for (file, filter) in [(FX_JPEG_ARITH, "DCTDecode"), (FX_JPEG_DEEP, "DCTDecode"), (FX_HT, "JPXDecode")] {
+        let d = Doc.new()
+        let page = d.add_page(100.0, 100.0)
+        let img = Dict.typed("XObject")
+        img.set("Subtype", name("Image"))
+        let data = unpack_data(file)
+        let r = decode_image(data)?
+        img.set("Width", .Int(r.w.to_i64()))
+        img.set("Height", .Int(r.h.to_i64()))
+        img.set("ColorSpace", name(if r.n == 1 { "DeviceGray" } else { "DeviceRGB" }))
+        img.set("BitsPerComponent", .Int(8))
+        img.set("Filter", name(filter))
+        let id = d.add(.Stream(Stream { dict: img, data }))
+        let x = Dict.new()
+        x.set("Im", id.obj())
+        let res = Dict.new()
+        res.set("XObject", .Dict(x))
+        let content = d.add(.Stream(Stream { dict: Dict.new(), data: std.bytes.of_str("100 0 0 100 0 0 cm /Im Do") }))
+        d.set_at(page, "Resources", .Dict(res))
+        d.set_at(page, "Contents", content.obj())
+        let before = d.save(SaveOptions {})?
+        let after = converted(before, .A2b)?
+        assert after.report.conforms()
+        assert mentions(after, "were stored in another form")
+        for at in [20u64, 50, 80] { assert close(dot(before, at, at)?, dot(after.data, at, at)?) }
+    }
+    let d = Doc.new()
+    let page = d.add_page(100.0, 100.0)
+    let c = Dict.new()
+    c.set("Filter", name("BrotliDecode"))
+    let id = d.add(.Stream(Stream { dict: c, data: unpack_data(FX_BR_11) }))
+    d.set_at(page, "Extra", id.obj())
+    let after = converted(d.save(SaveOptions {})?, .A2b)?
+    assert after.report.conforms()
+    let e = open(after.data)?
+    if e.get(e.dict_copy(e.page(0)?), "Extra") is .Stream(t) {
+        assert e.filters(t.dict) == ["FlateDecode"]
+        assert e.decode(t)? == unpack_data(FX_BR_TEXT)
+    } else { assert false }
+}

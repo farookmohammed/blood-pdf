@@ -559,6 +559,34 @@ fn Kit.drop_transfer(mut k: Kit, mut d: Doc) {
     }
 }
 
+/// If an image is coded in a way that came after PDF/A, or that PDF never allowed: high-throughput
+/// JPEG 2000, and JPEG with arithmetic coding or 12 bits. Checkers don't look, but readers may fail.
+priv fn newer_coding(b: [u8], jpx: bool, jpeg: bool) -> bool {
+    if jpeg {
+        let i: u64 = 2
+        while i + 9 < b.len() {
+            if b[i] != 0xFF { return false }
+            let m = b[i + 1]
+            if m == 0xFF { i += 1 } else if m == 0xDA { return false } else {
+                // The start of a frame; C4, C8 and CC are other segments.
+                if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC { return m > 0xC8 || b[i + 4] == 12 }
+                i += 2 + b[i + 2].to_u64() * 256 + b[i + 3].to_u64()
+            }
+        }
+        return false
+    }
+    if !jpx { return false }
+    // The size segment comes first, and the capabilities one, if any, right after it.
+    for i in 0..b.len() {
+        if i + 6 > b.len() { return false }
+        if b[i] == 0xFF && b[i + 1] == 0x4F && b[i + 2] == 0xFF && b[i + 3] == 0x51 {
+            let at = i + 4 + b[i + 4].to_u64() * 256 + b[i + 5].to_u64()
+            return at + 1 < b.len() && b[at] == 0xFF && b[at + 1] == 0x50
+        }
+    }
+    false
+}
+
 priv fn Kit.fix_image(mut k: Kit, mut d: Doc, id: Id, res: Id) {
     let .Stream(s0) = d.at(id) else { return }
     let s = s0.clone()
@@ -593,6 +621,10 @@ priv fn Kit.fix_image(mut k: Kit, mut d: Doc, id: Id, res: Id) {
         s.dict.set("BitsPerComponent", .Int(8))
         s.dict.set("Filter", name("FlateDecode"))
         s.dict.remove("DecodeParms")
+        changed = true
+    }
+    if !redo && filters.len() == 1 && newer_coding(s.data, jpx, filters.contains("DCTDecode")) {
+        redo = true
         changed = true
     }
     if redo {
@@ -630,7 +662,7 @@ priv fn Kit.fix_image(mut k: Kit, mut d: Doc, id: Id, res: Id) {
                 m.set("SMask", d.add(.Stream(Stream { dict: a, data: deflate(p.alpha) })).obj())
             }
             d.put(id, .Stream(Stream { dict: m, data: deflate(data) }))
-            k.note("JPEG 2000 images that PDF/A-${k.part} doesn't allow were stored in another form, without loss")
+            k.note("${if jpx { "JPEG 2000" } else { "JPEG" }} images that PDF/A-${k.part} doesn't allow were stored in another form, without loss")
             return
         }
     }
