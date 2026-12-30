@@ -15,7 +15,9 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Pages | Add, move, remove, rotate, crop, import, extract, split, merge, overlay, several per sheet |
 | Merging | Carries over form fields, layers, links, bookmarks, named destinations, labels, attachments and structure |
 | Fonts, reading | Type 1, CFF, TrueType, Type 0 with embedded or predefined CMaps, Type 3, the standard 14 |
-| Fonts, writing | Standard 14; TrueType with subsetting and kerning; OpenType CFF, embedded whole |
+| Fonts, writing | Standard 14; TrueType and OpenType CFF, both cut down to the glyphs used; Type 1 (PFB and PFA), with kerning and ligatures from its AFM file |
+| New text, all scripts | OpenType shaping: ligatures, kerning, mark placement, Arabic, Syriac and Mongolian joining, the Indic scripts, Khmer, Myanmar, Tibetan, Thai, Hangul and the rest of the Universal Shaping Engine's scripts; font features and languages can be chosen. Mixed directions by the Unicode bidirectional algorithm, line breaks by Unicode's rules. The text can be copied and searched |
+| Text without an embedded font | Built-in outlines for the standard 14 and for Chinese, Japanese, Korean, Greek, Cyrillic, Hebrew, Arabic, Thai, the main Indic scripts and about fifteen others, upright and vertical. Fonts passed in `RenderOptions.fallbacks` are still used |
 | Text | Extraction in content or position order, areas, words, search with boxes, web links, right-to-left text |
 | Images, reading | JPEG (baseline, progressive, arithmetic-coded, 12-bit, CMYK), JPEG 2000 with the high-throughput kind, JBIG2 (sequential and random-access files), CCITT G3 and G4, PNG |
 | Images, writing | JPEG, JPEG 2000 (with and without loss), JBIG2 (without loss; pages share repeated shapes), PNG, CCITT G4; soft masks for transparency |
@@ -37,8 +39,9 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Encryption to certificates | Private keys as PEM or DER without a password; no PKCS#12 (.p12, .pfx) files. One set of recipients per file. Doesn't check whether a certificate is expired, trusted or meant for encryption |
 | Integrity codes | The ISO 32004 code that some PDF 2.0 files carry isn't checked, and isn't renewed when such a file is changed |
 | Colour | ICC profiles based on lookup tables use the alternate or device colour space |
-| New text | One glyph per character: no ligatures, Arabic joining or Indic shaping |
-| Substitute fonts | The standard 14 are built in. Chinese, Japanese, Korean and other text without an embedded font needs a font passed in `RenderOptions.fallbacks` |
+| New text | Horizontal only. Thai, Lao, Khmer and Myanmar lines break at spaces or, in words too long for a line, between syllables, because there is no dictionary. Variable fonts are used in their default form, and Apple's own layout tables (`morx`, `kerx`) aren't read |
+| Embedding Type 1 | The whole font is embedded, and one embedded font shows up to 255 different glyphs |
+| Text without an embedded font | One weight per script, and Chinese, Japanese and Korean in a sans-serif style only. Chinese characters take one regional shape, and the rarest ones are missing. Arabic letters stored unjoined are drawn unjoined |
 | PDF/A | Validates, but doesn't convert files to PDF/A. What a machine can't judge, such as whether tags describe the content well, isn't checked |
 | Images | Samples of more than 8 bits are reduced to 8. An image made from a JBIG2 file shows its first page. Our JBIG2 files hold no approximated (lossy) shapes, by design |
 | Repair | A few badly broken files that PDFium opens don't open here |
@@ -47,7 +50,6 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 
 - Running JavaScript, and XFA forms (PDFium has both as options)
 - Printing, and progressive rendering that can be paused
-- Embedding Type 1 fonts in new documents
 - Lossless and hierarchical JPEG, which PDF doesn't allow, and JPEG 2000 that mixes both kinds of block coding in one block
 
 ## How it was checked
@@ -69,6 +71,10 @@ files of pdf.js (1,134) and PDFium, on 2026-12-25:
 | About 115 high-throughput JPEG 2000 files, from OpenJPH and public test sets, compared with OpenJPEG (2026-12-30) | Lossless ones exact, the others within 3 of 255. One needs Part 2 of the standard, which neither supports |
 | SerenityOS's 120 JBIG2 files, as they are and turned into random-access files (2026-12-30) | All show the right picture |
 | Our JPEG 2000 files read by OpenJPEG and PDFium, our JBIG2 files by jbig2dec and PDFium (2026-12-30) | Exact where they should be without loss |
+| Shaping compared with HarfBuzz 15.2: 52,975 words in 57 Noto fonts (2026-12-30) | Same glyphs and positions in all |
+| HarfBuzz's own test cases, the 5,493 that apply (2026-12-30) | Same but for about 180, which need what is listed as a limit above, very old kerning tables, or a direction that is wrong for the script |
+| Unicode's test files: 91,670 cases for text direction and 19,346 for line breaks (2026-12-30) | All as expected |
+| 26 pages in as many scripts, read back by PDFium, Poppler and PDFBox (2026-12-30) | Same text, except that PDFium and Poppler swap two Arabic marks in one word |
 | Signatures checked with pyHanko, both ways | All valid; a tampered file is detected |
 
 ### PDF/A

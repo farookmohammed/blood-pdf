@@ -75,7 +75,7 @@ priv struct Unit {
 priv fn hard(c: u8) -> bool { c == LB_BK || c == LB_CR || c == LB_LF || c == LB_NL }
 priv fn letter(c: u8) -> bool { c == LB_AL || c == LB_HL }
 priv fn jamo(c: u8) -> bool { c == LB_JL || c == LB_JV || c == LB_JT || c == LB_H2 || c == LB_H3 }
-priv fn picture(c: u8) -> bool { c == LB_ID || c == LB_EB || c == LB_EM }
+priv fn pictorial(c: u8) -> bool { c == LB_ID || c == LB_EB || c == LB_EM }
 priv fn hyphen(c: u8) -> bool { c == LB_HY || c == LB_HH }
 priv fn Unit.akshara(x: Unit) -> bool { x.cls == LB_AK || x.dotted || x.cls == LB_AS }
 
@@ -151,7 +151,7 @@ priv fn may_break(x: [Unit], i: u64, flags: u64) -> bool {
     if p == LB_SY && q == LB_HL { return false }
     if q == LB_IN { return false }
     if letter(p) && q == LB_NU || p == LB_NU && letter(q) { return false }
-    if p == LB_PR && picture(q) || picture(p) && q == LB_PO { return false }
+    if p == LB_PR && pictorial(q) || pictorial(p) && q == LB_PO { return false }
     if (p == LB_PR || p == LB_PO) && letter(q) || letter(p) && (q == LB_PR || q == LB_PO) { return false }
     // Numbers.
     if q == LB_PO || q == LB_PR || q == LB_NU {

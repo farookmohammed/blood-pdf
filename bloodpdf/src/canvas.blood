@@ -226,9 +226,14 @@ pub fn Canvas.text_box(mut c: Canvas, mut f: OutFont, size: f64, r: Rect, s: str
     let y = r.y1 - f.ascent * size / 1000.0
     let rest: str = ""
     let lines: Vec<WrappedLine> = []
+    // Text far below the box isn't laid out, so that a long text can fill page after page.
+    let fit = if leading > 0.0 { (fmax(r.height(), 0.0) / (size * leading)).to_u64() + 2 } else { 0xFFFFFFFFu64 }
+    let at: u64 = 0
     for para in s.split("\n") {
+        if lines.len() > fit { break }
         f.prepare(code_points(para), f.base())
         for l in f.wrap(size, r.width(), para) { lines.push(l.clone()) }
+        at += para.len() + 1
     }
     for i in 0..lines.len() {
         if y + f.descent * size / 1000.0 < r.y0 - 0.001 {
@@ -262,6 +267,10 @@ pub fn Canvas.text_box(mut c: Canvas, mut f: OutFont, size: f64, r: Rect, s: str
         c.shown(f.parts(line, base, extra * 1000.0 / size), size)
         c.op([], "ET")
         y -= size * leading
+    }
+    if at < s.len() || (at == s.len() && at > 0 && lines.len() > fit) {
+        rest.push("\n")
+        rest.push(s[at..])
     }
     rest
 }

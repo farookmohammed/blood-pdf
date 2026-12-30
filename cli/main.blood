@@ -17,7 +17,9 @@ to a certificate, key=FILE.pem with the private key and certificate, or key= twi
   decrypt IN OUT
   render IN PREFIX [DPI] [LIST] draw pages as PREFIX-N.png
   images IN PREFIX             save every image as PREFIX-N.png
-  fromtext IN.txt OUT [FONT]   plain text to A4 pages, with an embedded font if given
+  fromtext IN.txt OUT [FONT [AFM]] [rtl|ltr] [lang=CODE] [features=LIST]
+                               plain text to A4 pages, with an embedded font if given: TrueType, OpenType
+                               or Type 1, whose AFM file adds kerning. rtl also aligns to the right
   fromimages OUT IMAGE... [jpx|jpx=QUALITY|jbig2]   one page per image file; jpx stores them as
                                JPEG 2000 (without loss if no quality is given), jbig2 in black and white
   demo OUT FONT IMAGE          a page that shows the drawing functions
@@ -98,8 +100,14 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
         return
     }
     if cmd == "fromtext" && n >= 3 {
-        let font: Vec<u8> = if n > 3 { std.sys.Fs.read(a[3])? } else { [] }
-        write(a[2], text_to_pdf(std.text.from_utf8_lossy(std.sys.Fs.read(a[1])?), font)?, false)?
+        let files: Vec<Vec<u8>> = []
+        let options: Vec<str> = []
+        for i in 3..n {
+            if a[i] == "rtl" || a[i] == "ltr" || a[i].starts_with("lang=") || a[i].starts_with("features=") { options.push(a[i].clone()) } else { files.push(std.sys.Fs.read(a[i])?) }
+        }
+        let font: Vec<u8> = if files.len() > 0 { files[0].clone() } else { [] }
+        let afm: Vec<u8> = if files.len() > 1 { files[1].clone() } else { [] }
+        write(a[2], text_to_pdf(std.text.from_utf8_lossy(std.sys.Fs.read(a[1])?), font, afm, options)?, false)?
         return
     }
     if cmd == "fromimages" && n >= 3 {

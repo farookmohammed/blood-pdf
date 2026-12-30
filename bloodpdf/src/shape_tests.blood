@@ -187,3 +187,25 @@ test "Asian text without an embedded font is drawn with built-in outlines" {
     assert b[0] > 40 && b[1] > 40 && b[2] > 40 && b[3] > 40
     assert b[0] != b[1]
 }
+
+test "a text over many boxes loses nothing" {
+    let d = Doc.new()
+    let f = d.standard_font("Helvetica")?
+    let s = ""
+    for i in 0..300u64 { s = "${s}line $i of many words that wrap\n${if i % 7 == 0 { "\n" } else { "" }}" }
+    let (rest, all): (str, str) = (s.clone(), "")
+    let n: u64 = 0
+    while rest != "" && n < 1000 {
+        let p = d.add_page(100.0, 100.0)
+        let c = Canvas.new()
+        rest = c.text_box(mut f, 10.0, Rect.new(5.0, 5.0, 95.0, 95.0), rest, .Left, 1.2)
+        d.draw(p, c, false)
+        all = "$all ${d.page_text(p, TextOptions {})}"
+        n += 1
+    }
+    assert rest == "" && n > 80 && n < 200
+    let (want, got): (Vec<str>, Vec<str>) = ([], [])
+    for w in s.replace("\n", " ").split(" ") { if w != "" { want.push(w.clone()) } }
+    for w in all.replace("\n", " ").split(" ") { if w != "" { got.push(w.clone()) } }
+    assert got == want
+}
