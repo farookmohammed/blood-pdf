@@ -157,6 +157,48 @@ pub fn Ttf.glyph_for(t: Ttf, cp: u32) -> u32 {
     g
 }
 
+/// The glyph of a character followed by a variation selector, or 0 when the font has no such variant.
+fn Ttf.variant_for(t: Ttf, cp: u32, selector: u32) -> u32 {
+    for c in t.cmaps {
+        let d = t.data.view_of()
+        if u16_at(d, c.at) != 14 { continue }
+        for i in 0..std.num.min(u32_at(d, c.at + 6), 1000) {
+            let e = c.at + 10 + i * 11
+            if u32_at(d, e) >> 8 != selector.to_u64() { continue }
+            let other = u32_at(d, e + 7)
+            if other != 0 {
+                let lo: u64 = 0
+                let hi = u32_at(d, c.at + other)
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    let r = c.at + other + 4 + mid * 5
+                    let v = u32_at(d, r) >> 8
+                    if v == cp.to_u64() { return u16_at(d, r + 3).to_u32() }
+                    if v < cp.to_u64() { lo = mid + 1 } else { hi = mid }
+                }
+            }
+            let usual = u32_at(d, e + 3)
+            if usual != 0 {
+                for k in 0..u32_at(d, c.at + usual) {
+                    let r = u32_at(d, c.at + usual + 4 + k * 4)
+                    let first = r >> 8
+                    if cp.to_u64() >= first && cp.to_u64() <= first + (r & 255) { return t.glyph_for(cp) }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// The box around a glyph's outline as the file gives it; nothing for CFF outlines.
+fn Ttf.extents(t: Ttf, gid: u32) -> Option<Rect> {
+    if t.is_cff() { return .None }
+    let (at, len) = t.glyf_span(gid.to_u64())
+    if len < 10 { return .Some(Rect.new(0.0, 0.0, 0.0, 0.0)) }
+    let d = t.data.view_of()
+    .Some(Rect.new(i16_at(d, at + 2).to_f64(), i16_at(d, at + 4).to_f64(), i16_at(d, at + 6).to_f64(), i16_at(d, at + 8).to_f64()))
+}
+
 priv fn cmap_get(d: [u8], at: u64, code: u64) -> u64 {
     let fmt = u16_at(d, at)
     if fmt == 0 { return if code < 256 && at + 6 + code < d.len() { d[at + 6 + code].to_u64() } else { 0 } }

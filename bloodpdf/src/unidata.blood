@@ -1,0 +1,169 @@
+/// Unicode character properties for shaping, line breaking and the bidirectional algorithm.
+namespace bloodpdf
+
+/// General categories, as numbered in the packed table.
+const GC_CF: u8 = 1
+const GC_CN: u8 = 2
+const GC_LO: u8 = 7
+const GC_MC: u8 = 10
+const GC_ME: u8 = 11
+const GC_MN: u8 = 12
+const GC_ND: u8 = 13
+const GC_ZS: u8 = 29
+
+/// Fields of one kind of character.
+priv const F_GC: u64 = 0
+priv const F_CCC: u64 = 1
+priv const F_SCRIPT: u64 = 2
+priv const F_BIDI: u64 = 3
+priv const F_JOIN: u64 = 4
+priv const F_INDIC: u64 = 5
+priv const F_INDIC_POS: u64 = 6
+priv const F_USE: u64 = 7
+priv const F_FLAGS: u64 = 8
+priv const F_LINE: u64 = 9
+priv const KIND_SIZE: u64 = 10
+
+const FLAG_IGNORABLE: u8 = 1
+const FLAG_PICTOGRAPHIC: u8 = 2
+const FLAG_WIDE: u8 = 4
+
+struct Unicode {
+    scripts: Vec<str>
+    kinds: Vec<u8>
+    starts: Vec<u32>
+    which: Vec<u32>
+    /// Code point to its canonical decomposition, `(first, second)`; second is 0 for singletons.
+    apart: Map<u32, (u32, u32)>
+    /// `(first << 32 | second)` to the composed character.
+    whole: Map<u64, u32>
+    mirrored: Map<u32, u32>
+    /// Opening bracket to closing, and closing to opening.
+    opens: Map<u32, u32>
+    closes: Map<u32, u32>
+}
+
+fn read_varint(d: [u8], mut at: u64) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    while at < d.len() && shift < 32 {
+        let b = d[at].to_u32()
+        at += 1
+        v = v | (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    v
+}
+
+/// Numbers written in hexadecimal and separated by spaces.
+fn hex_words(s: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let v: u32 = 0
+    let any = false
+    for c in s {
+        if c == ' ' {
+            if any { out.push(v) }
+            v = 0
+            any = false
+        } else {
+            v = v * 16 + hex_val(c).to_u32()
+            any = true
+        }
+    }
+    if any { out.push(v) }
+    out
+}
+
+fn Unicode.load() -> Unicode {
+    let d = unpack_data(CHAR_PROPS)
+    let at: u64 = 0
+    let n = read_varint(d, mut at).to_u64()
+    let kinds = d.view_of()[at..at + n * KIND_SIZE].to_vec()
+    at += n * KIND_SIZE
+    let starts: Vec<u32> = []
+    let which: Vec<u32> = []
+    let cp: u32 = 0
+    while at < d.len() {
+        starts.push(cp)
+        cp += read_varint(d, mut at)
+        which.push(read_varint(d, mut at))
+    }
+    let u = Unicode {
+        scripts: SCRIPTS.split(" "), kinds, starts, which, apart: Map.new(), whole: Map.new(), mirrored: Map.new()
+        opens: Map.new(), closes: Map.new()
+    }
+    let p = unpack_data(DECOMPOSITIONS)
+    at = 0
+    let left = read_varint(p, mut at)
+    cp = 0
+    while left > 0 {
+        left -= 1
+        cp += read_varint(p, mut at)
+        let a = read_varint(p, mut at)
+        let b = read_varint(p, mut at)
+        u.apart.insert(cp, (a, b >> 1))
+        if b & 1 != 0 { u.whole.insert(a.to_u64() << 32 | (b >> 1).to_u64(), cp) }
+    }
+    let m = hex_words(unpack_data(MIRRORED))
+    for i in 0..m.len() / 2 { u.mirrored.insert(m[i * 2], m[i * 2 + 1]) }
+    let b = hex_words(BRACKETS)
+    for i in 0..b.len() / 2 {
+        u.opens.insert(b[i * 2], b[i * 2 + 1])
+        u.closes.insert(b[i * 2 + 1], b[i * 2])
+    }
+    u
+}
+
+priv fn Unicode.field(u: Unicode, cp: u32, f: u64) -> u8 {
+    let lo: u64 = 0
+    let hi = u.starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if u.starts[mid] <= cp { lo = mid } else { hi = mid }
+    }
+    u.kinds[u.which[lo].to_u64() * KIND_SIZE + f]
+}
+
+fn Unicode.category(u: Unicode, cp: u32) -> u8 { u.field(cp, F_GC) }
+/// Combining class, with the adjustments shaping needs.
+fn Unicode.combining(u: Unicode, cp: u32) -> u8 { u.field(cp, F_CCC) }
+fn Unicode.script(u: Unicode, cp: u32) -> str { u.scripts[u.field(cp, F_SCRIPT).to_u64()].clone() }
+fn Unicode.script_id(u: Unicode, cp: u32) -> u8 { u.field(cp, F_SCRIPT) }
+fn Unicode.bidi(u: Unicode, cp: u32) -> u8 { u.field(cp, F_BIDI) }
+fn Unicode.joining(u: Unicode, cp: u32) -> u8 { u.field(cp, F_JOIN) }
+fn Unicode.indic(u: Unicode, cp: u32) -> u8 { u.field(cp, F_INDIC) }
+fn Unicode.indic_pos(u: Unicode, cp: u32) -> u8 { u.field(cp, F_INDIC_POS) }
+fn Unicode.use_category(u: Unicode, cp: u32) -> u8 { u.field(cp, F_USE) }
+fn Unicode.flags(u: Unicode, cp: u32) -> u8 { u.field(cp, F_FLAGS) }
+fn Unicode.line_class(u: Unicode, cp: u32) -> u8 { u.field(cp, F_LINE) }
+
+fn is_mark_category(gc: u8) -> bool { gc >= GC_MC && gc <= GC_MN }
+
+const HANGUL_S: u32 = 0xAC00
+const HANGUL_L: u32 = 0x1100
+const HANGUL_V: u32 = 0x1161
+const HANGUL_T: u32 = 0x11A7
+
+fn Unicode.decompose(u: Unicode, cp: u32) -> Option<(u32, u32)> {
+    if cp >= HANGUL_S && cp < HANGUL_S + 11172 {
+        let s = cp - HANGUL_S
+        if s % 28 != 0 { return .Some((cp - s % 28, HANGUL_T + s % 28)) }
+        return .Some((HANGUL_L + s / 588, HANGUL_V + s % 588 / 28))
+    }
+    u.apart.lookup(cp)
+}
+
+fn Unicode.compose(u: Unicode, a: u32, b: u32) -> Option<u32> {
+    if a >= HANGUL_S && a < HANGUL_S + 11172 && (a - HANGUL_S) % 28 == 0 && b > HANGUL_T && b < HANGUL_T + 28 {
+        return .Some(a + (b - HANGUL_T))
+    }
+    if a >= HANGUL_L && a < HANGUL_L + 19 && b >= HANGUL_V && b < HANGUL_V + 21 {
+        return .Some(HANGUL_S + (a - HANGUL_L) * 588 + (b - HANGUL_V) * 28)
+    }
+    u.whole.lookup(a.to_u64() << 32 | b.to_u64())
+}
+
+fn Unicode.mirror(u: Unicode, cp: u32) -> u32 { u.mirrored.lookup(cp) ?? cp }
+
+fn is_variation_selector(cp: u32) -> bool { (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF) || (cp >= 0x180B && cp <= 0x180F && cp != 0x180E) }

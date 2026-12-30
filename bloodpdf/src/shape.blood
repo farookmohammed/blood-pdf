@@ -1,0 +1,1453 @@
+/// Text shaping: turns the characters of one run of a script into positioned glyphs.
+///
+/// The steps and their order follow HarfBuzz (see THIRD-PARTY.md). A run has one font, one script and one
+/// direction; `layout.blood` cuts text into such runs.
+namespace bloodpdf
+
+/// How a script is shaped.
+@derive(Copy)
+enum Shaper { Plain, Arabic, Hebrew, Thai, Hangul, Indic, Khmer, Myanmar, Universal }
+
+/// What happens between two groups of lookups.
+@derive(Copy)
+enum Pause {
+    None, ArabicForms, IndicSyllables, IndicFirst, IndicLast, KhmerSyllables, KhmerOrder, MyanmarSyllables, MyanmarOrder
+    UseSyllables, UseClear, UseRepha, UsePrebase, UseOrder
+}
+
+/// A feature the caller turns on or off: `value` is 0 for off, 1 for on, or the number of an alternate.
+struct Feature { tag: str, value: u32 }
+
+const F_GLOBAL: u32 = 1
+const F_FALLBACK: u32 = 2
+const F_MANUAL_ZWNJ: u32 = 4
+const F_MANUAL_ZWJ: u32 = 8
+const F_MANUAL: u32 = 12
+const F_SYLLABLE: u32 = 16
+
+priv struct Wanted { tag: str, key: u64, max: u32, default: u32, flags: u32, stage: u64 }
+
+struct Active { tag: str, flags: u32, mask: u32, one: u32, stage: u64, sub: i64, pos: i64 }
+
+@derive(Copy)
+struct LookupUse { index: u64, mask: u32, zwnj: bool, zwj: bool, syllable: bool }
+
+struct Stage { end: u64, pause: Pause }
+
+@derive(Copy)
+struct IndicStyle {
+    virama: u32
+    /// Where the reph goes.
+    reph_at: u8
+    /// 0: Ra and halant, 1: with a joiner too, 2: a character of its own.
+    reph_mode: u8
+    below_after_only: bool
+}
+
+/// Everything about a font, script and set of features that is the same for each run.
+struct Plan {
+    shaper: Shaper
+    script: str
+    native_rtl: bool
+    active: Vec<Active>
+    sub: Vec<LookupUse>
+    pos: Vec<LookupUse>
+    stages: Vec<Stage>
+    global: u32
+    starts: u32
+    rtlm: u32
+    frac: u32
+    numr: u32
+    dnom: u32
+    has_frac: bool
+    kern_mask: u32
+    use_gpos: bool
+    use_kern: bool
+    /// Marks take no width: 0 never, 1 before positioning, 2 after.
+    zero_marks: u8
+    adjust_marks: bool
+    place_marks: bool
+    has_mark_feature: bool
+    joins: bool
+    /// Masks of the shaper's own features.
+    masks: Vec<u32>
+    arabic: Vec<u32>
+    old_spec: bool
+    indic: IndicStyle
+    virama: u32
+    would_rphf: Vec<u64>
+    would_pref: Vec<u64>
+    would_blwf: Vec<u64>
+    would_pstf: Vec<u64>
+    would_vatu: Vec<u64>
+    /// Glyphs of presentation forms, for Arabic fonts without tables: `glyph << 2 | form`.
+    forms: Map<u64, u32>
+    joined: Vec<Vec<u32>>
+}
+
+/// A font with what shaping needs of it.
+struct ShapeFont {
+    ttf: Ttf
+    layout: Layout
+    uni: Unicode
+    kern: Map<u64, i64>
+    indic: Vec<u8>
+    khmer: Vec<u8>
+    myanmar: Vec<u8>
+    use: Vec<u8>
+    vowels: Vec<Vec<u32>>
+}
+
+fn ShapeFont.of(move ttf: Ttf) -> ShapeFont {
+    let layout = Layout.of(ttf)
+    let kern = ttf.kern_pairs()
+    let vowels: Vec<Vec<u32>> = []
+    let v = unpack_data(BAD_VOWELS)
+    let at: u64 = 0
+    while at < v.len() { vowels.push(hex_words(line_at(v, mut at))) }
+    ShapeFont {
+        ttf, layout, uni: Unicode.load(), kern, indic: unpack_data(INDIC_SYLLABLES), khmer: unpack_data(KHMER_SYLLABLES)
+        myanmar: unpack_data(MYANMAR_SYLLABLES), use: unpack_data(USE_SYLLABLES), vowels
+    }
+}
+
+fn ShapeFont.glyph(f: ShapeFont, cp: u32) -> u32 { f.ttf.glyph_for(cp) }
+fn ShapeFont.has(f: ShapeFont, cp: u32) -> bool { f.ttf.glyph_for(cp) != 0 }
+fn ShapeFont.advance(f: ShapeFont, gid: u32) -> i64 { f.ttf.advance(gid).to_i64() }
+
+const HEB_PATAH: u8 = 20
+const HEB_QAMATS: u8 = 21
+const HEB_SHEVA: u8 = 22
+const HEB_HIRIQ: u8 = 23
+const HEB_METEG: u8 = 25
+
+// ---- Plans
+
+priv const RTL_SCRIPTS: str = " Arab Hebr Syrc Thaa Cprt Khar Phnx Nkoo Lydi Avst Armi Phli Prti Sarb Orkh Samr Mand Merc Mero Mani Mend Nbat Narb Palm Phlp Hatr Adlm Rohg Sogo Sogd Elym Chrs Yezi Ougr Gara Sidt "
+priv const USE_SCRIPTS: str = " Tibt Mong Sinh Buhd Hano Tglg Tagb Limb Tale Bugi Khar Sylo Tfng Bali Nkoo Phag Cham Kali Lepc Rjng Saur Sund Egyp Java Kthi Mtei Lana Tavt Batk Brah Mand Cakm Plrd Shrd Takr Dupl Gran Khoj Sind Mahj Mani Modi Hmng Phlp Sidd Tirh Ahom Mult Adlm Bhks Marc Newa Gonm Soyo Zanb Dogr Gong Rohg Maka Medf Sogo Sogd Elym Nand Hmnp Wcho Chrs Diak Kits Yezi Cpmn Ougr Tnsa Toto Vith Kawi Nagm Gara Gukh Krai Onao Sunu Todr Tutg Berf Sidt Tayo Tols "
+priv const JOINING_SCRIPTS: str = " Adlm Arab Chrs Rohg Mand Mani Mong Nkoo Ougr Phag Phlp Sogd Syrc "
+
+fn is_rtl_script(s: str) -> bool { RTL_SCRIPTS.contains(" $s ") }
+
+/// Tags a script goes by in font tables, best first.
+priv fn script_tags(s: str) -> Vec<str> {
+    let old: str = std.text.ascii_lower_str(s)
+    if s == "Hira" || s == "Kana" { old = "kana" }
+    if s == "Laoo" { old = "lao " }
+    if s == "Yiii" { old = "yi  " }
+    if s == "Nkoo" { old = "nko " }
+    if s == "Vaii" { old = "vai " }
+    if s == "Zmth" { old = "math" }
+    let new: str = match s {
+        "Beng" => "bng"
+        "Deva" => "dev"
+        "Gujr" => "gjr"
+        "Guru" => "gur"
+        "Knda" => "knd"
+        "Mlym" => "mlm"
+        "Orya" => "ory"
+        "Taml" => "tml"
+        "Telu" => "tel"
+        "Mymr" => "mym"
+        _ => ""
+    }
+    if new == "" { return [old] }
+    if new == "mym" { return ["mym2", old] }
+    ["${new}3", "${new}2", old]
+}
+
+priv fn pick_shaper(s: str, chosen: str) -> Shaper {
+    let generic = chosen == "DFLT" || chosen == "latn"
+    match s {
+        "Arab" => .Arabic
+        "Syrc" => if chosen == "DFLT" { .Plain } else { .Arabic }
+        "Thai" => .Thai
+        "Laoo" => .Thai
+        "Hang" => .Hangul
+        "Hebr" => .Hebrew
+        "Khmr" => .Khmer
+        "Mymr" => if generic || chosen == "mymr" { .Plain } else { .Myanmar }
+        _ => {
+            if " Beng Deva Gujr Guru Knda Mlym Orya Taml Telu ".contains(" $s ") {
+                return if generic { .Plain } else if chosen.ends_with("3") { .Universal } else { .Indic }
+            }
+            if USE_SCRIPTS.contains(" $s ") && !generic { .Universal } else { .Plain }
+        }
+    }
+}
+
+priv struct Builder { wanted: Vec<Wanted>, stage: u64, pauses: Vec<Pause> }
+
+priv fn tag_key(s: str) -> u64 {
+    let v: u64 = 0
+    let b: [u8] = s
+    for c in b { v = v * 256 + c.to_u64() }
+    v
+}
+
+priv fn Builder.add(mut b: Builder, tag: str, flags: u32, value: u32) {
+    b.wanted.push(Wanted {
+        tag: tag.clone(), key: tag_key(tag), max: value, default: if flags & F_GLOBAL != 0 { value } else { 0 }, flags, stage: b.stage
+    })
+}
+
+priv fn Builder.on(mut b: Builder, tags: str, flags: u32) { for t in tags.split(" ") { b.add(t, flags | F_GLOBAL, 1) } }
+priv fn Builder.maybe(mut b: Builder, tags: str, flags: u32) { for t in tags.split(" ") { b.add(t, flags, 1) } }
+
+priv fn Builder.pause(mut b: Builder, p: Pause) {
+    b.pauses.push(p)
+    b.stage += 1
+}
+
+const ARABIC_FEATURES: str = "isol fina fin2 fin3 medi med2 init"
+const INDIC_FEATURES: str = "rphf pref blwf abvf half pstf init"
+const KHMER_FEATURES: str = "pref blwf abvf pstf cfar"
+const HANGUL_FEATURES: str = "ljmo vjmo tjmo"
+
+fn ShapeFont.plan(f: ShapeFont, script: str, language: str, rtl: bool, features: [Feature]) -> Plan {
+    let l = f.layout
+    let tags = script_tags(script)
+    let chosen: str = ""
+    let chosen_pos: str = ""
+    let sub = l.language(false, tags, language, mut chosen)
+    let pos = l.language(true, tags, language, mut chosen_pos)
+    let shaper = pick_shaper(script, chosen)
+    let arabic = script == "Arab"
+    let b = Builder { wanted: [], stage: 0, pauses: [] }
+    b.on("rvrn", 0)
+    b.pause(.None)
+    if rtl {
+        b.on("rtla", 0)
+        b.maybe("rtlm", 0)
+    } else { b.on("ltra ltrm", 0) }
+    b.maybe("frac numr dnom", 0)
+    let synthesize = arabic
+    match shaper {
+        .Arabic => {
+            b.pause(.None)
+            b.on("ccmp locl", F_MANUAL_ZWJ)
+            b.pause(.None)
+            for t in ARABIC_FEATURES.split(" ") {
+                let common = arabic && !t.ends_with("2") && !t.ends_with("3")
+                if common && l.feature(false, sub, t) >= 0 { synthesize = false }
+                b.maybe(t, F_MANUAL_ZWJ | (if common { F_FALLBACK } else { 0 }))
+                b.pause(.None)
+            }
+            b.on("rlig", F_MANUAL_ZWJ | F_FALLBACK)
+            if arabic { b.pause(if synthesize { .ArabicForms } else { .None }) }
+            b.on("calt", F_MANUAL_ZWJ)
+            if l.feature(false, sub, "rclt") < 0 { b.pause(.None) }
+            b.on("liga clig mset", F_MANUAL_ZWJ)
+        }
+        .Hangul => b.maybe(HANGUL_FEATURES, 0)
+        .Indic => {
+            b.pause(.IndicSyllables)
+            b.on("locl ccmp", F_SYLLABLE)
+            b.pause(.IndicFirst)
+            for t in "nukt akhn rphf rkrf pref blwf abvf half pstf vatu cjct".split(" ") {
+                let own = INDIC_FEATURES.contains(t)
+                b.add(t, F_MANUAL | F_SYLLABLE | (if own { 0 } else { F_GLOBAL }), 1)
+                b.pause(.None)
+            }
+            b.pause(.IndicLast)
+            b.maybe("init", F_MANUAL | F_SYLLABLE)
+            b.on("pres abvs blws psts haln", F_MANUAL | F_SYLLABLE)
+        }
+        .Khmer => {
+            b.pause(.KhmerSyllables)
+            b.pause(.KhmerOrder)
+            b.on("locl ccmp", F_SYLLABLE)
+            b.maybe(KHMER_FEATURES, F_MANUAL | F_SYLLABLE)
+            b.pause(.None)
+            b.on("pres abvs blws psts", F_MANUAL)
+        }
+        .Myanmar => {
+            b.pause(.MyanmarSyllables)
+            b.on("locl ccmp", F_SYLLABLE)
+            b.pause(.MyanmarOrder)
+            for t in "rphf pref blwf pstf".split(" ") {
+                b.on(t, F_MANUAL_ZWJ | F_SYLLABLE)
+                b.pause(.None)
+            }
+            b.pause(.None)
+            b.on("pres abvs blws psts", F_MANUAL_ZWJ)
+        }
+        .Universal => {
+            b.pause(.UseSyllables)
+            b.on("locl ccmp nukt", F_SYLLABLE)
+            b.on("akhn", F_MANUAL_ZWJ | F_SYLLABLE)
+            b.pause(.UseClear)
+            b.maybe("rphf", F_MANUAL_ZWJ | F_SYLLABLE)
+            b.pause(.UseRepha)
+            b.pause(.UseClear)
+            b.on("pref", F_MANUAL_ZWJ | F_SYLLABLE)
+            b.pause(.UsePrebase)
+            b.on("rkrf abvf blwf half pstf vatu cjct", F_MANUAL_ZWJ | F_SYLLABLE)
+            b.pause(.UseOrder)
+            b.maybe("isol init medi fina", 0)
+            b.pause(.None)
+            b.on("abvs blws haln pres psts", F_MANUAL_ZWJ)
+        }
+        _ => {}
+    }
+    b.on("abvm blwm ccmp locl", 0)
+    b.on("mark mkmk", F_MANUAL)
+    b.on("rlig calt clig curs dist", 0)
+    b.on("kern", F_FALLBACK)
+    b.on("liga rclt", 0)
+    for x in features { b.add(x.tag, F_GLOBAL, x.value) }
+    match shaper {
+        .Hangul => b.maybe("calt", 0)
+        .Indic => {
+            b.add("half", 0, 0)
+            b.add("liga", F_GLOBAL, 0)
+        }
+        .Khmer => {
+            b.on("clig", 0)
+            b.add("liga", F_GLOBAL, 0)
+        }
+        _ => {}
+    }
+    let p = Plan {
+        shaper, script: script.clone(), native_rtl: is_rtl_script(script), active: [], sub: [], pos: [], stages: [], global: MASK_GLOBAL, starts: MASK_GLOBAL
+        rtlm: 0, frac: 0, numr: 0, dnom: 0, has_frac: false, kern_mask: 0, use_gpos: false, use_kern: false, zero_marks: 0
+        adjust_marks: false, place_marks: false, has_mark_feature: false, joins: JOINING_SCRIPTS.contains(" $script ")
+        masks: [], arabic: [], old_spec: false, indic: indic_style(script), virama: 0
+        would_rphf: [], would_pref: [], would_blwf: [], would_pstf: [], would_vatu: [], forms: Map.new(), joined: []
+    }
+    l.compile(b, sub, pos, mut p)
+    // What a caller sets for the whole text wins over what the shaper turns on by itself.
+    let fixed: u32 = 0
+    for x in features { fixed = fixed | p.mask_of(x.tag) }
+    p.rtlm = p.one_of("rtlm")
+    p.frac = p.one_of("frac")
+    p.numr = p.one_of("numr")
+    p.dnom = p.one_of("dnom")
+    p.has_frac = p.frac != 0 || (p.numr != 0 && p.dnom != 0)
+    p.frac = p.frac & ~fixed
+    p.numr = p.numr & ~fixed
+    p.dnom = p.dnom & ~fixed
+    p.kern_mask = p.mask_of("kern")
+    let gpos_kern = l.feature(true, pos, "kern") >= 0 || l.feature_is(true, l.required(true, pos), "kern")
+    let fallback = shaper is .Plain || shaper is .Arabic || shaper is .Hebrew || shaper is .Hangul
+    p.use_gpos = l.gpos.len() > 0 && !(shaper is .Hebrew && chosen_pos != "hebr")
+    p.use_kern = (!gpos_kern || !p.use_gpos) && f.kern.len() > 0 && fallback
+    p.zero_marks = match shaper {
+        .Plain => 2
+        .Arabic => 2
+        .Hebrew => 2
+        .Thai => 2
+        .Myanmar => 1
+        .Universal => 1
+        _ => 0
+    }
+    p.has_mark_feature = p.use_gpos && (l.feature(true, pos, "mark") >= 0 || l.feature(false, sub, "mark") >= 0)
+    p.adjust_marks = !p.use_gpos
+    p.place_marks = p.adjust_marks && fallback
+    let own: str = match shaper {
+        .Indic => INDIC_FEATURES
+        .Khmer => KHMER_FEATURES
+        .Hangul => HANGUL_FEATURES
+        .Universal => "rphf"
+        _ => ""
+    }
+    if own != "" { for t in own.split(" ") { p.masks.push(p.one_of(t)) } }
+    if shaper is .Hangul { p.masks.push(p.one_of("calt")) }
+    if shaper is .Arabic || (shaper is .Universal && p.joins) {
+        for t in ARABIC_FEATURES.split(" ") { p.arabic.push(p.one_of(t) & ~fixed) }
+    }
+    if shaper is .Indic {
+        p.old_spec = !chosen.ends_with("2")
+        if p.indic.virama != 0 { p.virama = f.glyph(p.indic.virama) }
+        p.would_rphf = p.stage_of("rphf")
+        p.would_pref = p.stage_of("pref")
+        p.would_blwf = p.stage_of("blwf")
+        p.would_pstf = p.stage_of("pstf")
+        p.would_vatu = p.stage_of("vatu")
+    }
+    if synthesize { f.arabic_forms(mut p) }
+    p
+}
+
+fn Plan.mask_of(p: Plan, tag: str) -> u32 {
+    for a in p.active { if a.tag == tag { return a.mask } }
+    0
+}
+
+fn Plan.one_of(p: Plan, tag: str) -> u32 {
+    for a in p.active { if a.tag == tag { return a.one } }
+    0
+}
+
+/// The substitutions that are applied together with a feature.
+priv fn Plan.stage_of(p: Plan, tag: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in p.active {
+        if a.tag != tag { continue }
+        let from: u64 = if a.stage == 0 { 0 } else { p.stages[a.stage - 1].end }
+        let to = if a.stage < p.stages.len() { p.stages[a.stage].end } else { p.sub.len() }
+        for i in from..to { out.push(p.sub[i].index) }
+    }
+    out
+}
+
+/// Turns the wanted features into lists of lookups.
+priv fn Layout.compile(l: Layout, b: Builder, sub: u64, pos: u64, mut p: Plan) {
+    // One entry for each tag, in the order of tags.
+    let keys: Vec<u64> = []
+    for w in b.wanted { if !keys.contains(w.key) { keys.push(w.key) } }
+    keys.sort()
+    let need_sub = l.required(false, sub)
+    let need_pos = l.required(true, pos)
+    let need_stage: u64 = 0
+    let bit: u32 = 1
+    for k in keys {
+        let w = Wanted { tag: "", key: 0, max: 0, default: 0, flags: 0, stage: 0 }
+        for x in b.wanted {
+            if x.key != k { continue }
+            if w.key == 0 {
+                w = x.clone()
+                continue
+            }
+            if x.flags & F_GLOBAL != 0 {
+                w.flags = w.flags | F_GLOBAL
+                w.max = x.max
+                w.default = x.default
+            } else {
+                w.flags = w.flags & ~F_GLOBAL
+                w.max = std.num.max(w.max, x.max)
+            }
+            w.flags = w.flags | x.flags & F_FALLBACK
+            w.stage = std.num.min(w.stage, x.stage)
+        }
+        if l.feature_is(false, need_sub, w.tag) { need_stage = w.stage }
+        let whole = w.flags & F_GLOBAL != 0 && w.max == 1
+        let bits: u32 = 0
+        if !whole { while bits < 8 && w.max >> bits != 0 { bits += 1 } }
+        if w.max == 0 || bit + bits > 31 { continue }
+        let in_sub = l.feature(false, sub, w.tag)
+        let in_pos = l.feature(true, pos, w.tag)
+        if in_sub < 0 && in_pos < 0 && w.flags & F_FALLBACK == 0 { continue }
+        let mask = MASK_GLOBAL
+        let one = MASK_GLOBAL
+        if !whole {
+            one = 1u32 << bit
+            mask = (1u32 << bit + bits) - one
+            p.starts = p.starts | one
+            p.global = p.global | w.default << bit & mask
+            bit += bits
+        }
+        p.active.push(Active { tag: w.tag.clone(), flags: w.flags, mask, one, stage: w.stage, sub: in_sub, pos: in_pos })
+    }
+    for s in 0..b.stage + 1 {
+        let uses: Vec<LookupUse> = []
+        if need_sub >= 0 && need_stage == s { l.add_uses(false, need_sub, MASK_GLOBAL, 0, mut uses) }
+        for a in p.active { if a.stage == s { l.add_uses(false, a.sub, a.mask, a.flags, mut uses) } }
+        merge_uses(uses, mut p.sub)
+        p.stages.push(Stage { end: p.sub.len(), pause: if s < b.pauses.len() { b.pauses[s] } else { .None } })
+    }
+    let uses: Vec<LookupUse> = []
+    if need_pos >= 0 { l.add_uses(true, need_pos, MASK_GLOBAL, 0, mut uses) }
+    for a in p.active { l.add_uses(true, a.pos, a.mask, a.flags, mut uses) }
+    merge_uses(uses, mut p.pos)
+}
+
+priv fn Layout.add_uses(l: Layout, gpos: bool, feature: i64, mask: u32, flags: u32, mut out: Vec<LookupUse>) {
+    for i in l.feature_lookups(gpos, feature) {
+        out.push(LookupUse { index: i, mask, zwnj: flags & F_MANUAL_ZWNJ == 0, zwj: flags & F_MANUAL_ZWJ == 0, syllable: flags & F_SYLLABLE != 0 })
+    }
+}
+
+/// Appends in the order of the font's lookups, each once.
+priv fn merge_uses(uses: [LookupUse], mut out: Vec<LookupUse>) {
+    let seen: Map<u64, u64> = Map.new()
+    let all: Vec<LookupUse> = []
+    for u in uses {
+        if seen.lookup(u.index) is .Some(k) {
+            let x = all[k]
+            x.mask = x.mask | u.mask
+            x.zwnj = x.zwnj && u.zwnj
+            x.zwj = x.zwj && u.zwj
+            x.syllable = x.syllable || u.syllable
+            all[k] = x
+        } else {
+            seen.insert(u.index, all.len())
+            all.push(u)
+        }
+    }
+    let order = seen.keys()
+    order.sort()
+    for k in order { if seen.lookup(k) is .Some(i) { out.push(all[i]) } }
+}
+
+// ---- Shaping a run
+
+/// What surrounds a run: characters just before and after it in the text, nearest first.
+struct Around { before: Vec<u32>, after: Vec<u32>, first: bool }
+
+/// Shapes `text`. The glyphs come out from left to right; `cluster` is the index of a character of `text`.
+fn ShapeFont.shape(f: ShapeFont, p: Plan, text: [u32], rtl: bool, around: Around) -> Vec<G> {
+    let b = Buf.new(rtl)
+    for i in 0..text.len() { b.g.push(G.of(text[i], i.to_u32())) }
+    if text.len() == 0 { return b.g }
+    b.ops = std.num.max(text.len().to_i64() * 1024, 16384)
+    b.starts = p.starts
+    f.note_characters(mut b, p.global)
+    if around.first && is_mark_category(b.g[0].gc) && f.has(0x25CC) {
+        let x = f.char_glyph(0x25CC, 0, b.g[0].mask)
+        b.put(0, x)
+    }
+    b.form_clusters()
+    // A run against its script's direction is shaped the natural way and turned around.
+    let turned = b.rtl != p.native_rtl && !f.is_number_run(b, p)
+    if turned {
+        b.turn_graphemes()
+        b.rtl = !b.rtl
+    }
+    match p.shaper {
+        .Thai => f.thai_text(mut b)
+        .Hangul => f.hangul_text(p, mut b)
+        .Indic => f.vowel_text(mut b)
+        .Universal => f.vowel_text(mut b)
+        _ => {}
+    }
+    if rtl {
+        for i in 0..b.g.len() {
+            let m = f.uni.mirror(b.g[i].cp)
+            if m != b.g[i].cp && f.has(m) { b.g[i].cp = m }
+            else { b.g[i].mask = b.g[i].mask | p.rtlm }
+        }
+    }
+    f.normalize(p, mut b)
+    p.fraction_masks(mut b)
+    f.setup_masks(p, mut b, around)
+    if p.place_marks { for i in 0..b.g.len() { if b.g[i].gc == GC_MN { b.g[i].cc = plain_class(b.g[i].cp, b.g[i].cc) } } }
+    for i in 0..b.g.len() {
+        b.g[i].props = if f.layout.has_classes { f.layout.glyph_props(b.g[i].gid) } else if b.g[i].gc != GC_MN || b.g[i].ignorable { P_BASE } else { P_MARK }
+        b.g[i].lig_id = 0
+        b.g[i].lig_comp = 0
+        b.g[i].lig_base = false
+    }
+    let at: u64 = 0
+    for s in p.stages {
+        while at < s.end {
+            f.layout.use_lookup(mut b, p.sub[at])
+            at += 1
+        }
+        f.pause(p, mut b, s.pause, around)
+    }
+    f.position(p, mut b)
+    f.hide_ignorables(mut b)
+    if b.rtl { b.g.reverse() }
+    b.g
+}
+
+fn Layout.use_lookup(l: Layout, mut b: Buf, u: LookupUse) {
+    b.mask = u.mask
+    b.auto_zwnj = u.zwnj
+    b.auto_zwj = u.zwj
+    b.per_syllable = u.syllable
+    l.run(mut b, u.index)
+}
+
+fn ShapeFont.set_character(f: ShapeFont, mut g: G, cp: u32) {
+    g.cp = cp
+    let u = f.uni
+    g.gc = u.category(cp)
+    g.cc = 0
+    g.ignorable = false
+    g.zwnj = cp == 0x200C
+    g.zwj = cp == 0x200D
+    g.hidden = false
+    g.continuation = false
+    if cp < 0x80 { return }
+    if u.flags(cp) & FLAG_IGNORABLE != 0 {
+        g.ignorable = true
+        g.hidden = (cp >= 0x180B && cp <= 0x180F && cp != 0x180E) || (cp >= 0xE0020 && cp <= 0xE007F) || cp == 0x34F
+    }
+    if is_mark_category(g.gc) {
+        g.continuation = true
+        g.cc = u.combining(cp)
+    }
+}
+
+fn ShapeFont.char_glyph(f: ShapeFont, cp: u32, cluster: u32, mask: u32) -> G {
+    let x = G.of(cp, cluster)
+    f.set_character(mut x, cp)
+    x.gid = f.glyph(cp)
+    x.mask = mask
+    x
+}
+
+priv fn is_regional(cp: u32) -> bool { cp >= 0x1F1E6 && cp <= 0x1F1FF }
+
+priv fn ShapeFont.note_characters(f: ShapeFont, mut b: Buf, mask: u32) {
+    let joined = false
+    for i in 0..b.g.len() {
+        let g = b.g[i]
+        let cp = g.cp
+        f.set_character(mut g, cp)
+        g.mask = mask
+        if (cp >= 0x1F3FB && cp <= 0x1F3FF) || cp == 0x200D || cp == 0xFF9E || cp == 0xFF9F || (cp >= 0xE0020 && cp <= 0xE007F) || joined { g.continuation = true }
+        if is_regional(cp) && i > 0 && is_regional(b.g[i - 1].cp) && !b.g[i - 1].continuation { g.continuation = true }
+        joined = cp == 0x200D && i + 1 < b.g.len() && f.uni.flags(b.g[i + 1].cp) & FLAG_PICTOGRAPHIC != 0
+        b.g[i] = g
+    }
+}
+
+/// End of the grapheme that starts at `i`.
+fn Buf.grapheme_end(b: Buf, i: u64) -> u64 {
+    let e = i + 1
+    while e < b.g.len() && b.g[e].continuation { e += 1 }
+    e
+}
+
+priv fn Buf.form_clusters(mut b: Buf) {
+    b.g[0].continuation = false
+    let i: u64 = 0
+    while i < b.g.len() {
+        let e = b.grapheme_end(i)
+        b.merge(i, e)
+        i = e
+    }
+}
+
+/// Puts the graphemes in the opposite order, each still from base to mark.
+priv fn Buf.turn_graphemes(mut b: Buf) {
+    let out: Vec<G> = []
+    let end = b.g.len()
+    let i = end
+    while i > 0 {
+        i -= 1
+        if i > 0 && b.g[i].continuation { continue }
+        for k in i..end { out.push(b.g[k]) }
+        end = i
+    }
+    b.g = out
+}
+
+/// Numbers in right-to-left scripts run left to right by nature.
+priv fn ShapeFont.is_number_run(f: ShapeFont, b: Buf, p: Plan) -> bool {
+    if !p.native_rtl || b.rtl { return false }
+    let any = false
+    for g in b.g {
+        if g.gc >= 5 && g.gc <= 9 { return false }
+        if g.gc == GC_ND || is_regional(g.cp) { any = true }
+    }
+    any
+}
+
+priv fn Plan.fraction_masks(p: Plan, mut b: Buf) {
+    if !p.has_frac { return }
+    let before = if b.rtl { p.frac | p.dnom } else { p.numr | p.frac }
+    let after = if b.rtl { p.numr | p.frac } else { p.frac | p.dnom }
+    for i in 0..b.g.len() {
+        if b.g[i].cp != 0x2044 { continue }
+        let s = i
+        while s > 0 && b.g[s - 1].gc == GC_ND { s -= 1 }
+        let e = i + 1
+        while e < b.g.len() && b.g[e].gc == GC_ND { e += 1 }
+        if s == i || e == i + 1 { continue }
+        for k in s..i { b.g[k].mask = b.g[k].mask | before }
+        b.g[i].mask = b.g[i].mask | p.frac
+        for k in i + 1..e { b.g[k].mask = b.g[k].mask | after }
+    }
+}
+
+// ---- Normalization
+
+priv fn space_kind(cp: u32) -> u8 {
+    match cp {
+        0x20 => 18
+        0xA0 => 18
+        0x2000 => 2
+        0x2001 => 1
+        0x2002 => 2
+        0x2003 => 1
+        0x2004 => 3
+        0x2005 => 4
+        0x2006 => 6
+        0x2007 => 19
+        0x2008 => 20
+        0x2009 => 5
+        0x200A => 16
+        0x202F => 21
+        0x205F => 17
+        0x3000 => 1
+        _ => 0
+    }
+}
+
+priv fn ShapeFont.split(f: ShapeFont, p: Plan, cp: u32) -> Option<(u32, u32)> {
+    if p.shaper is .Indic && (cp == 0x931 || cp == 0x9DC || cp == 0x9DD || cp == 0xB94) { return .None }
+    if p.shaper is .Khmer && (cp == 0x17BE || cp == 0x17BF || cp == 0x17C0 || cp == 0x17C4 || cp == 0x17C5) { return .Some((0x17C1, cp)) }
+    f.uni.decompose(cp)
+}
+
+priv fn ShapeFont.join(f: ShapeFont, p: Plan, a: u32, b: u32) -> u32 {
+    if p.shaper is .Indic || p.shaper is .Khmer || p.shaper is .Universal {
+        if is_mark_category(f.uni.category(a)) { return 0 }
+        if p.shaper is .Indic && a == 0x9AF && b == 0x9BC { return 0x9DF }
+    }
+    let c = f.uni.compose(a, b) ?? 0
+    if c == 0 && p.shaper is .Hebrew && !p.has_mark_feature { c = hebrew_form(a, b) }
+    c
+}
+
+/// Pushes the parts of `cp` that the font has; false when it can't.
+priv fn ShapeFont.push_parts(f: ShapeFont, p: Plan, src: G, cp: u32, shortest: bool, mut out: Vec<G>, depth: u64) -> bool {
+    let .Some(ab) = f.split(p, cp) else { return false }
+    let (a, z) = ab
+    if (z != 0 && !f.has(z)) || depth > 8 { return false }
+    let has_a = f.has(a)
+    if !(shortest && has_a) && f.push_parts(p, src, a, shortest, mut out, depth + 1) {}
+    else if has_a { out.push(f.part(src, a)) }
+    else { return false }
+    if z != 0 { out.push(f.part(src, z)) }
+    true
+}
+
+priv fn ShapeFont.part(f: ShapeFont, src: G, cp: u32) -> G {
+    let g = src
+    f.set_character(mut g, cp)
+    g.gid = f.glyph(cp)
+    g
+}
+
+priv fn ShapeFont.push_split(f: ShapeFont, p: Plan, src: G, shortest: bool, mut out: Vec<G>) {
+    let g = src
+    g.gid = f.glyph(g.cp)
+    if shortest && g.gid != 0 {
+        out.push(g)
+        return
+    }
+    if f.push_parts(p, src, g.cp, shortest, mut out, 0) { return }
+    if g.gid == 0 {
+        if g.gc == GC_ZS && space_kind(g.cp) != 0 {
+            g.gid = f.glyph(32)
+            if g.gid != 0 { g.space = space_kind(g.cp) }
+        } else if g.cp == 0x2011 { g.gid = f.glyph(0x2010) }
+    }
+    out.push(g)
+}
+
+priv fn ShapeFont.normalize(f: ShapeFont, p: Plan, mut b: Buf) {
+    let plain = p.shaper is .Hangul
+    let full = p.shaper is .Indic || p.shaper is .Khmer || p.shaper is .Myanmar || p.shaper is .Universal
+    let out: Vec<G> = []
+    let n = b.g.len()
+    let i: u64 = 0
+    let simple = true
+    while i < n {
+        // A base with marks is split as far as the font can put it together again; others only when it must be.
+        let e = i + 1
+        while e < n && is_mark_category(b.g[e].gc) { e += 1 }
+        let short = if e > i + 1 { plain } else { !full }
+        if e > i + 1 { simple = false }
+        let varied = false
+        if e > i + 1 { for k in i..e { if is_variation_selector(b.g[k].cp) { varied = true } } }
+        if varied { f.push_varied(b, i, e, mut out) }
+        else { for k in i..e { f.push_split(p, b.g[k], short, mut out) } }
+        i = e
+    }
+    if out.len() != n { simple = false }
+    b.g = out
+    if !simple {
+        let k: u64 = 0
+        while k < b.g.len() {
+            if b.g[k].cc == 0 {
+                k += 1
+                continue
+            }
+            let e = k + 1
+            while e < b.g.len() && b.g[e].cc != 0 { e += 1 }
+            if e - k <= 32 {
+                b.sort_marks(k, e)
+                if p.shaper is .Arabic { b.arabic_marks(k, e) }
+                if p.shaper is .Hebrew { b.hebrew_marks(k, e) }
+            }
+            k = e
+        }
+    }
+    // A grapheme joiner that kept nothing in place may be skipped.
+    if b.g.len() > 2 {
+        for k in 1..b.g.len() - 1 {
+            if b.g[k].cp == 0x34F && (b.g[k + 1].cc == 0 || b.g[k - 1].cc <= b.g[k + 1].cc) { b.g[k].hidden = false }
+        }
+    }
+    if simple || plain { return }
+    let done: Vec<G> = [b.g[0]]
+    let start: u64 = 0
+    for k in 1..b.g.len() {
+        let g = b.g[k]
+        let last = done.len() - 1
+        if is_mark_category(g.gc) && (start == last || done[last].cc < g.cc) {
+            let c = f.join(p, done[start].cp, g.cp)
+            if c != 0 && f.has(c) {
+                done.push(g)
+                merge_clusters(mut done, start, done.len())
+                let _ = done.pop() catch { _ => g }
+                let x = done[start]
+                f.set_character(mut x, c)
+                x.gid = f.glyph(c)
+                done[start] = x
+                continue
+            }
+        }
+        done.push(g)
+        if g.cc == 0 { start = done.len() - 1 }
+    }
+    b.g = done
+}
+
+priv fn merge_clusters(mut v: Vec<G>, a: u64, z: u64) {
+    let c = v[a].cluster
+    for i in a..z { c = std.num.min(c, v[i].cluster) }
+    let start = a
+    if c != v[a].cluster { while start > 0 && v[start - 1].cluster == v[a].cluster { start -= 1 } }
+    for i in start..z { v[i].cluster = c }
+}
+
+/// A base followed by a variation selector: one glyph if the font has that variant.
+priv fn ShapeFont.push_varied(f: ShapeFont, b: Buf, from: u64, to: u64, mut out: Vec<G>) {
+    let i = from
+    while i < to {
+        let g = b.g[i]
+        g.gid = f.glyph(g.cp)
+        i += 1
+        if i < to && is_variation_selector(b.g[i].cp) {
+            let v = f.ttf.variant_for(g.cp, b.g[i].cp)
+            if v != 0 {
+                g.gid = v
+                i += 1
+            }
+            out.push(g)
+            while i < to && is_variation_selector(b.g[i].cp) {
+                let s = b.g[i]
+                s.gid = f.glyph(s.cp)
+                out.push(s)
+                i += 1
+            }
+        } else { out.push(g) }
+    }
+}
+
+/// Orders marks by class, keeping equal ones as they are.
+priv fn Buf.sort_marks(mut b: Buf, from: u64, to: u64) {
+    for i in from + 1..to {
+        let j = i
+        while j > from && b.g[j - 1].cc > b.g[i].cc { j -= 1 }
+        if j == i { continue }
+        b.merge(j, i + 1)
+        b.move_glyph(i, j)
+    }
+}
+
+/// Takes the glyph at `from` out and puts it back in at `to`.
+fn Buf.move_glyph(mut b: Buf, from: u64, to: u64) {
+    let x = b.g[from]
+    if from < to { for k in from..to { b.g[k] = b.g[k + 1] } }
+    else {
+        let k = from
+        while k > to {
+            b.g[k] = b.g[k - 1]
+            k -= 1
+        }
+    }
+    b.g[to] = x
+}
+
+/// The Arabic marks that belong next to the letter, by UTR #53.
+priv fn is_modifier_mark(cp: u32) -> bool {
+    match cp {
+        0x654 | 0x655 | 0x658 | 0x6DC | 0x6E3 | 0x6E7 | 0x6E8 | 0x8CA | 0x8CB | 0x8CD | 0x8CE | 0x8CF | 0x8D3 | 0x8F3 | 0x10EF4 | 0x10EF6 | 0x10EF9 => true
+        _ => false
+    }
+}
+
+priv fn Buf.arabic_marks(mut b: Buf, from: u64, to: u64) {
+    let start = from
+    let i = from
+    for class in [220u8, 230u8] {
+        while i < to && b.g[i].cc < class { i += 1 }
+        if i == to { break }
+        if b.g[i].cc > class { continue }
+        let j = i
+        while j < to && b.g[j].cc == class && is_modifier_mark(b.g[j].cp) { j += 1 }
+        if i == j { continue }
+        b.merge(start, j)
+        for k in i..j {
+            b.move_glyph(k, start)
+            b.g[start].cc = if class == 220 { 25 } else { 26 }
+            start += 1
+        }
+        i = j
+    }
+}
+
+priv fn Buf.hebrew_marks(mut b: Buf, from: u64, to: u64) {
+    for i in from + 2..std.num.max(to, from + 2) {
+        let c0 = b.g[i - 2].cc
+        let c1 = b.g[i - 1].cc
+        let c2 = b.g[i].cc
+        if (c0 == HEB_PATAH || c0 == HEB_QAMATS) && (c1 == HEB_SHEVA || c1 == HEB_HIRIQ) && (c2 == HEB_METEG || c2 == 220) {
+            b.merge(i - 1, i + 1)
+            b.move_glyph(i, i - 1)
+            break
+        }
+    }
+}
+
+priv fn hebrew_form(a: u32, b: u32) -> u32 {
+    if b == 0x5BC && a >= 0x5D0 && a <= 0x5EA {
+        let c = a - 0x5D0 + 0xFB30
+        return if c == 0xFB37 || c == 0xFB3D || c == 0xFB3F || c == 0xFB42 || c == 0xFB45 { 0 } else { c }
+    }
+    match (b, a) {
+        (0x5B4, 0x5D9) => 0xFB1D
+        (0x5B7, 0x5F2) => 0xFB1F
+        (0x5B7, 0x5D0) => 0xFB2E
+        (0x5B8, 0x5D0) => 0xFB2F
+        (0x5B9, 0x5D5) => 0xFB4B
+        (0x5BC, 0xFB2A) => 0xFB2C
+        (0x5BC, 0xFB2B) => 0xFB2D
+        (0x5BF, 0x5D1) => 0xFB4C
+        (0x5BF, 0x5DB) => 0xFB4D
+        (0x5BF, 0x5E4) => 0xFB4E
+        (0x5C1, 0x5E9) => 0xFB2A
+        (0x5C1, 0xFB49) => 0xFB2C
+        (0x5C2, 0x5E9) => 0xFB2B
+        (0x5C2, 0xFB49) => 0xFB2D
+        _ => 0
+    }
+}
+
+// ---- Script steps before substitution
+
+/// Thai and Lao sara am: the ring goes above, before tone marks.
+priv fn ShapeFont.thai_text(f: ShapeFont, mut b: Buf) {
+    let i: u64 = 0
+    while i < b.g.len() {
+        let cp = b.g[i].cp
+        if cp & ~0x80u32 != 0xE33 {
+            i += 1
+            continue
+        }
+        let ring = b.g[i]
+        f.set_character(mut ring, cp - 0xE33 + 0xE4D)
+        ring.gc = GC_MN
+        ring.continuation = true
+        let aa = b.g[i]
+        f.set_character(mut aa, cp - 1)
+        b.g[i] = aa
+        b.put(i, ring)
+        let s = i
+        while s > 0 && is_above_mark(b.g[s - 1].cp) { s -= 1 }
+        if s < i {
+            b.merge(s, i + 2)
+            b.move_glyph(i, s)
+        } else if i > 0 { b.merge(i - 1, i + 2) }
+        i += 2
+    }
+}
+
+priv fn is_above_mark(cp: u32) -> bool {
+    let c = cp & ~0x80u32
+    (c >= 0xE34 && c <= 0xE37) || (c >= 0xE47 && c <= 0xE4E) || c == 0xE31 || c == 0xE3B
+}
+
+fn is_jamo_l(c: u32) -> bool { (c >= 0x1100 && c <= 0x115F) || (c >= 0xA960 && c <= 0xA97C) }
+fn is_jamo_v(c: u32) -> bool { (c >= 0x1160 && c <= 0x11A7) || (c >= 0xD7B0 && c <= 0xD7C6) }
+fn is_jamo_t(c: u32) -> bool { (c >= 0x11A8 && c <= 0x11FF) || (c >= 0xD7CB && c <= 0xD7FB) }
+
+/// Hangul: whole syllables where the font has them, else letters with their forms; tone marks go in front.
+priv fn ShapeFont.hangul_text(f: ShapeFont, p: Plan, mut b: Buf) {
+    let src = b.g.clone()
+    b.g.clear()
+    let n = src.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let end: u64 = 0
+    while i < n {
+        let g = src[i]
+        let u = g.cp
+        if u == 0x302E || u == 0x302F {
+            let wide = !(f.has(u) && f.advance(f.glyph(u)) == 0)
+            b.g.push(g)
+            i += 1
+            let last = b.g.len() - 1
+            if start < end && end == last {
+                if wide {
+                    b.merge(start, end + 1)
+                    b.move_glyph(end, start)
+                }
+            } else if f.has(0x25CC) { b.put(if wide { last + 1 } else { last }, f.char_glyph(0x25CC, g.cluster, g.mask)) }
+            start = b.g.len()
+            end = start
+            continue
+        }
+        start = b.g.len()
+        let next = if i + 1 < n { src[i + 1].cp } else { 0 }
+        if is_jamo_l(u) && is_jamo_v(next) {
+            let t = if i + 2 < n && is_jamo_t(src[i + 2].cp) { src[i + 2].cp } else { 0 }
+            let len: u64 = if t != 0 { 3 } else { 2 }
+            let whole = f.uni.compose(u, next) ?? 0
+            if whole != 0 && t != 0 { whole = f.uni.compose(whole, t) ?? 0 }
+            for k in 0..len {
+                let x = src[i + k]
+                x.mask = x.mask | p.masks[k]
+                b.g.push(x)
+            }
+            b.merge(start, start + len)
+            i += len
+            if whole != 0 && f.has(whole) {
+                b.cut(start + 1, start + len)
+                let x = b.g[start]
+                x.mask = x.mask & ~p.masks[0]
+                f.set_character(mut x, whole)
+                b.g[start] = x
+                end = start + 1
+            } else { end = start + len }
+            continue
+        }
+        if u >= HANGUL_S && u < HANGUL_S + 11172 {
+            let open = (u - HANGUL_S) % 28 == 0
+            if open && next > HANGUL_T && next < HANGUL_T + 28 {
+                let whole = u + (next - HANGUL_T)
+                if f.has(whole) {
+                    b.g.push(g)
+                    b.g.push(src[i + 1])
+                    b.merge(start, start + 2)
+                    b.cut(start + 1, start + 2)
+                    let x = b.g[start]
+                    f.set_character(mut x, whole)
+                    b.g[start] = x
+                    i += 2
+                    end = start + 1
+                    continue
+                }
+            }
+            let has = f.has(u)
+            if !has || (open && is_jamo_t(next)) {
+                let s = u - HANGUL_S
+                let parts: Vec<u32> = [HANGUL_L + s / 588, HANGUL_V + s % 588 / 28]
+                if !open { parts.push(HANGUL_T + s % 28) }
+                let all = true
+                for c in parts { if !f.has(c) { all = false } }
+                if all {
+                    for c in parts {
+                        let x = g
+                        f.set_character(mut x, c)
+                        b.g.push(x)
+                    }
+                    i += 1
+                    if has && open {
+                        b.g.push(src[i])
+                        i += 1
+                    }
+                    end = b.g.len()
+                    for k in start..end { b.g[k].mask = b.g[k].mask | p.masks[std.num.min(k - start, 2)] }
+                    b.merge(start, end)
+                    continue
+                }
+            }
+            if has { end = start + 1 }
+        } else if u == 0x25CC { end = start + 1 }
+        b.g.push(g)
+        i += 1
+    }
+}
+
+/// Puts a dotted circle into vowel sequences that look like another vowel.
+priv fn ShapeFont.vowel_text(f: ShapeFont, mut b: Buf) {
+    let i: u64 = 0
+    while i < b.g.len() {
+        for v in f.vowels {
+            let k = i
+            let hit = true
+            let at = i
+            for c in v {
+                while k > i && k < b.g.len() && b.g[k].ignorable && b.g[k].cp != c { k += 1 }
+                if k >= b.g.len() || b.g[k].cp != c {
+                    hit = false
+                    break
+                }
+                at = k
+                k += 1
+            }
+            if hit && v.len() > 1 {
+                let x = f.char_glyph(0x25CC, b.g[at].cluster, b.g[at].mask)
+                b.put(at, x)
+                i = at + 1
+                break
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn ShapeFont.setup_masks(f: ShapeFont, p: Plan, mut b: Buf, around: Around) {
+    if p.arabic.len() > 0 { f.arabic_joining(p, mut b, around) }
+    let u = f.uni
+    match p.shaper {
+        .Hangul => for i in 0..b.g.len() {
+            let c = b.g[i].cp
+            if is_jamo_l(c) || is_jamo_v(c) || is_jamo_t(c) { b.g[i].mask = b.g[i].mask & ~p.masks[3] }
+        }
+        .Universal => for i in 0..b.g.len() { b.g[i].cat = u.use_category(b.g[i].cp) }
+        .Plain => {}
+        _ => for i in 0..b.g.len() {
+            b.g[i].cat = u.indic(b.g[i].cp)
+            b.g[i].pos = u.indic_pos(b.g[i].cp)
+        }
+    }
+}
+
+// ---- Arabic
+
+priv const ISOL: u8 = 0
+priv const FINA: u8 = 1
+priv const FIN2: u8 = 2
+priv const FIN3: u8 = 3
+priv const MEDI: u8 = 4
+priv const MED2: u8 = 5
+priv const INIT: u8 = 6
+priv const NONE: u8 = 7
+
+/// For a state and a joining type: what the letter before becomes, what this one is, and the next state.
+priv fn join_step(state: u8, kind: u8) -> (u8, u8, u8) {
+    if kind == 0 { return (NONE, NONE, 0) }
+    if kind == 1 { return (NONE, ISOL, 2) }
+    if kind == 4 {
+        return match state {
+            0 => (NONE, ISOL, 1)
+            1 => (NONE, FIN2, 5)
+            2 => (INIT, FINA, 4)
+            3 => (MEDI, FINA, 4)
+            4 => (MED2, FIN2, 5)
+            5 => (ISOL, FIN2, 5)
+            _ => (NONE, FIN3, 5)
+        }
+    }
+    let before: u8 = match state {
+        2 => INIT
+        3 => MEDI
+        4 => MED2
+        5 => ISOL
+        _ => NONE
+    }
+    let joins = state == 2 || state == 3
+    let this = if joins { FINA } else { ISOL }
+    let next: u8 = if kind == 2 { 1 } else if kind == 5 { 6 } else if joins { 3 } else { 2 }
+    (before, this, next)
+}
+
+priv fn ShapeFont.arabic_joining(f: ShapeFont, p: Plan, mut b: Buf, around: Around) {
+    let state: u8 = 0
+    let last: i64 = -1
+    for c in around.before {
+        let t = f.uni.joining(c)
+        if t == 6 { continue }
+        state = join_step(state, t).2
+        break
+    }
+    for i in 0..b.g.len() {
+        let t = f.uni.joining(b.g[i].cp)
+        b.g[i].action = NONE
+        if t == 6 { continue }
+        let (before, this, next) = join_step(state, t)
+        if before != NONE && last >= 0 { b.g[last.to_u64()].action = before }
+        b.g[i].action = this
+        last = i.to_i64()
+        state = next
+    }
+    for c in around.after {
+        let t = f.uni.joining(c)
+        if t == 6 { continue }
+        let (before, _, _) = join_step(state, t)
+        if before != NONE && last >= 0 { b.g[last.to_u64()].action = before }
+        break
+    }
+    for i in 0..b.g.len() {
+        if p.script == "Mong" && i > 0 && b.g[i].cp >= 0x180B && b.g[i].cp <= 0x180F && b.g[i].cp != 0x180E { b.g[i].action = b.g[i - 1].action }
+        let a = b.g[i].action
+        if a != NONE { b.g[i].mask = b.g[i].mask | p.arabic[a.to_u64()] }
+    }
+}
+
+/// Finds the glyphs of presentation forms, for fonts that have those characters but no tables.
+priv fn ShapeFont.arabic_forms(f: ShapeFont, mut p: Plan) {
+    let d = unpack_data(ARABIC_FORMS)
+    let at: u64 = 0
+    while at < d.len() {
+        let w = hex_words(line_at(d, mut at))
+        if w.len() < 5 { continue }
+        let g = f.glyph(w[0])
+        if g == 0 { continue }
+        for k in 0..4u64 {
+            let to: u32 = if w[k + 1] == 0 { 0 } else { f.glyph(w[k + 1]) }
+            if to != 0 && to != g { p.forms.insert((g << 2).to_u64() | k, to) }
+        }
+    }
+    for s in ARABIC_LIGATURES.split("|") {
+        let w = hex_words(s)
+        let row: Vec<u32> = []
+        let all = w.len() > 3
+        for k in 1..w.len() {
+            let g = f.glyph(w[k])
+            if g == 0 { all = false }
+            row.push(g)
+        }
+        if all {
+            // Ligatures of marks don't look past other marks.
+            row.push(if w[0] == 1 { 1 } else { 0 })
+            p.joined.push(row)
+        }
+    }
+}
+
+fn ShapeFont.apply_forms(f: ShapeFont, p: Plan, mut b: Buf) {
+    // Order of the forms in the table, and the features they stand for.
+    for (k, a) in [(0u64, INIT), (1u64, MEDI), (2u64, FINA), (3u64, ISOL)] {
+        let mask = p.arabic[a.to_u64()]
+        if mask == 0 { continue }
+        for i in 0..b.g.len() {
+            if b.g[i].mask & mask == 0 || b.g[i].is_mark() { continue }
+            if p.forms.lookup((b.g[i].gid << 2).to_u64() | k) is .Some(g) { f.layout.swap(mut b, i, g) }
+        }
+    }
+    let mask = p.one_of("rlig")
+    if mask == 0 { return }
+    b.mask = mask
+    b.auto_zwnj = true
+    b.auto_zwj = false
+    b.per_syllable = false
+    f.layout.ligate_forms(mut b, p.joined)
+}
+
+// ---- Positioning
+
+priv fn ShapeFont.position(f: ShapeFont, p: Plan, mut b: Buf) {
+    for i in 0..b.g.len() {
+        b.g[i].xa = f.advance(b.g[i].gid)
+        b.g[i].xo = 0
+        b.g[i].yo = 0
+        b.g[i].chain = 0
+        b.g[i].hang = 0
+        if b.g[i].space != 0 && b.g[i].gc == GC_ZS && !b.g[i].is_ligated() { b.g[i].xa = f.space_width(b.g[i].space, b.g[i].xa) }
+    }
+    if p.zero_marks == 1 { p.zero_widths(mut b) }
+    b.gpos = true
+    if p.use_gpos { for u in p.pos { f.layout.use_lookup(mut b, u) } }
+    if p.use_kern { f.old_kerning(p, mut b) }
+    if p.zero_marks == 2 { p.zero_widths(mut b) }
+    for i in 0..b.g.len() {
+        if b.g[i].can_ignore() {
+            b.g[i].xa = 0
+            b.g[i].xo = 0
+        }
+    }
+    b.settle()
+    if p.place_marks { f.fallback_marks(p, mut b) }
+}
+
+priv fn Plan.zero_widths(p: Plan, mut b: Buf) {
+    for i in 0..b.g.len() {
+        if !b.g[i].is_mark() { continue }
+        if p.adjust_marks && !b.rtl { b.g[i].xo -= b.g[i].xa }
+        b.g[i].xa = 0
+    }
+}
+
+priv fn ShapeFont.space_width(f: ShapeFont, kind: u8, own: i64) -> i64 {
+    let em = f.ttf.units.to_i64()
+    let k = kind.to_i64()
+    if kind <= 16 { return (em + k / 2) / k }
+    if kind == 17 { return em * 4 / 18 }
+    if kind == 19 { for c in 48..58u32 { if f.has(c) { return f.advance(f.glyph(c)) } } }
+    if kind == 20 { for c in [46u32, 44u32] { if f.has(c) { return f.advance(f.glyph(c)) } } }
+    if kind == 21 { return own / 2 }
+    own
+}
+
+/// Kerning from the old `kern` table, half on each side.
+priv fn ShapeFont.old_kerning(f: ShapeFont, p: Plan, mut b: Buf) {
+    if b.rtl { b.g.reverse() }
+    b.mask = p.kern_mask
+    b.auto_zwnj = true
+    b.auto_zwj = true
+    let i: u64 = 0
+    while i < b.g.len() {
+        if b.g[i].mask & p.kern_mask == 0 || b.g[i].is_mark() {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < b.g.len() && (b.g[j].is_mark() || b.g[j].can_ignore()) { j += 1 }
+        if j >= b.g.len() { break }
+        let k = f.kern.lookup(b.g[i].gid.to_u64() << 16 | b.g[j].gid.to_u64()) ?? 0
+        let first = k >> 1
+        b.g[i].xa += first
+        b.g[j].xa += k - first
+        b.g[j].xo += k - first
+        i = j
+    }
+    if b.rtl { b.g.reverse() }
+}
+
+/// Takes characters that show nothing out of sight.
+priv fn ShapeFont.hide_ignorables(f: ShapeFont, mut b: Buf) {
+    let blank = f.glyph(32)
+    let i: u64 = 0
+    while i < b.g.len() {
+        if b.g[i].can_ignore() {
+            if blank == 0 {
+                b.delete(i)
+                continue
+            }
+            b.g[i].gid = blank
+        }
+        i += 1
+    }
+}
+
+/// The plain combining class for placing a mark without tables.
+priv fn plain_class(cp: u32, class: u8) -> u8 {
+    if class >= 200 { return class }
+    if class == 0 && cp & ~0xFFu32 == 0xE00 {
+        return match cp {
+            0xE31 | 0xE34 | 0xE35 | 0xE36 | 0xE37 | 0xE47 | 0xE4C | 0xE4D | 0xE4E => 232
+            0xEB1 | 0xEB4 | 0xEB5 | 0xEB6 | 0xEB7 | 0xEBB | 0xECC | 0xECD => 230
+            0xEBC => 220
+            _ => 0
+        }
+    }
+    if cp == 0xE3A { return 222 }
+    if cp >= 0x591 && cp <= 0x5C7 {
+        return match cp {
+            0x5BC => class
+            0x5BF => 214
+            0x5C1 => 232
+            0x5C2 | 0x5B9 | 0x5BA => 228
+            0xFB1E => 230
+            _ => 220
+        }
+    }
+    if cp >= 0x600 && cp < 0x750 {
+        if class == 25 { return 220 }
+        if class == 26 { return 230 }
+        return if cp == 0x64D || cp == 0x650 { 220 } else { 230 }
+    }
+    match cp {
+        0xE38 | 0xE39 => 222
+        0xE48 | 0xE49 | 0xE4A | 0xE4B => 232
+        0xEB8 | 0xEB9 => 220
+        0xEC8 | 0xEC9 | 0xECA | 0xECB => 230
+        0xF71 | 0xF74 => 220
+        0xF72 | 0xF7A | 0xF7B | 0xF7C | 0xF7D | 0xF80 => 230
+        _ => class
+    }
+}
+
+/// Places marks over and under their bases by the shapes of the glyphs.
+priv fn ShapeFont.fallback_marks(f: ShapeFont, p: Plan, mut b: Buf) {
+    let i: u64 = 0
+    while i < b.g.len() {
+        if is_mark_category(b.g[i].gc) {
+            i += 1
+            continue
+        }
+        let e = i + 1
+        while e < b.g.len() && (is_mark_category(b.g[e].gc) || b.g[e].can_ignore() || b.g[e].hidden) { e += 1 }
+        if e > i + 1 { f.marks_around(p, mut b, i, e) }
+        i = e
+    }
+}
+
+@derive(Copy)
+priv struct Extent { x: i64, y: i64, w: i64, h: i64 }
+
+priv fn ShapeFont.extent(f: ShapeFont, gid: u32) -> Option<Extent> {
+    let .Some(r) = f.ttf.extents(gid) else { return .None }
+    .Some(Extent { x: r.x0.to_i64(), y: r.y1.to_i64(), w: (r.x1 - r.x0).to_i64(), h: (r.y0 - r.y1).to_i64() })
+}
+
+priv fn ShapeFont.marks_around(f: ShapeFont, p: Plan, mut b: Buf, at: u64, end: u64) {
+    let base = b.g[at]
+    let .Some(box) = f.extent(base.gid) else {
+        for i in at + 1..end {
+            if b.g[i].gc != GC_MN { continue }
+            if !b.rtl { b.g[i].xo -= b.g[i].xa }
+            b.g[i].xa = 0
+        }
+        return
+    }
+    box.y += base.yo
+    box.x = base.xo
+    box.w = f.advance(base.gid)
+    let parts = base.components().to_i64()
+    let shift: i64 = if b.rtl { 0 } else { -base.xa }
+    let part = box
+    let last_part: i64 = -1
+    let last_class: u8 = 255
+    let area = box
+    for i in at + 1..end {
+        let g = b.g[i]
+        if g.cc == 0 {
+            if b.rtl { shift += g.xa } else { shift -= g.xa }
+            continue
+        }
+        if parts > 1 {
+            let k = g.component().to_i64() - 1
+            if base.lig_id == 0 || base.lig_id != g.lig_id || k >= parts || k < 0 { k = parts - 1 }
+            if k != last_part {
+                last_part = k
+                last_class = 255
+                part = box
+                part.x += (if p.native_rtl { parts - 1 - k } else { k }) * part.w / parts
+                part.w = part.w / parts
+            }
+        }
+        if g.cc != last_class {
+            last_class = g.cc
+            area = part
+        }
+        if f.extent(g.gid) is .Some(m) {
+            b.g[i].xo = 0
+            b.g[i].yo = 0
+            place_mark(mut area, m, g.cc, f.ttf.units.to_i64() / 16, b.rtl, mut b.g[i])
+        }
+        b.g[i].xa = 0
+        b.g[i].xo += shift
+    }
+}
+
+priv fn place_mark(mut area: Extent, m: Extent, class: u8, gap: i64, rtl: bool, mut g: G) {
+    if class == 233 || class == 234 { g.xo = area.x + (if rtl { 0 } else { area.w }) - m.w / 2 - m.x }
+    else if class == 200 || class == 218 || class == 228 { g.xo = area.x - m.x }
+    else if class == 216 || class == 222 || class == 232 { g.xo = area.x + area.w - m.w - m.x }
+    else { g.xo = area.x + (area.w - m.w) / 2 - m.x }
+    if class == 233 || class == 218 || class == 220 || class == 222 || class == 200 || class == 202 {
+        if class != 200 && class != 202 { area.h -= gap }
+        g.yo = area.y + area.h - m.y
+        if g.yo > 0 {
+            area.h -= g.yo
+            g.yo = 0
+        }
+        area.h += m.h
+    } else if class == 234 || class == 228 || class == 230 || class == 232 || class == 214 || class == 216 {
+        if class != 214 && class != 216 {
+            area.y += gap
+            area.h -= gap
+        }
+        g.yo = area.y - (m.y + m.h)
+        if g.yo <= 0 {
+            let up = -(g.yo / 2)
+            area.y += up
+            area.h -= up
+            g.yo += up
+        }
+        area.y -= m.h
+        area.h += m.h
+    }
+}

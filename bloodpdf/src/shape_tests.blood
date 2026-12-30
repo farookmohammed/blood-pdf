@@ -1,0 +1,16 @@
+/// Tests of character properties.
+namespace bloodpdf
+
+test "character properties are read from the packed tables" {
+    let u = Unicode.load()
+    assert u.script('a') == "Latn"
+    assert u.script(0x915) == "Deva"
+    assert u.script(0x628) == "Arab"
+    assert u.category(0x301) == GC_MN
+    assert u.combining(0x301) == 230
+    assert u.mirror('(') == ')'
+    assert (u.decompose(0xE9) ?? (0, 0)) == ('e', 0x301)
+    assert (u.compose('e', 0x301) ?? 0) == 0xE9
+    assert (u.compose(0x1112, 0x1161) ?? 0) == 0xD558
+    assert (u.compose(0xD558, 0x11AB) ?? 0) == 0xD55C
+}
