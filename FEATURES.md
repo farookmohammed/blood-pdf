@@ -75,6 +75,7 @@ files of pdf.js (1,134) and PDFium, on 2026-12-25:
 | HarfBuzz's own test cases, the 5,493 that apply (2026-12-30) | Same but for about 180, which need what is listed as a limit above, very old kerning tables, or a direction that is wrong for the script |
 | Unicode's test files: 91,670 cases for text direction and 19,346 for line breaks (2026-12-30) | All as expected |
 | 26 pages in as many scripts, read back by PDFium, Poppler and PDFBox (2026-12-30) | Same text, except that PDFium and Poppler swap two Arabic marks in one word |
+| First page of 1,036 pdf.js files, before and after adding the built-in outlines (2026-12-30) | 21 changed. Those looked at now show text that was blank before; PDFium leaves some of it blank too |
 | Signatures checked with pyHanko, both ways | All valid; a tampered file is detected |
 
 ### PDF/A
