@@ -2,6 +2,98 @@
 /// sit in any object, such as filters, numbers and colour spaces.
 namespace bloodpdf
 
+/// A page tree that strict readers can walk, and page boxes with numbers in them.
+fn Kit.fix_pages(k: Kit, mut d: Doc) fails { Error } {
+    let list = d.pages()
+    if list.len() == 0 { fail .Invalid("a document without pages can't be PDF/A") }
+    for p in list {
+        for key in ["MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox"] {
+            let o = d.page_attr(p, key).to_owned()
+            if o is .Null && key != "MediaBox" { continue }
+            let plain = false
+            if o is .Arr(xs) {
+                plain = xs.len() == 4
+                for x in xs { if !(x is .Int(_) | .Real(_)) { plain = false } }
+            }
+            let bad = false
+            for x in d.nums(o) { if !x.is_finite() || fabs(x) > 1.0e7 { bad = true } }
+            let r = Rect.from_nums(d.nums(o))
+            let small = false
+            if r is .Some(b) { small = b.width() == 0.0 || b.height() == 0.0 }
+            if plain && !small && !bad { continue }
+            let use = if key == "MediaBox" { d.media_box(p) } else { d.page_box(p, key) }
+            if key == "CropBox" { use = d.crop_box(p) }
+            d.set_at(p, key, use.obj())
+        }
+    }
+    let .Some(root) = d.root() else { return }
+    let count: u64 = 0
+    let seen: Set<u32> = Set.new()
+    let ok = false
+    if d.dict_copy(root).get("Pages") is .Some(.Ref(n, g)) { ok = sound_node(d, Id { num: n, gen: g }, .None, mut seen, mut count, 0) }
+    if ok && count == list.len() { return }
+    let top = d.add(.Dict(Dict.typed("Pages")))
+    let kids: Vec<Obj> = []
+    for p in list {
+        for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+            let o = d.page_attr(p, key).to_owned()
+            if !(o is .Null) && !d.dict_copy(p).has(key) { d.set_at(p, key, o) }
+        }
+        d.set_at(p, "Type", name("Page"))
+        kids.push(p.obj())
+    }
+    for p in list { d.set_at(p, "Parent", top.obj()) }
+    d.set_at(top, "Count", .Int(list.len().to_i64()))
+    d.set_at(top, "Kids", .Arr(kids))
+    d.set_at(root, "Pages", top.obj())
+    let _ = k.part
+}
+
+/// Whether the page tree from `id` down is as the standard says.
+priv fn sound_node(d: Doc, id: Id, parent: Option<Id>, mut seen: Set<u32>, mut count: u64, depth: u64) -> bool {
+    if depth > 60 || !seen.insert(id.num) { return false }
+    let .Dict(m) = d.at(id) else { return false }
+    if parent is .Some(p) {
+        let up = m.take_copy("Parent").as_ref() ?? Id { num: 0, gen: 0 }
+        if up.num != p.num { return false }
+    }
+    if m.get("Type") is .Some(.Name(t)) { if t == "Page" && parent is .Some(_) && !m.has("Kids") {
+        count += 1
+        return true
+    } }
+    if d.get_name(m, "Type") != "Pages" { return false }
+    let before = count
+    for x in d.get_arr(m, "Kids") ?? [] {
+        let .Some(c) = x.as_ref() else { return false }
+        if !sound_node(d, c, .Some(id), mut seen, mut count, depth + 1) { return false }
+    }
+    m.get("Count") is .Some(.Int(n)) && n == (count - before).to_i64()
+}
+
+/// A font name in ASCII. Not every reader decodes other names the same way.
+fn ascii_name(n: str) -> str {
+    let out: Vec<u8> = []
+    for b in name_bytes(n) {
+        if b < 128 { out.push(b) } else {
+            out.push('x')
+            out.push(hex_digit(b >> 4))
+            out.push(hex_digit(b & 15))
+        }
+    }
+    name_from_bytes(out)
+}
+
+/// A name of at most 127 bytes; the end of a longer one becomes a digest of the whole.
+priv fn short_name(n: str) -> str {
+    let b = name_bytes(n)
+    if b.len() <= 127 { return n.clone() }
+    let cut: u64 = 80
+    while cut > 0 && (b[cut] & 0xC0) == 0x80 { cut -= 1 }
+    "${name_from_bytes(b.view_of()[..cut])}-${std.text.to_hex(hash_bytes("SHA-256", b))[..16]}"
+}
+
+const STANDARD_FILTERS: str = " FlateDecode ASCIIHexDecode ASCII85Decode RunLengthDecode DCTDecode CCITTFaxDecode JBIG2Decode JPXDecode "
+
 fn Kit.fix_document(mut k: Kit, mut d: Doc) {
     let .Some(root) = d.root() else { return }
     let c = d.dict_copy(root)
@@ -420,6 +512,48 @@ priv fn find_profiles(d: Doc, o: Obj, mut out: Set<u32>, depth: u64) {
     if o.dict() is .Some(m) { for x in m.vals { find_profiles(d, x, mut out, depth + 1) } }
 }
 
+/// Chinese versions of Windows once wrote fonts of theirs as simple ones, with text in GBK. Such a
+/// font becomes the composite one that readers take it for.
+fn Kit.fix_chinese(k: Kit, mut d: Doc) {
+    for n in 1..d.objs.len() {
+        let id = Id { num: n.to_u32(), gen: d.gens[n] }
+        let m = d.dict_copy(id)
+        if d.get_name(m, "Type") != "Font" || d.get_name(m, "Subtype") != "TrueType" { continue }
+        let desc = m.dict_or_empty(d, "FontDescriptor")
+        if desc.has("FontFile2") || desc.has("FontFile3") { continue }
+        let b = name_bytes(d.get_name(m, "BaseFont"))
+        if b.len() < 4 { continue }
+        let known = match u32_at(b, 0) {
+            0xCBCECCE5 => "SimSun"
+            0xBFACCCE5 => "KaiTi"
+            0xBADACCE5 => "SimHei"
+            0xB7C2CBCE => "FangSong"
+            0xD0C2CBCE => "NSimSun"
+            _ => ""
+        }
+        if known == "" { continue }
+        let fname = "$known${ascii_name(name_from_bytes(b.view_of()[4..]))}"
+        let si = Dict.new()
+        si.set("Registry", text("Adobe"))
+        si.set("Ordering", text("GB1"))
+        si.set("Supplement", .Int(2))
+        let low = Dict.typed("Font")
+        low.set("Subtype", name("CIDFontType2"))
+        low.set("BaseFont", name(fname))
+        low.set("CIDSystemInfo", .Dict(move si))
+        low.set("DW", .Int(1000))
+        low.set("W", .Arr([.Int(814), .Int(939), .Int(500)]))
+        if desc.len() > 0 { low.set("FontDescriptor", m.take_copy("FontDescriptor")) }
+        let top = Dict.typed("Font")
+        top.set("Subtype", name("Type0"))
+        top.set("BaseFont", name(fname))
+        top.set("Encoding", name("GBK-EUC-H"))
+        top.set("DescendantFonts", .Arr([d.add(.Dict(move low)).obj()]))
+        d.put(id, .Dict(move top))
+    }
+    let _ = k.part
+}
+
 /// Learns what each spot colour looks like, from the first place that defines it.
 fn Kit.find_spots(mut k: Kit, d: Doc) {
     if k.part == 1 { return }
@@ -472,8 +606,10 @@ fn Kit.tidy(mut k: Kit, d: Doc, o: Obj, depth: u64) -> Option<Obj> {
             let top = if k.part == 1 { 32767.0 } else { 1.0e9 }
             if !x.is_finite() { return .Some(.Int(0)) }
             // Whole numbers may be larger than fractions.
+            if k.part != 1 && x != 0.0 && fabs(x) < 1.175e-38 { return .Some(.Int(0)) }
             if fabs(x) > top { .Some(.Int(fclamp(std.f64.round(x), -2147483647.0, 2147483647.0).to_i64())) } else { .None }
         }
+        .Name(n) => { if k.part != 4 && n.len() > 127 && short_name(n) != n { .Some(name(short_name(n))) } else { .None } }
         .Arr(xs) => {
             let out: Option<Vec<Obj>> = .None
             for i in 0..xs.len() {
@@ -493,10 +629,13 @@ fn Kit.tidy(mut k: Kit, d: Doc, o: Obj, depth: u64) -> Option<Obj> {
             let dict = k.tidy_dict(d, s.dict, depth)
             let bad = false
             for x in ["F", "FFilter", "FDecodeParms"] { if s.dict.has(x) { bad = true } }
-            for f in d.filters(s.dict) { if f is "LZWDecode" | "Crypt" { bad = true } }
+            // Short names count as unknown here; they are for inline images.
+            let fs: Vec<Obj> = if d.get(s.dict, "Filter") is .Arr(xs) { xs.clone() } else { [s.dict.take_copy("Filter")] }
+            for f in fs { if !(d.resolve(f) is .Null) && !STANDARD_FILTERS.contains(" ${d.resolve(f).name_str()} ") { bad = true } }
             if !bad { return if dict is .Some(e) { .Some(.Stream(Stream { dict: e.clone(), data: s.data.clone() })) } else { .None } }
             let e = dict ?? s.dict.clone()
             for x in ["F", "FFilter", "FDecodeParms"] { e.remove(x) }
+            let e2 = e.clone()
             let t = Stream { dict: e, data: s.data.clone() }
             let r = try d.decode_bytes(t)
             match move r {
@@ -512,7 +651,22 @@ fn Kit.tidy(mut k: Kit, d: Doc, o: Obj, depth: u64) -> Option<Obj> {
                         t.dict.set("Filter", name("FlateDecode"))
                     }
                 }
-                .Err(_) => {}
+                .Err(_) => {
+                    for f in d.filters(e2) { if !STANDARD_FILTERS.contains(" $f ") { bad = false } }
+                    if !bad {
+                        // Nobody can read this; an image becomes one that paints nothing.
+                        k.note("data in a form that no PDF reader knows was removed")
+                        t.dict.remove("Filter")
+                        t.dict.remove("DecodeParms")
+                        t.data = []
+                        if t.dict.has("Width") {
+                            for x in ["ColorSpace", "SMask", "Mask", "Decode", "Intent"] { t.dict.remove(x) }
+                            t.dict.set("ImageMask", .Bool(true))
+                            for x in ["Width", "Height", "BitsPerComponent"] { t.dict.set(x, .Int(1)) }
+                            t.data = [128]
+                        }
+                    }
+                }
             }
             .Some(.Stream(move t))
         }
@@ -521,18 +675,30 @@ fn Kit.tidy(mut k: Kit, d: Doc, o: Obj, depth: u64) -> Option<Obj> {
 }
 
 priv fn Kit.tidy_dict(mut k: Kit, d: Doc, m: Dict, depth: u64) -> Option<Dict> {
+    if k.part != 1 && m.has("FontName") && (m.has("CIDSet") || m.has("CharSet")) {
+        // From part 2 on, these lists are optional but must be exact.
+        let e = m.clone()
+        e.remove("CIDSet")
+        e.remove("CharSet")
+        return .Some(k.tidy_dict(d, e, depth) ?? e)
+    }
     let out: Option<Dict> = .None
     for i in 0..m.len() {
         let key: view str = m.keys[i]
         let fresh: Option<Obj> = .None
         if k.part != 1 && key is "BaseFont" | "FontName" {
             let n = d.resolve(m.vals[i]).name_str().to_owned()
-            if utf8_name(n) != n { fresh = .Some(name(utf8_name(n))) }
+            if utf8_name(n) != n || short_name(n) != n { fresh = .Some(name(ascii_name(short_name(n)))) }
         } else if k.part != 1 && key == "Colorants" { fresh = k.fix_colorants(d, m.vals[i]) }
         else { fresh = k.tidy(d, m.vals[i], depth + 1) }
         if fresh is .Some(y) {
             let e = out ?? m.clone()
             e.vals[i] = y.clone()
+            out = .Some(e)
+        }
+        if k.part != 4 && key.len() > 127 && short_name(m.keys[i]) != m.keys[i] {
+            let e = out ?? m.clone()
+            e.keys[i] = short_name(m.keys[i])
             out = .Some(e)
         }
     }

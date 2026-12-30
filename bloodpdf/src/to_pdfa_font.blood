@@ -19,8 +19,8 @@ priv fn Font.sure_text(f: Font, c: Char, names: GlyphNames) -> Option<str> {
     if t is .None {
         if f.kind is .Type0 {
             // `decode` falls back on the code only for fonts it knows nothing else about.
-            let known = f.cid_unicode is .Some(_) || f.gid_unicode.contains(c.gid)
-            if known && c.text != "" { t = .Some(c.text.clone()) }
+            let known = f.cid_unicode is .Some(_) || (!f.substitute && f.gid_unicode.contains(c.gid))
+            if known && c.text != "" { t = .Some(c.text.clone()) } else { t = f.shifted(c.code) }
         } else {
             let n: view str = f.encoding[(c.code & 255).to_u64()]
             if n != "" { if names.text(n) is .Some(s) { t = .Some(s.clone()) } }
@@ -209,14 +209,50 @@ priv fn is_blank(s: str) -> bool {
     true
 }
 
+/// The glyph that a program has for a character, in 1/1000 em and no wider than `width`.
+priv fn spare_outline(p: Program, s: str, width: f64, names: GlyphNames) -> Option<Path> {
+    if chars_count(s) != 1 { return .None }
+    let cp: u32 = 0
+    for ch in s.chars() {
+        let u: u32 = ch
+        cp = u
+    }
+    if cp == 0 { return .None }
+    let path = Path.new()
+    let own: f64 = 0.0
+    match p {
+        .TrueType(t) => {
+            let g = t.glyph_for(cp)
+            if g == 0 { return .None }
+            path = t.outline(g).transform(Matrix.scale(1000.0 / t.units, 1000.0 / t.units))
+        }
+        .Cff(c) => {
+            let g: u32 = 0
+            for i in 1..c.names.len() { if g == 0 && c.names[i] != "" && names.code_point(c.names[i]) == cp { g = i.to_u32() } }
+            if g == 0 { return .None }
+            let (q, w) = c.outline(g)
+            path = q.transform(c.matrix).transform(Matrix.scale(1000.0, 1000.0))
+            own = w ?? 0.0
+        }
+        .None => return .None
+    }
+    if own <= 0.0 { if path.bounds() is .Some(b) { own = b.x1 } }
+    if width > 0.0 && own > width { path = path.transform(Matrix.scale(width / own, 1.0)) }
+    .Some(path)
+}
+
+/// Says that a font's codes can't be told apart without the font itself.
+const LOST_CODES: str = "\n"
+
 /// Gives the font at `id` a new program with the glyphs for `codes`. Fails, with the characters
 /// that are missing, when the font isn't embedded and no substitute has them.
-priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names: GlyphNames) -> str {
+priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names: GlyphNames, spares: [Program], part: u64) -> str {
     let missing: str = ""
     let old = d.dict_copy(id)
     let rows: Vec<(u32, u64, str)> = []
     let glyphs: Vec<NewGlyph> = [NewGlyph { name: ".notdef", cid: 0, width: 0.0, path: Path.new() }]
     let chars: Vec<Char> = []
+    let paths: Vec<Path> = []
     let seed: Vec<u8> = []
     seed.push_str(f.name)
     let big = Matrix.scale(1000.0, 1000.0)
@@ -229,13 +265,26 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
         let c = got[0].clone()
         c.code = k.0
         c.bytes = k.1
-        if f.substitute && c.gid == 0 && !is_blank(c.text) { if chars_count(missing) < 20 && !missing.contains(c.text) { missing.push(c.text) } }
-        rows.push((k.0, k.1, f.sure_text(c, names) ?? ""))
+        let sure = f.sure_text(c, names) ?? ""
+        let path = f.outline(c).transform(big)
+        // A code that the encoding leaves out shows nothing.
+        let unset = !(f.kind is .Type0) && f.encoding[(c.code & 255).to_u64()] is "" | ".notdef" && f.to_unicode is .None
+        // The code of such a font may be anything, whatever the substitute shows for it.
+        let lost = f.kind is .Type0 && f.substitute && !f.own_gids && sure == ""
+        if lost || (f.substitute && c.gid == 0 && !unset && !is_blank(c.text)) {
+            let found: Option<Path> = .None
+            if sure != "" { for s in spares { if found is .None { found = spare_outline(s, sure, c.width, names) } } }
+            if found is .Some(q) { path = q.clone() } else if lost {
+                if !missing.contains(LOST_CODES) { missing = LOST_CODES.clone() }
+            } else if missing == "" || (chars_count(missing) < 20 && !missing.contains(c.text) && missing != LOST_CODES) { missing.push(c.text) }
+        }
+        rows.push((k.0, k.1, sure))
+        paths.push(path)
         chars.push(c)
     }
     if missing != "" { return missing }
     let base = old.dict_or_empty(d, "FontDescriptor")
-    let fname = "${subset_tag(seed)}${if f.name == "" { "Unnamed" } else { f.name }}"
+    let fname = "${subset_tag(seed)}${if f.name == "" { "Unnamed" } else { ascii_name(f.name) }}"
     let m = Dict.typed("Font")
     let uni: Vec<(u32, u64, str)> = []
     for r in rows { if r.2 != "" { uni.push((r.0, r.1, r.2.clone())) } }
@@ -246,7 +295,7 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
         for i in 0..chars.len() {
             let c = chars[i].clone()
             let w = if vertical { f.cid_widths.lookup(c.cid) ?? f.default_width } else { c.width }
-            glyphs.push(NewGlyph { name: "", cid: i.to_u32() + 1, width: w, path: f.outline(c).transform(big) })
+            glyphs.push(NewGlyph { name: "", cid: i.to_u32() + 1, width: w, path: paths[i].clone() })
             widths.push(.Real(w))
             for x in [c.width, c.origin.0, c.origin.1] { up.push(.Real(x)) }
         }
@@ -262,7 +311,7 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
         // Every CID up to the last one is there.
         let bits: Vec<u8> = Vec.filled(glyphs.len() / 8 + 1, 0)
         for i in 0..glyphs.len() { bits[i / 8] = bits[i / 8] | (128u8 >> (i % 8).to_u8()) }
-        fd.set("CIDSet", d.add(.Stream(Stream { dict: Dict.new(), data: bits })).obj())
+        if part == 1 { fd.set("CIDSet", d.add(.Stream(Stream { dict: Dict.new(), data: bits })).obj()) }
         let si = Dict.new()
         si.set("Registry", text("Adobe"))
         si.set("Ordering", text("Identity"))
@@ -309,7 +358,7 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
                     continue
                 }
                 taken.insert(n.clone(), (c.gid, c.width))
-                glyphs.push(NewGlyph { name: n.clone(), cid: 0, width: c.width, path: f.outline(c).transform(big) })
+                glyphs.push(NewGlyph { name: n.clone(), cid: 0, width: c.width, path: paths[i].clone() })
                 break
             }
             by_code.insert(c.code, n)
@@ -331,7 +380,7 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
         let fd = new_descriptor(base, fname, f, program)
         let cs: str = ""
         for i in 1..glyphs.len() { cs.push("/${glyphs[i].name}") }
-        fd.set("CharSet", .Str(std.bytes.of_str(cs)))
+        if part == 1 { fd.set("CharSet", .Str(std.bytes.of_str(cs))) }
         let enc = Dict.typed("Encoding")
         enc.set("Differences", .Arr(diffs))
         m.set("Subtype", name("Type1"))
@@ -364,10 +413,18 @@ priv fn Doc.mend_type3(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)]) {
         let c = (k.0 & 255).to_u64()
         let have = false
         if enc[c] != "" && enc[c] != ".notdef" {
-            if d.get(procs, enc[c]) is .Stream(s) {
+            if d.get(procs, enc[c]) is .Stream(s0) {
+                let s = s0.clone()
                 have = true
                 let data: Vec<u8> = d.decode(s) catch { _ => [] }
                 let ops = parse_content(data)
+                if ops.len() == 0 || !(ops[0].name is "d0" | "d1") || ops[0].args.len() < 2 {
+                    let all: Vec<Op> = [Op { name: "d0", args: [.Real(widths[c]), .Int(0)] }]
+                    for x in ops { if !(x.name is "d0" | "d1") { all.push(x.clone()) } }
+                    let dict = s.dict.clone()
+                    for x in ["Filter", "DecodeParms", "Length"] { dict.remove(x) }
+                    procs.set(enc[c], d.add(.Stream(Stream { dict, data: write_content(all) })).obj())
+                }
                 if ops.len() > 0 && ops[0].name is "d0" | "d1" && ops[0].args.len() > 0 {
                     let w = ops[0].args[0].as_f64() ?? 0.0
                     if fabs(w - widths[c]) > 0.0001 {
@@ -456,10 +513,19 @@ fn Kit.fix_fonts(mut k: Kit, mut d: Doc, v: Pdfa, w: PdfaWalk) -> bool {
             let _ = k.stuck.insert(num)
             continue
         }
-        let lost = d.rebuild_font(id, f, codes, w.names)
+        let spares: Vec<Program> = []
+        if f.substitute {
+            for s in k.spares { spares.push(s.clone()) }
+            for n in [guess_core(f), "Symbol", "ZapfDingbats"] {
+                let c = try Cff.parse(core_font_program(n))
+                if move c is .Ok(x) { spares.push(.Cff(x)) }
+            }
+        }
+        let lost = d.rebuild_font(id, f, codes, w.names, spares, k.part)
         if lost != "" {
             let _ = k.stuck.insert(num)
-            k.note("the font $shown isn't embedded and no substitute has the characters \"$lost\"; pass a font that has them as a fallback")
+            if lost == LOST_CODES { k.note("the font $shown isn't embedded, and only that font itself can tell what its text says; pass it as a fallback under its name") }
+            else { k.note("the font $shown isn't embedded and no substitute has the characters \"$lost\"; pass a font that has them as a fallback") }
             continue
         }
         if !f.embedded { k.note("the font $shown wasn't embedded; a substitute with the same widths is embedded in its place") }

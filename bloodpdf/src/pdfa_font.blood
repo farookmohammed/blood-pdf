@@ -344,6 +344,8 @@ priv fn Pdfa.check_glyph(mut v: Pdfa, mut w: PdfaWalk, d: Doc, i: u64, code: u32
                 g.present = true
                 let data: Vec<u8> = d.decode(s) catch { _ => [] }
                 let at: u64 = 0
+                // Without a width of its own, the glyph has none.
+                g.width = .Some(0.0)
                 if next_op(data, mut at) is .Some(op) {
                     if op.name is "d0" | "d1" { if op.args.len() > 0 { g.width = op.args[0].as_f64() } }
                 }
@@ -410,6 +412,7 @@ priv fn Pdfa.check_font(mut v: Pdfa, d: Doc, names: GlyphNames, f: PdfaFont, hid
     let fname: view str = f.name
     if !f.embedded { v.bad("6.3.4-1", "6.2.11.4.1-1", "6.2.10.4.1-1", "the font $fname isn't embedded") }
     else if f.program is .None { v.bad("6.3.4-1", "6.2.11.4.1-1", "6.2.10.4.1-1", "the program of the font $fname can't be read") }
+    else if f.program is .Cff(c) { if c.sloppy { v.bad("6.3.4-1", "6.2.11.4.1-1", "6.2.10.4.1-1", "the program of the font $fname has a number without digits") } }
     if f.kind is .TrueType { v.check_truetype(d, names, f) }
 }
 

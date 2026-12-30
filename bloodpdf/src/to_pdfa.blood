@@ -36,6 +36,8 @@ struct Kit {
     stuck: Set<u32>
     tried: Map<u32, u64>
     text_forms: Map<u32, u32>
+    /// Fonts to take single characters from.
+    spares: Vec<Program>
     /// The first definition of each spot colour, and a digest of what it looks like.
     spots: Map<str, Obj>
     looks: Map<str, str>
@@ -60,16 +62,19 @@ pub fn Doc.to_pdfa(mut d: Doc, move o: PdfaOptions) -> PdfaConversion fails { Er
     let level = o.level
     let k = Kit {
         level, part: level.part(), o, changes: [], hidden: d.hidden_layers(), stuck: Set.new(), tried: Map.new()
-        text_forms: Map.new(), spots: Map.new(), looks: Map.new(), same: []
+        text_forms: Map.new(), spares: [], spots: Map.new(), looks: Map.new(), same: []
     }
     let _ = d.catalog()?
+    for x in k.o.fallbacks { k.spares.push(load_program(x.data)) }
     if k.o.profile.len() > 0 && !k.good_output(k.o.profile) { fail .Invalid("the ICC profile isn't one PDF/A-${k.part} allows for output") }
     if d.crypt is .Some(_) { k.note("the encryption was removed") }
     d.remove_encryption()
     d.version = if k.part == 4 { (2, 0) } else if k.part == 1 { (1, 4) } else { (1, 7) }
+    k.fix_pages(mut d)?
     k.fix_document(mut d)
     k.fix_annotations(mut d)
     let u = k.collect(mut d)
+    k.fix_chinese(mut d)
     k.fix_profiles(mut d)
     k.find_spots(d)
     k.tidy_all(mut d)
@@ -101,6 +106,7 @@ pub fn Doc.to_pdfa(mut d: Doc, move o: PdfaOptions) -> PdfaConversion fails { Er
             k.fix_fonts_all(mut d)
         }
     }
+    k.drop_transfer(mut d)
     k.fix_metadata(mut d, true)
     let data = d.save(SaveOptions {})?
     let report = check_pdfa(data, .Some(level))?

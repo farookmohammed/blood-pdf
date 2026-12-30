@@ -39,6 +39,11 @@ pub struct Font {
     priv fake_italic: bool
     /// Widths of the substitute's own glyphs, to squeeze it into the PDF's widths.
     priv substitute: bool
+    /// For composite fonts that aren't embedded: what to add to a code to get its character, when
+    /// that much is known.
+    code_shift: Option<u32> = .None
+    /// The substitute is the font itself, so glyph numbers are right.
+    own_gids: bool = false
 }
 
 /// One decoded character.
@@ -106,7 +111,7 @@ priv fn Doc.descriptor(d: Doc, m: Dict, mut f: Font) {
 }
 
 /// Recognises a font program by its content, because `/Subtype` is often wrong.
-priv fn load_program(data: Vec<u8>) -> Program {
+fn load_program(data: Vec<u8>) -> Program {
     let k = u32_at(data, 0)
     if k == 0x00010000 || k == 0x74727565 || k == 0x4F54544F || k == 0x74746366 {
         let t = try Ttf.parse(data.clone())
@@ -238,7 +243,7 @@ priv fn Doc.load_simple(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallbac
 }
 
 /// The best standard font for an unknown, unembedded one.
-priv fn guess_core(f: Font) -> str {
+fn guess_core(f: Font) -> str {
     let n = std.text.ascii_lower_str(f.name)
     let bold = (f.flags & 0x40000) != 0 || n.contains("bold") || n.contains("black") || n.contains("heavy") || n.contains("demi")
     let it = (f.flags & 64) != 0 || n.contains("italic") || n.contains("oblique")
@@ -426,7 +431,16 @@ priv fn Doc.load_type0(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallback
     }
     if d.get(df, "CIDToGIDMap") is .Stream(s) { f.cid_to_gid = d.decode(s) catch { _ => [] } }
     if !f.embedded {
-        for fb in fallbacks { if f.program is .None && (fb.name == f.name || fb.name == ordering) { f.program = load_program(fb.data) } }
+        if f.cid_unicode is .None && f.to_unicode is .None {
+            if d.get_name(m, "ToUnicode") is "Identity-H" | "Identity-V" { f.code_shift = .Some(0) }
+            else if enc_name is "Identity-H" | "Identity-V" && !m.has("ToUnicode") && windows_order(f.name) { f.code_shift = .Some(29) }
+        }
+        for fb in fallbacks {
+            if f.program is .None && (fb.name == f.name || fb.name == ordering) {
+                f.program = load_program(fb.data)
+                f.own_gids = fb.name == f.name && f.cid_unicode is .None && f.to_unicode is .None && f.program is .TrueType(_)
+            }
+        }
         if f.program is .None {
             let c = try Cff.parse(core_font_program(guess_core(f)))
             match move c {
@@ -451,6 +465,19 @@ priv fn Doc.load_type0(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallback
     let _ = enc_name
 }
 
+/// Fonts of Microsoft's whose glyphs 3 to 97 are the characters from space to `~`, in all versions.
+priv fn windows_order(n: str) -> bool {
+    for x in ["Arial", "TimesNewRoman", "CourierNew", "Verdana", "Georgia", "Tahoma", "TrebuchetMS", "ComicSansMS"] { if n.starts_with(x) { return !n.contains("Narrow") } }
+    false
+}
+
+/// The character of a code in a composite font that isn't embedded, if there's a way to know.
+fn Font.shifted(f: Font, code: u32) -> Option<str> {
+    let .Some(n) = f.code_shift else { return .None }
+    if n == 0 { return if code >= 32 { .Some(char_text(code)) } else { .None } }
+    if code >= 3 && code <= 97 { .Some(char_text(code + n)) } else { .None }
+}
+
 /// Splits a shown string into characters.
 pub fn Font.decode(f: Font, s: [u8]) -> Vec<Char> {
     let out: Vec<Char> = []
@@ -472,8 +499,12 @@ pub fn Font.decode(f: Font, s: [u8]) -> Vec<Char> {
             known = true } }
         if !known { if f.cid_unicode is .Some(u) { if u.lookup(cid, 2) is .Some(cp) { push_cp(mut text, cp)
             known = true } } }
+        if !known { if f.shifted(code) is .Some(t) {
+            text = t.clone()
+            known = true
+        } }
         let gid = f.cid_gid(cid, text)
-        if !known && !f.substitute { if f.gid_unicode.lookup(gid) is .Some(cp) { push_cp(mut text, cp)
+        if !known && (!f.substitute || f.own_gids) { if f.gid_unicode.lookup(gid) is .Some(cp) { push_cp(mut text, cp)
             known = true } }
         if !known && code >= 32 && f.to_unicode is .None { text = char_text(code) }
         let w = f.cid_widths.lookup(cid) ?? f.default_width
@@ -494,7 +525,7 @@ pub fn Font.decode(f: Font, s: [u8]) -> Vec<Char> {
 }
 
 priv fn Font.cid_gid(f: Font, cid: u32, text: str) -> u32 {
-    if f.substitute {
+    if f.substitute && !f.own_gids {
         for c in text.chars() {
             let cp: u32 = c
             if f.program is .TrueType(t) { return t.glyph_for(cp) }

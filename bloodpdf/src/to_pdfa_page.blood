@@ -191,12 +191,27 @@ priv enum Pass { Keep, TextOnly }
 
 /// The stream's content with everything PDF/A forbids taken out or replaced, or nothing if it's
 /// fine as it is. May add entries to the stream's resources.
+/// Whether there may be things such as `--5` or `1.2.3`, which readers take in different ways.
+priv fn odd_numbers(b: [u8]) -> bool {
+    let dot = false
+    for i in 1..b.len() {
+        let c = b[i]
+        if c == '-' && (b[i - 1] == '-' || b[i - 1] == '.' || is_digit(b[i - 1])) { return true }
+        if b[i - 1] == '.' { dot = true } else if !is_digit(b[i - 1]) { dot = false }
+        if c == '.' && dot { return true }
+        // A sign without a number, and an operator that runs into a comment.
+        if b[i - 1] == '-' && !(is_digit(c) || c == '.') { return true }
+        if c == '%' && !is_space(b[i - 1]) { return true }
+    }
+    false
+}
+
 priv fn Kit.fix_content(mut k: Kit, mut d: Doc, data: [u8], h: Holder, how: Pass) -> Option<Vec<u8>> {
     let v = Pdfa.new(k.level)
     let p: u64 = 0
     while p < data.len() { if v.scan_syntax(data, mut p) == "" { break } }
     let only_text = how is .TextOnly
-    let changed = only_text || v.out.len() > 0
+    let changed = only_text || v.out.len() > 0 || odd_numbers(data)
     let res = d.dict_copy(h.res)
     let outer = d.dict_copy(h.outer)
     let grown = false
@@ -211,6 +226,12 @@ priv fn Kit.fix_content(mut k: Kit, mut d: Doc, data: [u8], h: Holder, how: Pass
         if !PDFA_OPERATORS.contains(" $o ") {
             changed = true
             continue
+        }
+        for i in 0..args.len() {
+            if k.tidy(d, args[i], 0) is .Some(x) {
+                args[i] = x.clone()
+                changed = true
+            }
         }
         // Resources by name.
         let cat: str = match o {
@@ -250,12 +271,6 @@ priv fn Kit.fix_content(mut k: Kit, mut d: Doc, data: [u8], h: Holder, how: Pass
                         continue
                     }
                 }
-            }
-        }
-        for i in 0..args.len() {
-            if k.tidy(d, args[i], 0) is .Some(x) {
-                args[i] = x.clone()
-                changed = true
             }
         }
         // Layers that are off, in part 1, which has none.
@@ -417,8 +432,9 @@ fn Kit.fix_resources(mut k: Kit, mut d: Doc, u: Used) {
     for g in u.states {
         let m = d.dict_copy(g)
         let before = m.len()
-        for x in ["TR", "HTP", "HTO", "HT"] { m.remove(x) }
-        if m.has("TR2") && !d.get(m, "TR2").is_name("Default") { m.remove("TR2") }
+        // A transfer function that changes colours stays for now, so that the page becomes a picture.
+        for x in ["TR", "TR2"] { if !(k.o.rasterize && alters_colors(d, d.get(m, x))) && !(x == "TR2" && d.get(m, x).is_name("Default")) { m.remove(x) } }
+        for x in ["HTP", "HTO", "HT"] { m.remove(x) }
         let changed = m.len() != before
         if d.get(m, "RI") is .Name(n) {
             if !good_intent(n) {
@@ -449,6 +465,31 @@ fn Kit.fix_resources(mut k: Kit, mut d: Doc, u: Used) {
     for i in u.images { k.fix_image(mut d, i.0, i.1) }
 }
 
+priv fn alters_colors(d: Doc, o: Obj) -> bool {
+    match o {
+        .Null => false
+        .Name(n) => !(n is "Identity" | "Default")
+        .Arr(xs) => {
+            for x in xs { if alters_colors(d, d.resolve(x)) { return true } }
+            false
+        }
+        _ => true
+    }
+}
+
+/// Removes the transfer functions that are left, from pages that couldn't become a picture.
+fn Kit.drop_transfer(mut k: Kit, mut d: Doc) {
+    let u = k.collect(mut d)
+    for g in u.states {
+        let m = d.dict_copy(g)
+        for x in ["TR", "TR2"] {
+            if !m.has(x) || (x == "TR2" && d.get(m, x).is_name("Default")) { continue }
+            d.remove_at(g, x)
+            k.note("transfer functions were removed, because PDF/A allows none; colours that they changed look different now")
+        }
+    }
+}
+
 priv fn Kit.fix_image(mut k: Kit, mut d: Doc, id: Id, res: Id) {
     let .Stream(s0) = d.at(id) else { return }
     let s = s0.clone()
@@ -469,6 +510,8 @@ priv fn Kit.fix_image(mut k: Kit, mut d: Doc, id: Id, res: Id) {
                 if x.rule is "6.2.4.3-3" { s.dict.set("ColorSpace", name("DeviceCMYK")) } else { redo = true }
                 changed = true
             }
+            // Grey with alpha is fine by the rules, but not by every checker.
+            if w.channels == 2 { redo = true }
             if !redo && filters.len() > 1 { redo = true }
         }
     }
@@ -673,7 +716,14 @@ priv fn Kit.empty_look(mut k: Kit, mut d: Doc, id: Id) {
     let r = Rect.from_nums(d.get_nums(a, "Rect")) ?? Rect.new(0.0, 0.0, 0.0, 0.0)
     form.set("BBox", reals([0.0, 0.0, r.width(), r.height()]))
     form.set("Resources", .Dict(Dict.new()))
-    let f = d.add(.Stream(Stream { dict: form, data: [] }))
+    // Readers draw a sign of their own for a note without a look; it must stay findable.
+    let sign: Vec<u8> = []
+    if d.get_name(a, "Subtype") is "Text" | "FileAttachment" {
+        let c = d.get_nums(a, "C")
+        sign.push_str(if c.len() == 3 { "${c[0]} ${c[1]} ${c[2]} rg" } else { "1 0.9 0.3 rg" })
+        sign.push_str(" 0 0 0 RG\n${r.width() / 20.0} 0 0 ${r.height() / 20.0} 0 0 cm\n1 w 1 5 18 14 re B\n4 15 m 16 15 l 4 12 m 16 12 l 4 9 m 12 9 l S\n5 5 m 7 1 l 9 5 l B\n")
+    }
+    let f = d.add(.Stream(Stream { dict: form, data: sign }))
     let ap = Dict.new()
     if d.get_name(a, "Subtype") == "Widget" && d.field_attr(a, "FT").is_name("Btn") {
         let s = d.get_name(a, "AS")
