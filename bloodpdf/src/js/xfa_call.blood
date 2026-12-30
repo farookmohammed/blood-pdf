@@ -1,0 +1,725 @@
+/// JavaScript: the methods of the XFA form's objects. Those that PDFium leaves without an effect
+/// have none here either.
+namespace bloodpdf.js
+
+const TREE: str = " resolveNode resolveNodes "
+const NODE: str = " applyXSL assignNode clone getAttribute getElement isPropertySpecified loadXML saveFilteredXML saveXML setAttribute setElement "
+const CONTAINER: str = " getDelta getDeltas "
+const MODEL: str = " clearErrorList createNode isCompatibleNS "
+const RUNS: str = " execCalculate execInitialize execValidate "
+
+/// The methods of a kind of object, by themselves.
+fn methods_of(class: str) -> str {
+    match class {
+        "Field" => " addItem boundItem clearItems deleteItem execCalculate execEvent execInitialize execValidate getDisplayItem getItemState getSaveItem setItemState "
+        "ExclGroup" => " execCalculate execEvent execInitialize execValidate selectedMember "
+        "Subform" => " execCalculate execEvent execInitialize execValidate "
+        "Form" | "Template" => " execCalculate execInitialize execValidate formNodes recalculate remerge "
+        "Packet" => " removeAttribute "
+        "Manifest" => " evaluate "
+        "Desc" => " metadata "
+        "Delta" => " restore "
+        "InstanceManager" => " addInstance insertInstance moveInstance removeInstance setInstances "
+        "TreeList" => " append insert item namedItem remove "
+        "EventPseudoModel" => " emit reset "
+        "HostPseudoModel" => " beep documentCountInBatch documentInBatch exportData getFocus gotoURL importData messageBox openList pageDown pageUp print resetData response setFocus "
+        "LayoutPseudoModel" => " absPage absPageCount absPageCountInBatch absPageInBatch absPageSpan h page pageContent pageCount pageSpan relayout relayoutPageArea sheet sheetCount sheetCountInBatch sheetInBatch w x y "
+        "LogPseudoModel" => " message trace traceActivate traceDeactivate traceEnabled "
+        "SignaturePseudoModel" => " clear enumerate sign verify "
+        "DataWindow" => " gotoRecord isRecordGroup moveCurrentRecord record "
+        _ => ""
+    }
+}
+
+fn has_method(class: str, name: str) -> bool {
+    let w = " $name "
+    if methods_of(class).contains(w) { return true }
+    if class is "Object" | "Boolean" | "Delta" | "TreeList" | "DataWindow" || class.ends_with("PseudoModel") { return false }
+    if TREE.contains(w) || NODE.contains(w) { return true }
+    if class is "Container" | "Field" | "Subform" | "Draw" && CONTAINER.contains(w) { return true }
+    class is "Model" | "Form" | "Template" | "Xfa" && MODEL.contains(w)
+}
+
+/// One function object for each name; the object it's called on decides what it does.
+fn Js.xfa_method(mut j: Js, name: str) -> Val {
+    if j.host.x.methods.get_view(name) is .Some(o) { return .Obj(o.to_owned()) }
+    let n = j.str(name)
+    let f = j.native_fn(.XfaCall, [n])
+    if f is .Obj(o) { let _ = j.host.x.methods.insert(name.clone(), o) }
+    f
+}
+
+/// Fails with one of PDFium's messages, with the method's name.
+fn Js.xfa_fail(mut j: Js, m: str) -> Stop { j.oops(m) }
+
+// js internal/1
+fn xfa_call(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let name = j.to_text(j.kept(0))?
+    let what: u8 = 0
+    let id: u32 = 0
+    if t is .Obj(o) { if j.objs[o.to_u64()].kind is .Host { what: w, id: i } { if w is 200 | 201 {
+        what = w
+        id = i
+    } } }
+    let r: std.Result<Val, Stop> = .Err(.Throw)
+    if what == 0 { r = .Err(j.xfa_fail("no Holder() present.")) } else {
+        let class: str = if what == XFA_LIST { "TreeList" } else { j.host.x.dom.kind(id).class.clone() }
+        if !has_method(class, name) { r = .Err(j.xfa_fail("Object is of the wrong type.")) } else {
+            r = match class {
+                "TreeList" => try j.xfa_on_list(id, name, a)
+                "EventPseudoModel" => try j.xfa_on_event(name)
+                "HostPseudoModel" => try j.xfa_on_host(name, a)
+                "LayoutPseudoModel" => try j.xfa_on_layout(name, a)
+                "LogPseudoModel" | "DataWindow" => .Ok(.Undef)
+                "SignaturePseudoModel" => try j.xfa_on_signature(name, a)
+                "InstanceManager" => if methods_of(class).contains(" $name ") { try j.xfa_on_manager(id, name, a) } else { try j.xfa_on_node(id, class, name, a) }
+                _ => try j.xfa_on_node(id, class, name, a)
+            }
+        }
+    }
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            if j.host.raw && e is .Throw {
+                j.host.raw = false
+                let m = j.exc
+                let s = j.to_text(m)?
+                j.exc = j.str("XFAObject.$name: $s")
+            }
+            fail e
+        }
+    }
+}
+
+/// Between `least` and `most` arguments.
+fn Js.xfa_count_args(mut j: Js, a: Args, least: u64, most: u64) fails { Stop } { if a.n < least || a.n > most { fail j.xfa_fail(PARAMS) } }
+
+fn Js.xfa_on_node(mut j: Js, n: u32, class: str, name: str, a: Args) -> Val fails { Stop } {
+    if methods_of(class).contains(" $name ") || RUNS.contains(" $name ") {
+        if class == "Field" { return j.xfa_on_field(n, name, a)? }
+        if class is "Subform" | "ExclGroup" | "Form" { return j.xfa_on_group(n, class, name, a)? }
+        if class == "Template" {
+            match name {
+                "formNodes" | "recalculate" => {
+                    j.xfa_count_args(a, 1, 1)?
+                    return .Bool(true)
+                }
+                "remerge" => {
+                    j.xfa_count_args(a, 0, 0)?
+                    j.xfa_remerge()?
+                    return .Undef
+                }
+                _ => {
+                    j.xfa_count_args(a, 0, 0)?
+                    return .Bool(false)
+                }
+            }
+        }
+        match name {
+            "removeAttribute" => {
+                j.xfa_count_args(a, 1, 1)?
+                j.host.x.dom.drop_attr(n, j.to_text(j.arg(a, 0))?)
+                return .Null
+            }
+            "evaluate" => {
+                j.xfa_count_args(a, 0, 0)?
+                return .Bool(false)
+            }
+            "metadata" => {
+                j.xfa_count_args(a, 0, 1)?
+                return j.str("")
+            }
+            _ => {}
+        }
+    }
+    match name {
+        "resolveNode" => {
+            j.xfa_count_args(a, 1, 1)?
+            let h = j.xfa_resolve(j.xfa_from(n), j.to_text(j.arg(a, 0))?, bloodpdf.xfa.EVERYWHERE)?
+            if h.nodes.len() == 0 { return .Null }
+            if h.attr == "" { return j.xfa_obj(h.nodes[0])? }
+            let v = j.xfa_get(h.nodes[0], h.attr)?
+            if v is .Obj(_) { v } else { .Null }
+        }
+        "resolveNodes" => {
+            j.xfa_count_args(a, 1, 1)?
+            let h = j.xfa_resolve(j.xfa_from(n), j.to_text(j.arg(a, 0))?, bloodpdf.xfa.EVERYWHERE)?
+            let l: Vec<u32> = []
+            if h.attr == "" { l = h.nodes.clone() } else { for x in h.nodes {
+                let m = j.xfa_node(j.xfa_get(x, h.attr)?)
+                if m != NIL { l.push(m) }
+            } }
+            j.xfa_list(NIL, l)
+        }
+        "applyXSL" => {
+            j.xfa_count_args(a, 1, 1)?
+            .Undef
+        }
+        "assignNode" => {
+            j.xfa_count_args(a, 1, 3)?
+            .Undef
+        }
+        "clone" => {
+            j.xfa_count_args(a, 1, 1)?
+            let p = j.host.x.dom.nodes[n.to_u64()].packet.clone()
+            let c = NIL
+            if j.truthy(j.arg(a, 0)) { c = j.host.x.dom.double(n, p) } else {
+                let kids = std.mem.replace(mut j.host.x.dom.nodes[n.to_u64()].kids, [])
+                c = j.host.x.dom.double(n, p)
+                j.host.x.dom.nodes[n.to_u64()].kids = kids
+            }
+            j.xfa_obj(c)?
+        }
+        "getAttribute" => {
+            j.xfa_count_args(a, 1, 1)?
+            j.str(j.host.x.dom.attr(n, j.to_text(j.arg(a, 0))?))
+        }
+        "getElement" => {
+            j.xfa_count_args(a, 1, 2)?
+            let tag = j.to_text(j.arg(a, 0))?
+            let i = if a.n > 1 { j.to_i32(j.arg(a, 1))? } else { 0 }
+            if i < 0 { return .Null }
+            j.xfa_obj(j.host.x.dom.want(n, tag, i.to_u64()) ?? NIL)?
+        }
+        "isPropertySpecified" => {
+            j.xfa_count_args(a, 1, 3)?
+            let tag = j.to_text(j.arg(a, 0))?
+            if j.host.x.dom.own_attr(n, tag) is .Some(_) { return .Bool(true) }
+            if !j.host.x.dom.schema.by_name.contains(tag) { return .Bool(false) }
+            let up = a.n < 2 || j.truthy(j.arg(a, 1))
+            let i = if a.n > 2 { std.num.max(j.to_i32(j.arg(a, 2))?, 0).to_u64() } else { 0 }
+            if j.host.x.dom.want(n, tag, i) is .Some(_) { return .Bool(true) }
+            let p = j.host.x.dom.up(n)
+            if !up || p == NIL { return .Bool(false) }
+            .Bool(j.host.x.dom.own_attr(p, tag) is .Some(_) || j.host.x.dom.want(p, tag, i) is .Some(_))
+        }
+        "loadXML" => {
+            j.xfa_count_args(a, 1, 3)?
+            let s = j.to_text(j.arg(a, 0))?
+            if s == "" { return .Undef }
+            let inside = a.n < 2 || j.truthy(j.arg(a, 1))
+            let over = a.n > 2 && j.truthy(j.arg(a, 2))
+            j.host.x.dom.load_into(n, s, inside, over)
+            j.host.x.stale = true
+            let o = j.host.x.dom.owner(n)
+            if o != NIL && j.host.x.dom.nodes[n.to_u64()].packet is .Form { if o != n { j.xfa_write(o, j.host.x.dom.content(o) ?? "") } }
+            .Undef
+        }
+        "saveXML" => {
+            j.xfa_count_args(a, 0, 1)?
+            if a.n == 1 { if j.to_text(j.arg(a, 0))? != "pretty" { fail j.xfa_fail(BAD_VALUE) } }
+            let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            let p = j.host.x.dom.nodes[n.to_u64()].packet.clone()
+            match p {
+                .Form => bloodpdf.xfa.write_markup(mut out, j.host.x.dom.form_markup(n))
+                .Data => bloodpdf.xfa.write_markup(mut out, j.host.x.dom.data_markup(n))
+                _ => return j.str("")
+            }
+            j.str(out)
+        }
+        "setAttribute" => {
+            j.xfa_count_args(a, 2, 2)?
+            let v = j.to_text(j.arg(a, 0))?
+            j.xfa_set_attr(n, j.to_text(j.arg(a, 1))?, v)
+            if class == "Packet" { .Null } else { .Undef }
+        }
+        "setElement" => {
+            j.xfa_count_args(a, 1, 2)?
+            .Undef
+        }
+        "getDeltas" => j.xfa_list(NIL, [])
+        "createNode" => {
+            j.xfa_count_args(a, 1, 3)?
+            let tag = j.to_text(j.arg(a, 0))?
+            let named: str = if a.n > 1 { j.to_text(j.arg(a, 1))? } else { "" }
+            if !j.host.x.dom.schema.by_name.contains(tag) { return .Null }
+            let c = j.host.x.dom.add(j.host.x.dom.nodes[n.to_u64()].packet.clone(), tag)
+            if named != "" { j.host.x.dom.set_attr(c, "name", named) }
+            j.xfa_obj(c)?
+        }
+        "isCompatibleNS" => {
+            if a.n < 1 { fail j.xfa_fail(PARAMS) }
+            .Bool(j.host.x.dom.space_of(n) == j.to_text(j.arg(a, 0))?)
+        }
+        _ => .Undef
+    }
+}
+
+/// `xfa.resolveNode` starts at the script's own element.
+fn Js.xfa_from(j: Js, n: u32) -> u32 { if n == j.host.x.dom.root && j.host.x.this != NIL { j.host.x.this } else { n } }
+
+fn Js.xfa_on_field(mut j: Js, n: u32, name: str, a: Args) -> Val fails { Stop } {
+    match name {
+        "clearItems" => {
+            let _ = j.host.x.dom.drop_item(n, -1)
+            j.host.x.stale = true
+            .Undef
+        }
+        "addItem" => {
+            j.xfa_count_args(a, 1, 2)?
+            let l = j.to_text(j.arg(a, 0))?
+            let v: str = if a.n > 1 { j.to_text(j.arg(a, 1))? } else { "" }
+            j.host.x.dom.add_item(n, l, v)
+            j.host.x.stale = true
+            .Undef
+        }
+        "boundItem" => {
+            j.xfa_count_args(a, 1, 1)?
+            j.str(j.host.x.dom.value_of(n, j.to_text(j.arg(a, 0))?))
+        }
+        "deleteItem" => {
+            j.xfa_count_args(a, 1, 1)?
+            let i = j.to_i32(j.arg(a, 0))?
+            let _ = j.host.x.dom.drop_item(n, i.to_i64())
+            j.host.x.stale = true
+            .Bool(j.host.x.dom.children(n, "items").len() > 0)
+        }
+        "execCalculate" | "execInitialize" => {
+            j.xfa_count_args(a, 0, 0)?
+            let _ = j.xfa_deep(n, if name == "execCalculate" { "calculate" } else { "initialize" }, false, false)?
+            .Undef
+        }
+        "execValidate" => {
+            j.xfa_count_args(a, 0, 0)?
+            .Bool(!(j.xfa_deep(n, "validate", false, false)? is .Bad))
+        }
+        "execEvent" => {
+            j.xfa_count_args(a, 1, 1)?
+            let e = j.to_text(j.arg(a, 0))?
+            let r = j.xfa_named_event(n, e)?
+            if e == "validate" { .Bool(!(r is .Bad)) } else { .Undef }
+        }
+        "getDisplayItem" | "getSaveItem" => {
+            j.xfa_count_args(a, 1, 1)?
+            let i = j.to_i32(j.arg(a, 0))?
+            let l = j.host.x.dom.choices(n, name == "getSaveItem")
+            if i < 0 || i.to_u64() >= l.len() { return .Null }
+            j.str(l[i.to_u64()])
+        }
+        "getItemState" => {
+            j.xfa_count_args(a, 1, 1)?
+            let i = j.to_i32(j.arg(a, 0))?
+            .Bool(i >= 0 && j.host.x.dom.picked(n).contains(i.to_u64()))
+        }
+        _ => {
+            j.xfa_count_args(a, 2, 2)?
+            let i = j.to_i32(j.arg(a, 0))?
+            let on = j.to_i32(j.arg(a, 1))? != 0
+            if i >= 0 {
+                j.host.x.dom.pick_item(n, i.to_u64(), on)
+                j.xfa_changed(n)
+            }
+            .Undef
+        }
+    }
+}
+
+fn Js.xfa_on_group(mut j: Js, n: u32, class: str, name: str, a: Args) -> Val fails { Stop } {
+    match name {
+        "execCalculate" | "execInitialize" => {
+            j.xfa_count_args(a, 0, 0)?
+            let _ = j.xfa_deep(n, if name == "execCalculate" { "calculate" } else { "initialize" }, false, true)?
+            .Undef
+        }
+        "execValidate" => {
+            j.xfa_count_args(a, 0, 0)?
+            .Bool(!(j.xfa_deep(n, "validate", false, true)? is .Bad))
+        }
+        "execEvent" => {
+            j.xfa_count_args(a, 1, 1)?
+            let _ = j.xfa_named_event(n, j.to_text(j.arg(a, 0))?)?
+            .Undef
+        }
+        "selectedMember" => {
+            j.xfa_count_args(a, 0, 0)?
+            j.xfa_obj(j.host.x.dom.chosen_member(n) ?? NIL)?
+        }
+        "formNodes" => {
+            j.xfa_count_args(a, 1, 1)?
+            let d = j.xfa_node(j.arg(a, 0))
+            if d == NIL { fail j.xfa_fail(BAD_VALUE) }
+            j.xfa_list(NIL, [])
+        }
+        "remerge" => {
+            j.xfa_count_args(a, 0, 0)?
+            j.xfa_remerge()?
+            .Undef
+        }
+        _ => {
+            if j.host.x.ev is .Some(e) { if e.kind is "calculate" | "initCalculate" { return .Undef } }
+            j.xfa_count_args(a, 1, 1)?
+            if j.to_i32(j.arg(a, 0))? != 0 { return .Undef }
+            let _ = j.xfa_deep(n, "calculate", false, true)?
+            let _ = j.xfa_deep(n, "validate", false, true)?
+            let _ = j.xfa_deep(n, "ready", true, true)?
+            .Undef
+        }
+    }
+}
+
+fn Js.xfa_on_list(mut j: Js, id: u32, name: str, a: Args) -> Val fails { Stop } {
+    let at = id.to_u64()
+    let of = j.host.x.lists[at].of
+    let now = j.host.x.listed(id)
+    match name {
+        "item" => {
+            j.xfa_count_args(a, 1, 1)?
+            let i = j.to_i32(j.arg(a, 0))?
+            if i < 0 || i.to_u64() >= now.len() { fail j.xfa_fail(BAD_INPUT) }
+            j.xfa_obj(now[i.to_u64()])?
+        }
+        "namedItem" => {
+            j.xfa_count_args(a, 1, 1)?
+            let s = j.to_text(j.arg(a, 0))?
+            for n in now { if j.host.x.dom.name(n) == s { return j.xfa_obj(n)? } }
+            .Undef
+        }
+        "append" | "insert" => {
+            let two = name == "insert"
+            j.xfa_count_args(a, if two { 2 } else { 1 }, if two { 2 } else { 1 })?
+            let n = j.xfa_node(j.arg(a, 0))
+            if n == NIL { fail j.xfa_fail(BAD_VALUE) }
+            let before = if two { j.xfa_node(j.arg(a, 1)) } else { NIL }
+            let place = now.len()
+            if before != NIL {
+                for i in 0..now.len() { if now[i] == before { place = i } }
+                if place == now.len() { fail j.xfa_fail(BAD_VALUE) }
+            }
+            if of != NIL {
+                if j.host.x.dom.holds(n, of) { fail j.xfa_fail(if two { BAD_VALUE } else { "Operation would create a cycle." }) }
+                j.host.x.dom.detach(n)
+                if before != NIL { place = j.host.x.dom.place(before) }
+                j.host.x.dom.insert_at(of, n, place)
+                j.host.x.stale = true
+            } else { let _ = try j.host.x.lists[at].items.insert(place, n) }
+            .Undef
+        }
+        _ => {
+            j.xfa_count_args(a, 1, 1)?
+            let n = j.xfa_node(j.arg(a, 0))
+            if n == NIL { fail j.xfa_fail(BAD_VALUE) }
+            if of != NIL {
+                if j.host.x.dom.up(n) == of { j.host.x.dom.detach(n) }
+                j.host.x.stale = true
+            } else {
+                let kept: Vec<u32> = []
+                for x in now { if x != n { kept.push(x) } }
+                j.host.x.lists[at].items = kept
+            }
+            .Undef
+        }
+    }
+}
+
+const TOO_MANY: str = "Too many occurrences."
+
+fn Js.xfa_on_manager(mut j: Js, m: u32, name: str, a: Args) -> Val fails { Stop } {
+    let now = j.host.x.dom.instances(m).len().to_i64()
+    let least = j.host.x.dom.occurs(m).0
+    let most = j.host.x.dom.occurs(m).1
+    match name {
+        "setInstances" => {
+            j.xfa_count_args(a, 1, 1)?
+            j.xfa_count(m, j.to_i32(j.arg(a, 0))?)?
+            .Undef
+        }
+        "moveInstance" => {
+            j.xfa_count_args(a, 2, 2)?
+            j.xfa_move(m, j.to_i32(j.arg(a, 0))?, j.to_i32(j.arg(a, 1))?)?
+            .Undef
+        }
+        "removeInstance" => {
+            j.xfa_count_args(a, 1, 1)?
+            let i = j.to_i32(j.arg(a, 0))?.to_i64()
+            if i < 0 || i >= now { fail j.xfa_fail(BAD_INPUT) }
+            if now - 1 < least { fail j.xfa_fail(TOO_MANY) }
+            j.xfa_drop(m, i.to_u64())
+            for k in i.to_u64()..(now - 1).to_u64() { j.xfa_moved(m, k) }
+            .Undef
+        }
+        "addInstance" => {
+            j.xfa_count_args(a, 0, 1)?
+            let merge = a.n == 0 || j.truthy(j.arg(a, 0))
+            if most >= 0 && now >= most { fail j.xfa_fail(TOO_MANY) }
+            j.xfa_obj(j.xfa_grow(m, now.to_u64(), merge)?)?
+        }
+        _ => {
+            j.xfa_count_args(a, 1, 2)?
+            let i = j.to_i32(j.arg(a, 0))?.to_i64()
+            let merge = a.n > 1 && j.truthy(j.arg(a, 1))
+            if i < 0 || i > now || (most >= 0 && now >= most) { fail j.xfa_fail(BAD_INPUT) }
+            j.xfa_obj(j.xfa_grow(m, i.to_u64(), merge)?)?
+        }
+    }
+}
+
+fn Js.xfa_grow(mut j: Js, m: u32, at: u64, merge: bool) -> u32 fails { Stop } {
+    if j.host.x.dom.nodes.len() > 2_000_000 { fail j.halt("the form grew too large") }
+    let n = j.host.x.dom.add_instance(m, at, merge) ?? return NIL
+    j.host.x.stale = true
+    j.xfa_bind_items(n)?
+    let _ = j.xfa_deep(n, "initialize", false, true)?
+    let _ = j.xfa_deep(n, "indexChange", false, true)?
+    j.host.x.added.push(n)
+    n
+}
+
+fn Js.xfa_drop(mut j: Js, m: u32, i: u64) {
+    let l = j.host.x.dom.instances(m)
+    if i >= l.len() { return }
+    j.host.x.dom.remove_instance(l[i])
+    j.host.x.stale = true
+}
+
+fn Js.xfa_moved(mut j: Js, m: u32, i: u64) {
+    let l = j.host.x.dom.instances(m)
+    if i < l.len() { if j.host.x.dom.is(l[i], "subform") && !j.host.x.moved.contains(l[i]) { j.host.x.moved.push(l[i]) } }
+}
+
+fn Js.xfa_move(mut j: Js, m: u32, from: i32, to: i32) fails { Stop } {
+    let n = j.host.x.dom.instances(m).len().to_i64().to_i32()
+    if from > n || to > n - 1 || (from == n && to >= 0) { fail j.error(P_Error, "Index value is out of bounds.") }
+    if from < 0 || to < 0 || from == to { return }
+    j.host.x.dom.move_instance(m, from.to_u64(), to.to_u64())
+    j.host.x.stale = true
+    j.xfa_moved(m, to.to_u64())
+    j.xfa_moved(m, from.to_u64())
+}
+
+/// Makes there be so many instances.
+fn Js.xfa_count(mut j: Js, m: u32, want: i32) fails { Stop } {
+    let least = j.host.x.dom.occurs(m).0
+    let most = j.host.x.dom.occurs(m).1
+    let bad: str = if want.to_i64() < least { "min" } else if most >= 0 && want.to_i64() > most { "max" } else { "" }
+    if bad != "" { fail j.error(P_Error, "The element [$bad] has violated its allowable number of occurrences.") }
+    let n = j.host.x.dom.instances(m).len()
+    let w = want.to_u64()
+    while n > w {
+        n -= 1
+        j.xfa_drop(m, n)
+    }
+    while n < w {
+        if j.xfa_grow(m, n, true)? == NIL { return }
+        n += 1
+    }
+}
+
+fn Js.xfa_on_event(mut j: Js, name: str) -> Val fails { Stop } {
+    if name == "reset" {
+        if j.host.x.ev is .Some(_) { j.host.x.ev = .Some(FormEvent.new("")) }
+        return .Undef
+    }
+    let .Some(e) = j.host.x.ev.clone() else { return .Undef }
+    let t = j.host.x.target
+    if t != NIL && e.kind != "" { let _ = j.xfa_event(t, move e)? }
+    .Undef
+}
+
+fn Js.xfa_on_signature(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    match name {
+        "verify" => {
+            j.xfa_count_args(a, 1, 4)?
+            .Num(0.0)
+        }
+        "sign" => {
+            j.xfa_count_args(a, 3, 7)?
+            .Bool(false)
+        }
+        "enumerate" => {
+            j.xfa_count_args(a, 0, 0)?
+            .Undef
+        }
+        _ => {
+            j.xfa_count_args(a, 1, 2)?
+            .Bool(false)
+        }
+    }
+}
+
+/// The element an argument means: an object, or an expression.
+fn Js.xfa_meant(mut j: Js, v: Val) -> u32 fails { Stop } {
+    if v is .Str(_) {
+        let this = j.host.x.this
+        if this == NIL { return NIL }
+        let h = j.xfa_resolve(this, j.to_text(v)?, bloodpdf.xfa.Reach { kids: true, props: false, attrs: false, up: true, beside: true })?
+        return if h.nodes.len() > 0 && h.attr == "" { h.nodes[0] } else { NIL }
+    }
+    j.xfa_node(v)
+}
+
+fn Js.xfa_on_host(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    match name {
+        "beep" => {
+            j.xfa_count_args(a, 0, 1)?
+            j.host.log.push(.Beep(if a.n > 0 { j.to_i32(j.arg(a, 0))? } else { 4 }))
+            .Undef
+        }
+        "documentCountInBatch" | "documentInBatch" => .Num(0.0)
+        "exportData" => {
+            j.xfa_count_args(a, 1, 2)?
+            let xdp = a.n < 2 || j.truthy(j.arg(a, 1))
+            let path = j.to_text(j.arg(a, 0))?
+            let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            if xdp { out.push(j.host.x.dom.xdp_text()) } else { bloodpdf.xfa.write_markup(mut out, j.host.x.dom.data_markup(cp(j.host.x.dom.data))) }
+            let b: [u8] = out
+            j.host.log.push(.Export { path, data: b.to_vec() })
+            .Undef
+        }
+        "getFocus" => if j.host.x.focus == NIL { .Undef } else { j.xfa_obj(cp(j.host.x.focus))? }
+        "setFocus" => {
+            j.xfa_count_args(a, 1, 1)?
+            let v = j.arg(a, 0)
+            let n = j.xfa_meant(v)?
+            if v is .Str(_) && n == NIL { return .Undef }
+            j.xfa_focus(n)?
+            .Undef
+        }
+        "gotoURL" => {
+            j.xfa_count_args(a, 1, 1)?
+            j.host.log.push(.OpenUri(j.to_text(j.arg(a, 0))?))
+            .Undef
+        }
+        "importData" => {
+            j.xfa_count_args(a, 1, 1)?
+            .Undef
+        }
+        "messageBox" => {
+            j.xfa_count_args(a, 1, 4)?
+            let text = j.to_text(j.arg(a, 0))?
+            let title: str = if a.n > 1 { j.to_text(j.arg(a, 1))? } else { "" }
+            let icon = if a.n > 2 { j.to_i32(j.arg(a, 2))? } else { 0 }
+            let kind = if a.n > 3 { j.to_i32(j.arg(a, 3))? } else { 0 }
+            if icon < 0 || icon > 3 { icon = 0 }
+            if kind < 0 || kind > 3 { kind = 0 }
+            j.host.log.push(.Alert { text, title, icon, kind })
+            .Num(j.host.button.to_f64())
+        }
+        "openList" => {
+            j.xfa_count_args(a, 1, 1)?
+            let n = j.xfa_meant(j.arg(a, 0))?
+            if n != NIL && j.host.x.dom.is(n, "field") { if j.host.x.dom.widget(n) == "choiceList" { j.xfa_focus(n)? } }
+            .Undef
+        }
+        "pageUp" => {
+            if j.host.x.page > 1 { j.xfa_turn_to(j.host.x.page - 1) }
+            .Undef
+        }
+        "pageDown" => {
+            let n = j.host.x.laid.pages.len().to_i64().to_i32()
+            let at = j.host.x.page
+            if n > 0 && at != n { j.xfa_turn_to(if at >= n { n - 1 } else { at + 1 }) }
+            .Undef
+        }
+        "print" => {
+            j.xfa_count_args(a, 8, 8)?
+            let b: Vec<bool> = []
+            for i in 0..8 { b.push(j.truthy(j.arg(a, i))) }
+            let first = j.to_i32(j.arg(a, 1))?
+            let last = j.to_i32(j.arg(a, 2))?
+            j.host.log.push(.Print { ui: b[0], first, last, silent: b[3], shrink: b[4], image: b[5], reverse: b[6], notes: b[7] })
+            .Undef
+        }
+        "resetData" => {
+            j.xfa_count_args(a, 0, 1)?
+            let s: str = if a.n > 0 { j.to_text(j.arg(a, 0))? } else { "" }
+            let some = false
+            for w in s.split(",") {
+                let e = bloodpdf.xfa.trimmed(w)
+                if e == "" { continue }
+                let v = j.str(e)
+                let n = j.xfa_meant(v)?
+                if n == NIL { continue }
+                some = true
+                j.xfa_reset(n)
+            }
+            if !some { j.xfa_reset(NIL) }
+            .Undef
+        }
+        _ => {
+            j.xfa_count_args(a, 1, 4)?
+            let question = j.to_text(j.arg(a, 0))?
+            let title: str = if a.n > 1 { j.to_text(j.arg(a, 1))? } else { "" }
+            let value: str = if a.n > 2 { j.to_text(j.arg(a, 2))? } else { "" }
+            let password = a.n > 3 && j.to_i32(j.arg(a, 3))? != 0
+            j.host.log.push(.Ask { question, title, value, label: "", password })
+            let reply: str = ""
+            if j.host.answers.len() > 0 { reply = j.host.answers.remove(0) ?? "" }
+            j.str(reply)
+        }
+    }
+}
+
+/// Puts a field, or all below an element, back to its first value.
+fn Js.xfa_reset(mut j: Js, n: u32) {
+    let from = if n == NIL { j.host.x.dom.form } else { n }
+    for c in j.host.x.dom.all(from) {
+        if !(j.host.x.dom.is(c, "field") || j.host.x.dom.is(c, "exclGroup")) { continue }
+        let p = j.host.x.dom.up(c)
+        if c != from && p != NIL && j.host.x.dom.is(p, "exclGroup") { continue }
+        j.host.x.dom.reset(c)
+        j.host.x.stale = true
+        j.xfa_changed(c)
+        if j.host.x.dom.child(c, "validate") is .Some(_) { let _ = j.host.x.fresh.insert(c) }
+    }
+}
+
+fn Js.xfa_on_layout(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    match name {
+        "h" | "w" | "x" | "y" => {
+            j.xfa_count_args(a, 1, 3)?
+            let n = j.xfa_node(j.arg(a, 0))
+            if n == NIL { return .Undef }
+            let unit: str = if a.n > 1 { j.to_text(j.arg(a, 1))? } else { "" }
+            if unit == "" { unit = "pt" }
+            let i = if a.n > 2 { j.to_i32(j.arg(a, 2))? } else { 0 }
+            let b = j.host.x.laid.boxes_of(n)
+            if b.len() == 0 { return .Undef }
+            if i >= 0 && i.to_u64() >= b.len() { return .Num(0.0) }
+            let r = j.host.x.laid.boxes[b[std.num.max(i, 0).to_u64()].to_u64()].clone()
+            if !(unit is "pt" | "mm" | "cm" | "in" | "mp" | "pc") { fail j.xfa_fail(BAD_VALUE) }
+            let v = match name { "h" => r.h, "w" => r.w, "x" => r.x, _ => r.y }
+            .Num(f32_of((v / bloodpdf.xfa.unit_size(unit) * 1000.0).round() / 1000.0))
+        }
+        "absPageCount" | "sheetCount" => .Num(j.host.x.laid.pages.len().to_f64())
+        "pageCount" => {
+            let n: u64 = 0
+            for p in j.host.x.laid.pages { if p.node == NIL || j.host.x.dom.attr(p.node, "numbered") != "0" { n += 1 } }
+            .Num(n.to_f64())
+        }
+        "absPageCountInBatch" | "sheetCountInBatch" => .Num(0.0)
+        "absPageInBatch" | "sheetInBatch" => {
+            j.xfa_count_args(a, 1, 1)?
+            .Num(0.0)
+        }
+        "pageSpan" | "absPageSpan" => {
+            j.xfa_count_args(a, 1, 1)?
+            let n = j.xfa_node(j.arg(a, 0))
+            if n == NIL { return .Undef }
+            let b = j.host.x.laid.boxes_of(n)
+            if b.len() == 0 { return .Num(-1.0) }
+            let x = j.host.x.laid.boxes
+            .Num((x[b[b.len() - 1].to_u64()].page - x[b[0].to_u64()].page + 1).to_f64())
+        }
+        "page" | "absPage" | "sheet" => {
+            j.xfa_count_args(a, 1, 1)?
+            let n = j.xfa_node(j.arg(a, 0))
+            if n == NIL { return .Num(0.0) }
+            let b = j.host.x.laid.boxes_of(n)
+            if b.len() == 0 { return .Num(-1.0) }
+            .Num(j.host.x.laid.boxes[b[0].to_u64()].page.to_f64() + (if name == "page" { 1.0 } else { 0.0 }))
+        }
+        "pageContent" => {
+            j.xfa_count_args(a, 1, 3)?
+            let page = j.to_i32(j.arg(a, 0))?
+            let kind: str = if a.n > 1 { j.to_text(j.arg(a, 1))? } else { "" }
+            let master = a.n > 2 && j.truthy(j.arg(a, 2))
+            let l: Vec<u32> = if page < 0 { [] } else { j.host.x.laid.content(j.host.x.dom, page.to_u64(), kind, master) }
+            j.xfa_list(NIL, l)
+        }
+        "relayout" => {
+            j.host.x.stale = true
+            .Undef
+        }
+        _ => .Undef
+    }
+}

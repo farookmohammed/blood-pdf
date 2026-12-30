@@ -46,6 +46,33 @@ pub struct Dom {
     pub parts: Map<str, u32>
     /// Where the packets came from: names and markup of what isn't understood.
     pub head: Markup
+    /// Counts changes to the tree and to names, so that what was looked up can be kept a while.
+    pub stamp: u64 = 0
+}
+
+/// A form that isn't there.
+pub fn Dom.none() -> Dom {
+    Dom {
+        schema: Schema { kinds: [], by_name: Map.new(), words: Set.new() }, nodes: [], root: NIL, template: NIL, form: NIL, datasets: NIL, data: NIL, config: NIL, locales: NIL
+        parts: Map.new(), head: Markup { name: "", attrs: [], kids: [], text: "" }
+    }
+}
+
+/// The schema version the template is written for, times 100: 330 for 3.3.
+pub fn Dom.version(d: Dom) -> i64 {
+    if d.template == NIL { return 0 }
+    let s = d.nodes[d.template.to_u64()].ns
+    let at = std.text.find(s, "xfa-template/") ?? return 330
+    let b: [u8] = s
+    let (v, _) = number_at(b, at + 13)
+    (v * 100.0 + 0.5).floor().to_i64()
+}
+
+/// The element of the form or drawing that a piece of content belongs to.
+pub fn Dom.owner(d: Dom, n: u32) -> u32 {
+    let at = n
+    while at != NIL && !d.is_container(at) { at = d.up(at) }
+    at
 }
 
 pub fn Dom.kind(d: Dom, n: u32) -> view Kind { d.schema.kinds[d.nodes[n.to_u64()].kind.to_u64()] }
@@ -77,6 +104,7 @@ pub fn Dom.insert_at(mut d: Dom, p: u32, c: u32, at: u64) {
     let n = std.num.min(at, d.nodes[p.to_u64()].kids.len())
     let _ = try d.nodes[p.to_u64()].kids.insert(n, c)
     d.nodes[c.to_u64()].up = p
+    d.stamp += 1
 }
 
 pub fn Dom.place(d: Dom, c: u32) -> u64 {
@@ -92,6 +120,7 @@ pub fn Dom.detach(mut d: Dom, c: u32) {
     let i = d.place(c)
     if i < d.nodes[p.to_u64()].kids.len() && d.nodes[p.to_u64()].kids[i] == c { let _ = try d.nodes[p.to_u64()].kids.remove(i) }
     d.nodes[c.to_u64()].up = NIL
+    d.stamp += 1
 }
 
 /// Whether `a` is `b` or above it.
@@ -122,6 +151,7 @@ pub fn Dom.set_attr(mut d: Dom, n: u32, key: str, v: str) {
     let i = n.to_u64()
     if key == "name" {
         d.nodes[i].name = v.clone()
+        d.stamp += 1
         return
     }
     for k in 0..d.nodes[i].attrs.len() { if d.nodes[i].attrs[k].0 == key {

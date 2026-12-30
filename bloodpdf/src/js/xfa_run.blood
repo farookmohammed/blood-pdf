@@ -1,0 +1,494 @@
+/// JavaScript: when the scripts of an XFA form run. The order is PDFium's: the form is joined with
+/// its data, elements are initialized from the innermost out, calculated and validated, then the
+/// pages are laid out, and scripts that wait for that follow.
+namespace bloodpdf.js
+
+/// How running an event went; the later ones count for more.
+@derive(Copy, Eq)
+priv enum Ran { Nothing, Fine, Bad, Off }
+
+fn Ran.with(a: Ran, b: Ran) -> Ran {
+    if a is .Bad || b is .Bad { return .Bad }
+    if b is .Nothing { a } else { b }
+}
+
+fn is_js_type(s: str) -> bool { std.text.lower(s).contains("javascript") }
+
+/// Joins the form and the data and runs what comes before and after the first layout.
+pub fn Js.open_xfa(mut j: Js) fails { Stop } {
+    if !j.host.x.on { return }
+    j.host.x.stage = 1
+    j.host.x.dom.merge()
+    let f = j.host.x.dom.form
+    j.host.x.locked += 1
+    let r = try j.xfa_first(f)
+    j.host.x.locked -= 1
+    r?
+    j.xfa_lay_out()
+    j.host.x.locked += 1
+    let q = try j.xfa_second(f)
+    j.host.x.locked -= 1
+    j.host.x.stage = 2
+    j.host.x.to_calculate = []
+    q?
+}
+
+fn Js.xfa_first(mut j: Js, f: u32) fails { Stop } {
+    j.xfa_bind_items(f)?
+    let _ = j.xfa_deep(f, "initialize", false, true)?
+    let _ = j.xfa_deep(f, "indexChange", false, true)?
+    j.xfa_ready(f)?
+}
+
+/// What an element goes through when it's new: calculation, validation, and word that it's ready.
+fn Js.xfa_ready(mut j: Js, n: u32) fails { Stop } {
+    if j.host.x.calculates { let _ = j.xfa_deep(n, "initCalculate", false, true)? }
+    if j.host.x.validates {
+        let _ = j.xfa_deep(n, "validate", false, true)?
+        j.host.x.to_validate = []
+    }
+    let _ = j.xfa_deep(n, "ready", true, true)?
+}
+
+fn Js.xfa_second(mut j: Js, f: u32) fails { Stop } {
+    let s = j.host.x.dom.child(f, "subform") ?? return
+    let p = j.host.x.dom.child(s, "pageSet") ?? return
+    j.xfa_settle()?
+    let _ = j.xfa_deep(p, "initialize", false, true)?
+    let _ = j.xfa_deep(p, "indexChange", false, true)?
+    j.xfa_ready(p)?
+    let _ = j.xfa_deep(f, "ready", false, true)?
+    let _ = j.xfa_deep(f, "docReady", false, true)?
+    j.xfa_settle()?
+    if j.host.x.stale {
+        j.xfa_lay_out()
+        let _ = j.xfa_deep(f, "ready", false, true)?
+    }
+}
+
+fn Js.xfa_lay_out(mut j: Js) {
+    j.host.x.stale = false
+    j.host.x.laid = j.host.x.dom.lay_out()
+}
+
+fn Js.xfa_settle(mut j: Js) fails { Stop } {
+    j.xfa_run_calculations()?
+    j.xfa_run_validations()?
+}
+
+/// Follows up on what changed, once the outermost event is over.
+fn Js.xfa_update(mut j: Js) fails { Stop } {
+    if j.host.x.locked > 0 || j.host.x.stage != 2 { return }
+    j.host.x.locked += 1
+    let r = try j.xfa_update_now()
+    j.host.x.locked -= 1
+    j.host.x.to_calculate = []
+    r?
+}
+
+fn Js.xfa_update_now(mut j: Js) fails { Stop } {
+    while j.host.x.added.len() > 0 {
+        let n = j.host.x.added.remove(0) ?? return
+        if j.host.x.dom.up(n) != NIL { j.xfa_ready(n)? }
+    }
+    while j.host.x.moved.len() > 0 {
+        let n = j.host.x.moved.remove(0) ?? return
+        if j.host.x.dom.up(n) != NIL { let _ = j.xfa_deep(n, "indexChange", false, false)? }
+    }
+    j.xfa_settle()?
+    if j.host.x.null_notes.len() > 0 {
+        let notes = std.mem.replace(mut j.host.x.null_notes, [])
+        let text: str = ""
+        for i in 0..std.num.min(notes.len(), 7) { text.push("${notes[i]}\n") }
+        if notes.len() > 7 { text.push("\nMessage limit exceeded. Remaining ${notes.len() - 7} validation errors not reported.") }
+        j.xfa_say(text, 3, 0)
+    }
+    if j.host.x.stale {
+        j.xfa_lay_out()
+        let _ = j.xfa_deep(cp(j.host.x.dom.form), "ready", false, true)?
+        if j.host.x.stale { j.xfa_lay_out() }
+    }
+}
+
+fn Js.xfa_say(mut j: Js, text: str, icon: i32, kind: i32) { j.host.log.push(.Alert { text: text.clone(), title: "", icon, kind }) }
+
+/// Fills lists of choices from the data that `bindItems` names.
+fn Js.xfa_bind_items(mut j: Js, from: u32) fails { Stop } {
+    for n in j.host.x.dom.all(from) {
+        if !j.host.x.dom.is(n, "field") { continue }
+        for b in j.host.x.dom.children(n, "bindItems") {
+            let h = j.xfa_resolve(n, j.host.x.dom.attr(b, "ref"), bloodpdf.xfa.EVERYWHERE)?
+            let _ = j.host.x.dom.drop_item(n, -1)
+            if h.attr != "" { continue }
+            let vr = j.host.x.dom.attr(b, "valueRef")
+            let lr = j.host.x.dom.attr(b, "labelRef")
+            for x in h.nodes {
+                let v = j.host.x.dom.piece(x, vr)
+                j.host.x.dom.add_item(n, if lr == "" { v.clone() } else { j.host.x.dom.piece(x, lr) }, v)
+            }
+        }
+    }
+}
+
+// Events.
+
+/// Runs an event on an element, and on all below it first when `deep` is set.
+fn Js.xfa_deep(mut j: Js, n: u32, kind: str, early: bool, deep: bool) -> Ran fails { Stop } {
+    if n == NIL { return .Nothing }
+    let r: Ran = .Nothing
+    if j.host.x.dom.is(n, "field") { if kind == "indexChange" { return .Nothing } } else if deep {
+        for c in j.host.x.dom.kids(n) {
+            if !j.host.x.dom.is_container(c) || (j.host.x.dom.nodes[c.to_u64()].tag is "draw" | "variables") { continue }
+            r = r.with(j.xfa_deep(c, kind, early, true)?)
+        }
+    }
+    let e = FormEvent.new(kind)
+    e.early = early
+    r.with(j.xfa_event(n, move e)?)
+}
+
+/// Sends one event to one element.
+fn Js.xfa_event(mut j: Js, n: u32, move e: FormEvent) -> Ran fails { Stop } {
+    if e.kind == "" || j.host.x.dom.is(n, "draw") { return .Nothing }
+    match e.kind {
+        "calculate" => return j.xfa_calculate(n, false)?
+        "initCalculate" => return j.xfa_calculate(n, true)?
+        "validate" => return if j.host.x.validates { j.xfa_validate(n, true)? } else { .Off }
+        _ => {}
+    }
+    let r: Ran = .Nothing
+    let first = true
+    for c in j.host.x.dom.children(n, "event") {
+        if j.host.x.dom.attr(c, "activity") != e.kind { continue }
+        if e.kind == "ready" && j.host.x.dom.attr(c, "ref") != (if e.early { "$$form" } else { "$$layout" }) { continue }
+        let one: Ran = .Nothing
+        if j.host.x.dom.child(c, "script") is .Some(s) { if e.kind != "docClose" { one = j.xfa_run(n, s, e.clone())?.0 } }
+        if first || one is .Fine { r = one }
+        first = false
+    }
+    r
+}
+
+/// Runs a `script` element. The flag is its answer when that is a yes or no.
+fn Js.xfa_run(mut j: Js, n: u32, s: u32, move e: FormEvent) -> (Ran, Option<bool>) fails { Stop } {
+    if j.host.x.depth > 11 { return (.Fine, .None) }
+    if j.host.x.dom.attr(s, "runAt") == "server" { return (.Off, .None) }
+    let code = j.host.x.dom.content(s) ?? ""
+    if code == "" { return (.Nothing, .None) }
+    let type = j.host.x.dom.attr(s, "contentType")
+    let calc = type == "" || std.text.lower(type).contains("formcalc")
+    if !calc && !is_js_type(type) { return (.Fine, .None) }
+    let calculating = e.kind is "calculate" | "initCalculate"
+    let old_ev = std.mem.replace(mut j.host.x.ev, .Some(move e))
+    let old_target = j.host.x.target
+    let old_reads = std.mem.replace(mut j.host.x.reads, .None)
+    if calculating { j.host.x.reads = .Some([]) } else { j.host.x.target = n }
+    j.host.x.depth += 1
+    if j.nested == 0 {
+        j.steps = 200_000_000
+        j.halted = ""
+    }
+    let r = try j.xfa_script(n, code, calc)
+    let text: Option<str> = .None
+    let yes: Option<bool> = .None
+    if r is .Ok(v) {
+        if v is .Bool(b) { yes = .Some(b) }
+        if calculating && !(v is .Undef) {
+            if v is .Null { text = .Some("") } else {
+                let t = try j.to_text(v)
+                if t is .Ok(x) { text = .Some(x) }
+            }
+        }
+        if j.nested == 0 { let _ = try j.run_jobs() }
+    }
+    j.host.x.depth -= 1
+    let read = std.mem.replace(mut j.host.x.reads, old_reads)
+    j.host.x.target = old_target
+    let now = std.mem.replace(mut j.host.x.ev, old_ev)
+    if j.halted != "" {
+        if j.nested > 0 { fail .Halt }
+        j.host.log.push(.Failed(j.halted.clone()))
+        j.halted = ""
+        return (.Bad, .None)
+    }
+    if read is .Some(l) { for x in l { if x != n {
+        let u: Vec<u32> = []
+        if j.host.x.users.get_view(x) is .Some(old) { u = old.to_owned() }
+        if !u.contains(n) {
+            u.push(n)
+            let _ = j.host.x.users.insert(x, u)
+        }
+    } } }
+    // What the script left in the event, for whoever sent it.
+    if now is .Some(z) { j.host.x.last = .Some(z.clone()) }
+    if r is .Err(_) {
+        j.host.raw = false
+        let m = j.exception_text()
+        j.host.log.push(.Failed(m))
+        return (.Bad, .None)
+    }
+    if calculating {
+        if text is .Some(t) { j.host.x.answer = t.clone() } else { return (.Bad, yes) }
+    }
+    (.Fine, yes)
+}
+
+fn Js.xfa_calculate(mut j: Js, n: u32, first: bool) -> Ran fails { Stop } {
+    let c = j.host.x.dom.child(n, "calculate") ?? return .Nothing
+    if j.host.x.ignored.contains(n) { return .Off }
+    let s = j.host.x.dom.child(c, "script") ?? return .Nothing
+    let e = FormEvent.new(if first { "initCalculate" } else { "calculate" })
+    e.targeted = false
+    let r = j.xfa_run(n, s, move e)?.0
+    if !(r is .Fine) { return r }
+    let t = j.host.x.answer.clone()
+    if (j.host.x.dom.content(n) ?? "") != t {
+        if j.host.x.dom.widget(n) == "numericEdit" { t = j.host.x.dom.limit_number(n, t) }
+        j.host.x.dom.put(n, t)
+        j.host.x.stale = true
+        if first && !j.host.x.to_validate.contains(n) { j.host.x.to_validate.push(n) }
+        if !first { j.xfa_changed(n) }
+    }
+    r
+}
+
+/// A value changed: note what to validate, and what is calculated from it.
+fn Js.xfa_changed(mut j: Js, n: u32) {
+    j.host.x.stale = true
+    let on: Vec<u32> = [n]
+    let d = j.host.x.dom.nodes[n.to_u64()].data
+    if d != NIL { for x in j.host.x.dom.nodes[d.to_u64()].shown { if x != n { on.push(x) } } }
+    for x in on {
+        if !j.host.x.to_validate.contains(x) { j.host.x.to_validate.push(x) }
+        if j.host.x.users.get_view(x) is .Some(u) { for y in u { if !j.host.x.to_calculate.contains(y) { j.host.x.to_calculate.push(y) } } }
+    }
+}
+
+fn Js.xfa_run_calculations(mut j: Js) fails { Stop } {
+    if !j.host.x.calculates { return }
+    j.host.x.calculated = Map.new()
+    let i: u64 = 0
+    while i < j.host.x.to_calculate.len() {
+        let n = j.host.x.to_calculate[i]
+        i += 1
+        let times = j.host.x.calculated.get(n) ?? 0
+        if times > 11 || j.host.x.dom.up(n) == NIL { continue }
+        let _ = j.host.x.calculated.insert(n, times + 1)
+        // It may be needed again later on.
+        j.host.x.to_calculate[i - 1] = NIL
+        let _ = j.xfa_calculate(n, false)?
+    }
+    j.host.x.to_calculate = []
+}
+
+fn Js.xfa_run_validations(mut j: Js) fails { Stop } {
+    if !j.host.x.validates { return }
+    let n: u64 = 0
+    while j.host.x.to_validate.len() > 0 && n < 100_000 {
+        let x = j.host.x.to_validate.remove(0) ?? return
+        if j.host.x.dom.up(x) != NIL { let _ = j.xfa_validate(x, false)? }
+        n += 1
+    }
+}
+
+/// Runs an element's tests. While the form opens (`quiet`) empty fields are only noted.
+fn Js.xfa_validate(mut j: Js, n: u32, quiet: bool) -> Ran fails { Stop } {
+    let v = j.host.x.dom.child(n, "validate") ?? return .Nothing
+    let fresh = j.host.x.fresh.contains(n)
+    let value = j.host.x.dom.content(n) ?? ""
+    let tell = (fresh || j.host.x.stage != 2) && value == ""
+    let r: Ran = .Nothing
+    let yes: Option<bool> = .None
+    if j.host.x.dom.child(v, "script") is .Some(s) {
+        let e = FormEvent.new("validate")
+        let x = j.xfa_run(n, s, move e)?
+        r = x.0
+        yes = x.1
+    }
+    let old = j.host.x.dom.version() < 208
+    let form: Ran = .Nothing
+    if fresh { let _ = j.host.x.fresh.remove(n) } else {
+        form = j.xfa_test_format(n, v, value, old)
+        r = r.with(j.xfa_test_null(n, v, quiet, old))
+    }
+    if r is .Fine && !(form is .Fine) && tell && !(yes ?? false) { j.xfa_test_script(n, v, old) }
+    r.with(form)
+}
+
+fn Js.xfa_test_format(mut j: Js, n: u32, v: u32, value: str, old: bool) -> Ran {
+    let p = j.host.x.dom.child(v, "picture") ?? return .Nothing
+    let pic = j.host.x.dom.content(p) ?? ""
+    if pic == "" { return .Nothing }
+    if value == "" { return .Bad }
+    let l = j.host.x.dom.speech(n)
+    if j.host.x.dom.fits_pattern(n, value, pic, l) { return .Fine }
+    let hard = j.host.x.dom.attr(v, "formatTest") == "error"
+    let m = j.host.x.dom.message_of(v, "formatTest")
+    if m == "" { m = j.xfa_complaint(n, hard, old) }
+    j.xfa_ask(n, m, hard, old)
+    .Bad
+}
+
+/// Shows a failed test; a warning may be ignored from then on.
+fn Js.xfa_ask(mut j: Js, n: u32, m: str, hard: bool, old: bool) {
+    if hard || old {
+        j.xfa_say(m, if hard { 0 } else { 1 }, 0)
+        return
+    }
+    j.xfa_say(m, 1, 2)
+    if j.host.button == 4 { let _ = j.host.x.ignored.insert(n) }
+}
+
+fn Js.xfa_title(j: Js, n: u32, old: bool) -> str {
+    if !old { if j.host.x.dom.path(n, "caption/value/text") is .Some(t) {
+        let s = j.host.x.dom.content(t) ?? ""
+        if s != "" { return s }
+    } }
+    j.host.x.dom.name(n)
+}
+
+fn Js.xfa_complaint(j: Js, n: u32, hard: bool, old: bool) -> str {
+    let c = j.xfa_title(n, old)
+    if old { return "$c validation failed" }
+    if hard { "The value you entered for $c is invalid." } else { "The value you entered for $c is invalid. To ignore validations for $c, click Ignore." }
+}
+
+fn Js.xfa_test_null(mut j: Js, n: u32, v: u32, quiet: bool, old: bool) -> Ran {
+    if j.host.x.dom.raw(n) != "" { return .Fine }
+    if j.host.x.nulls.contains(n) && j.host.x.old_nulls.contains(n) { return .Fine }
+    let test = j.host.x.dom.attr(v, "nullTest")
+    let m = j.host.x.dom.message_of(v, "nullTest")
+    if test == "disabled" { return .Fine }
+    if quiet {
+        if m != "" { j.host.x.null_notes.push(m) }
+        return .Bad
+    }
+    if m == "" && old { return .Bad }
+    let c = j.xfa_title(n, old)
+    match test {
+        "error" => {
+            j.xfa_say(if m == "" { "$c cannot be blank." } else { m }, 3, 0)
+            .Bad
+        }
+        "warning" => {
+            if j.host.x.ignored.contains(n) { return .Fine }
+            j.xfa_ask(n, if m == "" { "$c cannot be blank. To ignore validations for $c, click Ignore." } else { m }, false, false)
+            .Bad
+        }
+        _ => .Fine
+    }
+}
+
+fn Js.xfa_test_script(mut j: Js, n: u32, v: u32, old: bool) {
+    let hard = j.host.x.dom.attr(v, "scriptTest") != "warning"
+    if !hard && j.host.x.ignored.contains(n) { return }
+    let m = j.host.x.dom.message_of(v, "scriptTest")
+    if m == "" { m = j.xfa_complaint(n, hard, old) }
+    j.xfa_ask(n, m, hard, old)
+}
+
+/// `execEvent`: only the events that fit the element run.
+fn Js.xfa_named_event(mut j: Js, n: u32, name: str) -> Ran fails { Stop } {
+    let field = j.host.x.dom.is(n, "field")
+    let ok = match name {
+        "initialize" | "calculate" | "validate" => return j.xfa_deep(n, name, false, true)?
+        "enter" | "exit" => true
+        "change" | "full" | "click" => field || j.host.x.dom.is(n, "exclGroup")
+        "mouseEnter" | "mouseExit" | "mouseDown" | "mouseUp" => field
+        "indexChange" => j.host.x.dom.is(n, "subform")
+        "preOpen" | "postOpen" => field && j.host.x.dom.widget(n) == "choiceList"
+        "preSign" | "postSign" => field && j.host.x.dom.widget(n) == "signature"
+        _ => false
+    }
+    if !ok { return .Nothing }
+    let p = j.host.x.dom.up(n)
+    if (name is "change" | "full" | "click") && p != NIL { if j.host.x.dom.is(p, "exclGroup") { let _ = j.xfa_deep(n, name, false, false)? } }
+    j.xfa_deep(n, name, false, false)?
+}
+
+/// Starts the form over with the data as it is.
+fn Js.xfa_remerge(mut j: Js) fails { Stop } {
+    let f = j.host.x.dom.form
+    for c in j.host.x.dom.kids(f) { j.host.x.dom.detach(c) }
+    for n in j.host.x.dom.all(cp(j.host.x.dom.datasets)) { j.host.x.dom.nodes[n.to_u64()].shown = [] }
+    j.host.x.users = Map.new()
+    j.host.x.dom.merge()
+    j.host.x.stale = true
+    j.xfa_bind_items(f)?
+}
+
+// What a person does.
+
+/// Gives the focus to a field, or to none.
+pub fn Js.xfa_focus(mut j: Js, n: u32) fails { Stop } {
+    let old = j.host.x.focus
+    if old == n { return }
+    j.host.x.focus = NIL
+    if old != NIL { let _ = j.xfa_deep(old, "exit", false, false)? }
+    if n != NIL && (j.host.x.dom.is(n, "field") || j.host.x.dom.is(n, "exclGroup")) && j.host.x.dom.up(n) != NIL {
+        j.host.x.focus = n
+        let _ = j.xfa_deep(n, "enter", false, false)?
+    }
+}
+
+/// Fills in a field as a person would: focus, the change, and leaving it.
+pub fn Js.xfa_fill(mut j: Js, n: u32, typed: str) -> bool fails { Stop } {
+    j.xfa_focus(n)?
+    let old = j.host.x.dom.raw(n)
+    let e = FormEvent.new("change")
+    e.old = old.clone()
+    e.change = typed.clone()
+    e.end = utf16(old).len().to_i32()
+    e.full = typed.clone()
+    j.host.x.last = .None
+    let _ = j.xfa_event(n, move e)?
+    let text = typed.clone()
+    let refused = false
+    if j.host.x.last is .Some(l) {
+        text = l.text()
+        refused = l.cancel
+    }
+    let ok = !refused
+    if ok {
+        let w = j.host.x.dom.widget(n)
+        ok = match w {
+            "checkButton" | "choiceList" => {
+                j.host.x.dom.put(n, text)
+                true
+            }
+            _ => j.host.x.dom.enter(n, text)
+        }
+        j.xfa_changed(n)
+    }
+    j.xfa_focus(NIL)?
+    j.xfa_update()?
+    ok
+}
+
+/// Presses a button, check box or radio button.
+pub fn Js.xfa_press(mut j: Js, n: u32) fails { Stop } {
+    let _ = j.xfa_deep(n, "mouseDown", false, false)?
+    j.xfa_focus(n)?
+    if j.host.x.dom.widget(n) == "checkButton" {
+        let g = j.host.x.dom.up(n)
+        let group = g != NIL && j.host.x.dom.is(g, "exclGroup")
+        let s = j.host.x.dom.check_state(n)
+        if !(group && s == 0) {
+            let neutral = !group && j.host.x.dom.child(n, "items") is .Some(_)
+            let states: u64 = 2
+            if neutral { if j.host.x.dom.path(n, "ui/checkButton") is .Some(c) { if j.host.x.dom.attr(c, "allowNeutral") == "1" { states = 3 } } }
+            j.host.x.dom.set_check(n, if group { 0 } else { (s + 1) % states })
+            j.xfa_changed(n)
+            if group {
+                j.xfa_changed(g)
+                let _ = j.xfa_deep(g, "change", false, false)?
+            }
+            let _ = j.xfa_deep(n, "change", false, false)?
+        }
+    }
+    let _ = j.xfa_deep(n, "mouseUp", false, false)?
+    let _ = j.xfa_deep(n, "click", false, false)?
+    let p = j.host.x.dom.up(n)
+    if p != NIL && j.host.x.dom.is(p, "exclGroup") { let _ = j.xfa_deep(p, "click", false, false)? }
+    j.xfa_update()?
+}

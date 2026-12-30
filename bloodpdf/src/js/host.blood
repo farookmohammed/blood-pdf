@@ -14,6 +14,8 @@ pub enum HostEvent {
     Mail { ui: bool, to: str, cc: str, bcc: str, subject: str, body: str, data: Vec<u8> }
     Print { ui: bool, first: i32, last: i32, silent: bool, shrink: bool, image: bool, reverse: bool, notes: bool }
     Submit { url: str, data: Vec<u8> }
+    /// Form data to save in a file, as `xfa.host.exportData` asks.
+    Export { path: str, data: Vec<u8> }
     GoTo { page: i64, fit: str, args: Vec<f64> }
     Named(str)
     OpenUri(str)
@@ -38,6 +40,7 @@ pub fn HostEvent.show(e: HostEvent) -> str {
             }
             s
         }
+        .Export { path, data } => "Export: $path, ${data.len()} data bytes"
         .GoTo { page, .. } => "Goto Page: $page"
         .Named(n) => "Execute named action: $n"
         .OpenUri(u) => "Open: $u"
@@ -180,6 +183,7 @@ pub struct Host {
     /// The property being read or set, for functions that serve several.
     asked: str
     colors: Map<str, Vec<f64>>
+    pub x: XfaRun
 }
 
 /// The surroundings of a script with no document.
@@ -190,7 +194,7 @@ pub fn Host.new(move doc: bloodpdf.Doc) -> Host {
         doc, form: [], by_name: Map.new(), page_of: Map.new(), log: [], answers: [], button: 0, path: "", page: .None, allowed: true, dirty: false
         calculate: true, xfa: false, ev: Event.new(.Exec, ""), going: Set.new(), notifying: false, busy: false, active: .None, refs: [], ref_at: Map.new()
         delay: false, late: [], annots: [], icons: [], icon_names: [], hover: .None, timers: [], timer_count: 0, base_url: "", highlight: false, members: [], order: [], protos: []
-        singles: [], raw: false, asked: "", colors: Map.new()
+        singles: [], raw: false, asked: "", colors: Map.new(), x: XfaRun.none()
     }
 }
 
@@ -367,6 +371,7 @@ fn host_fixed(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { fail j.oops(R
 // What the engine asks.
 
 fn Js.host_own(mut j: Js, what: u8, id: u32, o: u32, k: u64) -> Option<Slot> fails { Stop } {
+    if what >= XFA_NODE { return j.xfa_own(what, id, k)? }
     if j.host.members.len() == 0 { return .None }
     if j.objs[o.to_u64()].find(k) != NO { return .None }
     if j.host.members[what.to_u64()].get_view(k) is .Some(s) { return .Some(s.to_owned()) }
@@ -375,6 +380,7 @@ fn Js.host_own(mut j: Js, what: u8, id: u32, o: u32, k: u64) -> Option<Slot> fai
 
 /// The `global` object forgets what is set to undefined.
 fn Js.host_set(mut j: Js, what: u8, id: u32, o: u32, k: u64, v: Val) -> bool fails { Stop } {
+    if what >= XFA_NODE { return j.xfa_set(what, id, k, v)? }
     if what != W_global || !(v is .Undef) { return false }
     let i = j.objs[o.to_u64()].find(k)
     if i != NO { j.objs[o.to_u64()].drop_at(i) }
@@ -383,7 +389,7 @@ fn Js.host_set(mut j: Js, what: u8, id: u32, o: u32, k: u64, v: Val) -> bool fai
 
 fn Js.host_delete(mut j: Js, what: u8, id: u32, k: u64) -> bool { false }
 
-fn Js.host_keys(mut j: Js, what: u8, id: u32) -> Vec<u64> { if j.host.order.len() > 0 { j.host.order[what.to_u64()].clone() } else { [] } }
+fn Js.host_keys(mut j: Js, what: u8, id: u32) -> Vec<u64> { if what < XFA_NODE && j.host.order.len() > 0 { j.host.order[what.to_u64()].clone() } else { [] } }
 
 /// The names of `global`, which come sorted.
 fn Js.sorted_names(mut j: Js, o: u32) -> Vec<u64> {
@@ -396,6 +402,7 @@ fn Js.sorted_names(mut j: Js, o: u32) -> Vec<u64> {
 }
 
 fn Js.host_roots(j: Js, mut todo: Vec<Val>) {
+    j.xfa_roots(mut todo)
     for m in j.host.members {
         for k in m.keys_view() {
             if m.get_view(k) is .Some(s) {
@@ -408,8 +415,6 @@ fn Js.host_roots(j: Js, mut todo: Vec<Val>) {
     for o in j.host.singles { if o != NONE { todo.push(.Obj(o)) } }
 }
 
-fn Js.host_global(mut j: Js, a: u32) -> Option<Val> fails { Stop } { .None }
-fn Js.host_set_global(mut j: Js, a: u32, v: Val) -> bool fails { Stop } { false }
 
 /// Lets scripts write lines with `print`. Only for scripts without a document.
 pub fn Js.add_print(mut j: Js) {

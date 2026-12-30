@@ -291,6 +291,8 @@ fn Js.unset(mut j: Js, a: u32) -> Stop {
 }
 
 fn Js.global_get(mut j: Js, a: u32, soft: bool) -> Val fails { Stop } {
+    // A script of an XFA form finds the form's own names first.
+    if j.host.x.this != NIL { if j.host_global(a)? is .Some(v) { return v } }
     if j.lets.len() > 0 {
         if j.lets.get_view(a) is .Some(p) {
             let v = p.0
@@ -308,12 +310,12 @@ fn Js.global_get(mut j: Js, a: u32, soft: bool) -> Val fails { Stop } {
         if s.flags & ACCESS == 0 { return s.v }
         return if s.v is .Undef { .Undef } else { j.call(s.v, .Obj(cp(j.global)), [])? }
     }
-    if j.host_global(a)? is .Some(v) { return v }
-    if soft { return .Undef }
+    if soft || j.host.x.this != NIL { return .Undef }
     fail j.ref_error("${j.atoms.str(a)} is not defined")
 }
 
 fn Js.global_set(mut j: Js, a: u32, v: Val, strict: bool) fails { Stop } {
+    if j.host.x.this != NIL { if j.host_set_global(a, v)? { return } }
     if j.lets.len() > 0 {
         if j.lets.get_view(a) is .Some(p) {
             let old = p.0
@@ -324,7 +326,6 @@ fn Js.global_set(mut j: Js, a: u32, v: Val, strict: bool) fails { Stop } {
             return
         }
     }
-    if j.host_set_global(a, v)? { return }
     if strict && !j.has(cp(j.global), a.to_u64())? { fail j.ref_error("${j.atoms.str(a)} is not defined") }
     j.set(.Obj(cp(j.global)), a.to_u64(), v, strict)?
 }

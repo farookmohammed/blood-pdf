@@ -1,0 +1,612 @@
+/// FormCalc, the other script language of XFA forms, turned into JavaScript.
+///
+/// References and operators become calls of `pfm_rt`, which `js/calc.blood` provides.
+namespace bloodpdf.xfa
+
+@derive(Copy, Eq)
+priv enum Tok {
+    End, Bad, Number, Text, Name, Assign, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Not, Plus, Minus, Times, Over
+    Open, Close, OpenIndex, CloseIndex, Comma, Dot, DotDot, DotKind, DotAll
+    If, Then, ElseIf, Else, EndIf, While, Do, EndWhile, For, ForEach, In, UpTo, DownTo, Step, EndFor, End_, Var, Func, EndFunc, Break, Continue, Null, Reserved
+}
+
+struct Token { mark: Tok, text: str }
+
+fn word_mark(w: str) -> Tok {
+    match w {
+        "if" => .If
+        "then" => .Then
+        "elseif" => .ElseIf
+        "else" => .Else
+        "endif" => .EndIf
+        "while" => .While
+        "do" => .Do
+        "endwhile" => .EndWhile
+        "for" => .For
+        "foreach" => .ForEach
+        "in" => .In
+        "upto" => .UpTo
+        "downto" => .DownTo
+        "step" => .Step
+        "endfor" => .EndFor
+        "end" => .End_
+        "var" => .Var
+        "func" => .Func
+        "endfunc" => .EndFunc
+        "break" => .Break
+        "continue" => .Continue
+        "null" => .Null
+        "and" => .And
+        "or" => .Or
+        "not" => .Not
+        "eq" => .Eq
+        "ne" => .Ne
+        "lt" => .Lt
+        "le" => .Le
+        "gt" => .Gt
+        "ge" => .Ge
+        "exit" | "return" | "throw" | "infinity" | "nan" => .Reserved
+        _ => .Name
+    }
+}
+
+fn starts_name(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c == 33 || (c >= 0xAA && c != 0xD7 && c != 0xF7 && !(c >= 0x2000 && c <= 0x206F) && c < 0xFFF0) }
+
+fn read_tokens(s: str) -> Vec<Token> {
+    let c = chars_of(s)
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < c.len() {
+        let x = c[i]
+        let next: u32 = if i + 1 < c.len() { c[i + 1] } else { 0 }
+        if x == 32 || (x >= 9 && x <= 13) || x == 0xFEFF {
+            i += 1
+            continue
+        }
+        if x == 59 || (x == 47 && next == 47) {
+            while i < c.len() && c[i] != 10 && c[i] != 13 { i += 1 }
+            continue
+        }
+        let from = i
+        if is_digit(x) || (x == 46 && is_digit(next)) {
+            while i < c.len() && is_digit(c[i]) { i += 1 }
+            if i < c.len() && c[i] == 46 {
+                i += 1
+                while i < c.len() && is_digit(c[i]) { i += 1 }
+            }
+            if i < c.len() && (c[i] == 101 || c[i] == 69) {
+                let k = i + 1
+                if k < c.len() && (c[k] == 43 || c[k] == 45) { k += 1 }
+                if k < c.len() && is_digit(c[k]) {
+                    while k < c.len() && is_digit(c[k]) { k += 1 }
+                    i = k
+                }
+            }
+            let bad = i < c.len() && starts_name(c[i])
+            out.push(Token { mark: if bad { .Bad } else { .Number }, text: text_of(c[from..i]) })
+            if bad { return out }
+            continue
+        }
+        if x == 34 {
+            i += 1
+            let ended = false
+            let t: Vec<u32> = []
+            while i < c.len() {
+                if c[i] == 34 {
+                    if i + 1 < c.len() && c[i + 1] == 34 { i += 1 } else {
+                        ended = true
+                        i += 1
+                        break
+                    }
+                }
+                t.push(c[i])
+                i += 1
+            }
+            out.push(Token { mark: if ended { .Text } else { .Bad }, text: text_of(t) })
+            if !ended { return out }
+            continue
+        }
+        if starts_name(x) {
+            while i < c.len() && ((starts_name(c[i]) && c[i] != 33) || is_digit(c[i]) || i == from) { i += 1 }
+            let t = text_of(c[from..i])
+            out.push(Token { mark: word_mark(std.text.lower(t)), text: t })
+            continue
+        }
+        let two = true
+        let m: Tok = match x {
+            61 => if next == 61 { .Eq } else {
+                two = false
+                .Assign
+            }
+            60 => if next == 62 { .Ne } else if next == 61 { .Le } else {
+                two = false
+                .Lt
+            }
+            62 => if next == 61 { .Ge } else {
+                two = false
+                .Gt
+            }
+            46 => if next == 46 { .DotDot } else if next == 35 { .DotKind } else if next == 42 { .DotAll } else {
+                two = false
+                .Dot
+            }
+            _ => {
+                two = false
+                match x {
+                    38 => .And
+                    124 => .Or
+                    43 => .Plus
+                    45 => .Minus
+                    42 => .Times
+                    47 => .Over
+                    40 => .Open
+                    41 => .Close
+                    91 => .OpenIndex
+                    93 => .CloseIndex
+                    44 => .Comma
+                    _ => .Bad
+                }
+            }
+        }
+        i += if two { 2 } else { 1 }
+        out.push(Token { mark: m, text: "" })
+        if m is .Bad { return out }
+    }
+    out
+}
+
+priv enum Wrong { Script }
+
+/// A piece of the result. `path` marks references, which stand for more than one value.
+struct Piece { code: str, name: bool, path: bool }
+
+struct Maker { t: Vec<Token>, at: u64, depth: u64, funcs: Set<str> }
+
+/// The functions of the language, as `pfm_rt` spells them.
+pub const CALC_FUNCTIONS: [str; 66] = [
+    "Abs", "Apr", "At", "Avg", "Ceil", "Choose", "Concat", "Count", "Cterm", "Date", "Date2Num", "DateFmt", "Decode", "Encode", "Eval", "Exists", "Floor", "Format", "FV"
+    "Get", "HasValue", "If", "Ipmt", "IsoDate2Num", "IsoTime2Num", "Left", "Len", "LocalDateFmt", "LocalTimeFmt", "Lower", "Ltrim", "Max", "Min", "Mod", "NPV", "Num2Date"
+    "Num2GMTime", "Num2Time", "Oneof", "Parse", "Pmt", "Post", "PPmt", "Put", "PV", "Rate", "Ref", "Replace", "Right", "Round", "Rtrim", "Space", "Str", "Stuff", "Substr"
+    "Sum", "Term", "Time", "Time2Num", "TimeFmt", "UnitType", "UnitValue", "Upper", "Uuid", "Within", "WordNum"
+]
+
+/// Which arguments of a method are objects instead of values.
+fn object_args(name: str) -> u32 {
+    match name {
+        "absPage" | "absPageInBatch" | "absPageSpan" | "append" | "clear" | "formNodes" | "h" | "isRecordGroup" | "page" | "pageSpan" | "remove" | "saveFilteredXML" | "setElement" => 1
+        "sheet" | "sheetInBatch" | "w" | "x" | "y" => 1
+        "insert" => 3
+        "sign" => 0x61
+        "verify" => 0x0D
+        _ => 0
+    }
+}
+
+const JS_WORDS: str = " break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof let new null return static super switch this throw true try typeof var void while with yield eval arguments "
+
+/// Turns a script into JavaScript. `None` when it isn't FormCalc.
+pub fn calc_to_js(s: str) -> Option<str> {
+    let m = Maker { t: read_tokens(s), at: 0, depth: 0, funcs: Set.new() }
+    if m.t.len() > 200_000 { return .None }
+    for i in 0..m.t.len() { if m.t[i].mark is .Func && i + 1 < m.t.len() { let _ = m.funcs.insert(m.t[i + 1].text.clone()) } }
+    if m.t.len() == 0 { return .Some("") }
+    let out: str = "(function() {\nlet pfm_method_runner = function(obj, cb) {\nif (pfm_rt.is_ary(obj)) {\nlet r = null;\nfor (var i = obj.length - 1; i > 1; i--) r = cb(obj[i]);\nreturn r;\n}\nreturn cb(obj);\n};\nvar pfm_ret = null;\n"
+    let r = try m.list(mut out, true)
+    if r is .Err(_) || m.now() != .End { return .None }
+    out.push("return pfm_rt.get_val(pfm_ret);\n}).call(this);")
+    .Some(out)
+}
+
+fn Maker.now(m: Maker) -> Tok { if m.at < m.t.len() { m.t[m.at].mark } else { .End } }
+
+fn Maker.take(mut m: Maker, k: Tok) fails { Wrong } {
+    if m.now() != k { fail .Script }
+    m.at += 1
+}
+
+fn Maker.name(mut m: Maker) -> str fails { Wrong } {
+    if m.now() != .Name { fail .Script }
+    let s = m.t[m.at].text.clone()
+    m.at += 1
+    s
+}
+
+fn plain_name(s: str) -> str { if s.starts_with("!") { "pfm__excl__${s[1..]}" } else { s.clone() } }
+
+/// Expressions one after another. The last one gives the value when `value` is set.
+fn Maker.list(mut m: Maker, mut out: str, value: bool) fails { Wrong } {
+    m.depth += 1
+    if m.depth > 200 { fail .Script }
+    let last: str = ""
+    let last_value: str = ""
+    loop {
+        match m.now() {
+            .End | .EndIf | .ElseIf | .Else | .EndWhile | .EndFor | .End_ | .EndFunc => break
+            _ => {}
+        }
+        out.push(last)
+        // Which one is last is only known afterwards.
+        let from = m.at
+        let one: str = ""
+        m.statement(mut one, value)?
+        last_value = one
+        last = ""
+        if value {
+            match m.now() {
+                .End | .EndIf | .ElseIf | .Else | .EndWhile | .EndFor | .End_ | .EndFunc => {}
+                _ => {
+                    // Not the last: write it again without keeping the value.
+                    let to = m.at
+                    if m.is_nested(from) { last = last_value.clone() } else {
+                        m.at = from
+                        m.statement(mut last, false)?
+                        m.at = to
+                    }
+                }
+            }
+        } else { last = last_value.clone() }
+    }
+    out.push(if value && last == "" { last_value } else { last })
+    m.depth -= 1
+}
+
+/// Statements that hold others keep their value code, which does no harm.
+fn Maker.is_nested(m: Maker, i: u64) -> bool { m.t[i].mark is .If | .While | .For | .ForEach | .Do | .Func }
+
+fn Maker.block(mut m: Maker, mut out: str, value: bool) fails { Wrong } {
+    out.push("{\n")
+    m.list(mut out, value)?
+    out.push("}\n")
+}
+
+fn Maker.statement(mut m: Maker, mut out: str, value: bool) fails { Wrong } {
+    match m.now() {
+        .Func => {
+            m.at += 1
+            let name = plain_name(m.name()?)
+            m.take(.Open)?
+            let names: Vec<str> = []
+            while m.now() != .Close {
+                if names.len() > 0 { m.take(.Comma)? }
+                names.push(plain_name(m.name()?))
+            }
+            m.at += 1
+            m.take(.Do)?
+            out.push("function $name(${std.text.join(names, ", ")}) {\nvar pfm_ret = null;\n")
+            m.list(mut out, true)?
+            m.take(.EndFunc)?
+            out.push("return pfm_ret;\n}\n")
+        }
+        .Var => {
+            m.at += 1
+            let name = plain_name(m.name()?)
+            if m.now() is .Assign {
+                m.at += 1
+                let e = m.simple()?
+                out.push("var $name = ${e.code};\n$name = pfm_rt.var_filter($name);\n")
+            } else { out.push("var $name = \"\";\n") }
+            if value { out.push("pfm_ret = $name;\n") }
+        }
+        .If => {
+            if value { out.push("pfm_ret = 0;\n") }
+            m.at += 1
+            loop {
+                let c = m.paren()?
+                m.take(.Then)?
+                out.push("if (pfm_rt.get_val(${c.code}))\n")
+                m.block(mut out, value)?
+                if m.now() is .ElseIf {
+                    m.at += 1
+                    out.push("else ")
+                    continue
+                }
+                if m.now() is .Else {
+                    m.at += 1
+                    out.push("else ")
+                    m.block(mut out, value)?
+                }
+                break
+            }
+            m.take(.EndIf)?
+        }
+        .While => {
+            m.at += 1
+            let c = m.paren()?
+            m.take(.Do)?
+            if value { out.push("pfm_ret = 0;\n") }
+            out.push("while (pfm_rt.get_val(${c.code}))\n")
+            m.block(mut out, value)?
+            m.take(.EndWhile)?
+        }
+        .For => {
+            m.at += 1
+            let v = plain_name(m.name()?)
+            m.take(.Assign)?
+            let from = m.simple()?
+            let up = m.now() is .UpTo
+            if !up && m.now() != .DownTo { fail .Script }
+            m.at += 1
+            let to = m.simple()?
+            let by: str = "1"
+            if m.now() is .Step {
+                m.at += 1
+                by = "pfm_rt.get_val(${m.simple()?.code})"
+            }
+            m.take(.Do)?
+            if value { out.push("pfm_ret = 0;\n") }
+            out.push("{\nvar $v = null;\nfor ($v = pfm_rt.get_val(${from.code}); $v ${if up { "<=" } else { ">=" }} pfm_rt.get_val(${to.code}); $v ${if up { "+=" } else { "-=" }} $by)\n")
+            m.block(mut out, value)?
+            m.take(.EndFor)?
+            out.push("}\n")
+        }
+        .ForEach => {
+            let mine = "pfm_ary${m.at}"
+            m.at += 1
+            let v = plain_name(m.name()?)
+            m.take(.In)?
+            let list = m.args()?
+            if list.len() == 0 { fail .Script }
+            let codes: Vec<str> = []
+            for x in list { codes.push(x.code.clone()) }
+            if value { out.push("pfm_ret = 0;\n") }
+            out.push("{\nvar $v = null;\nvar $mine = pfm_rt.concat_obj(${std.text.join(codes, ", ")});\nvar ${mine}_i = 0;\nwhile (${mine}_i < $mine.length)\n{\n$v = $mine[${mine}_i++];\n")
+            m.block(mut out, value)?
+            m.take(.EndFor)?
+            out.push("}\n}\n")
+        }
+        .Do => {
+            m.at += 1
+            m.block(mut out, value)?
+            m.take(.End_)?
+        }
+        .Break => {
+            m.at += 1
+            out.push(if value { "pfm_ret = 0;\nbreak;\n" } else { "break;\n" })
+        }
+        .Continue => {
+            m.at += 1
+            out.push(if value { "pfm_ret = 0;\ncontinue;\n" } else { "continue;\n" })
+        }
+        _ => {
+            let a = m.simple()?
+            if m.now() is .Assign {
+                m.at += 1
+                let b = m.simple()?
+                let keep: str = if value { "pfm_ret = " } else { "" }
+                out.push("if (pfm_rt.is_obj(${a.code}))\n{\n${keep}pfm_rt.asgn_val_op(${a.code}, ${b.code});\n}\n")
+                if a.name && a.code != "this" && !a.code.contains(".") { out.push("else\n{\n$keep${a.code} = pfm_rt.asgn_val_op(${a.code}, ${b.code});\n}\n") }
+                return
+            }
+            out.push(if !value { "${a.code};\n" } else if a.path { "pfm_ret = pfm_rt.get_val(${a.code});\n" } else { "pfm_ret = ${a.code};\n" })
+        }
+    }
+}
+
+fn code(move s: str) -> Piece { Piece { code: s, name: false, path: false } }
+
+fn Maker.simple(mut m: Maker) -> Piece fails { Wrong } { m.pairs(0)? }
+
+/// The operators, loosest first.
+fn level_of(k: Tok) -> (u64, str) {
+    match k {
+        .Or => (0, "log_or_op")
+        .And => (1, "log_and_op")
+        .Eq => (2, "eq_op")
+        .Ne => (2, "neq_op")
+        .Lt => (3, "lt_op")
+        .Le => (3, "le_op")
+        .Gt => (3, "gt_op")
+        .Ge => (3, "ge_op")
+        .Plus => (4, "plus_op")
+        .Minus => (4, "minus_op")
+        .Times => (5, "mul_op")
+        .Over => (5, "div_op")
+        _ => (99, "")
+    }
+}
+
+fn Maker.pairs(mut m: Maker, level: u64) -> Piece fails { Wrong } {
+    if level == 6 { return m.unary()? }
+    let a = m.pairs(level + 1)?
+    let n: u64 = 0
+    loop {
+        let (l, op) = level_of(m.now())
+        if l != level { return a }
+        n += 1
+        if n > 1000 { fail .Script }
+        m.at += 1
+        let b = m.pairs(level + 1)?
+        a = code("pfm_rt.$op(${a.code}, ${b.code})")
+    }
+}
+
+fn Maker.unary(mut m: Maker) -> Piece fails { Wrong } {
+    let op: str = match m.now() {
+        .Plus => "pos_op"
+        .Minus => "neg_op"
+        .Not => "log_not_op"
+        _ => return m.primary()?
+    }
+    m.at += 1
+    m.depth += 1
+    if m.depth > 200 { fail .Script }
+    let a = m.unary()?
+    m.depth -= 1
+    code("pfm_rt.$op(${a.code})")
+}
+
+fn Maker.paren(mut m: Maker) -> Piece fails { Wrong } {
+    m.take(.Open)?
+    m.depth += 1
+    if m.depth > 200 { fail .Script }
+    let a = m.simple()?
+    m.depth -= 1
+    m.take(.Close)?
+    a
+}
+
+fn quoted(s: str) -> str {
+    let c = chars_of(s)
+    let out: str = "\""
+    for i in 0..c.len() {
+        match c[i] {
+            34 => out.push("\\\"")
+            13 => {}
+            10 => out.push("\\n")
+            0x2028 => out.push("\\u2028")
+            0x2029 => out.push("\\u2029")
+            92 => {
+                // Only `\u0041` is an escape.
+                let hex = i + 5 < c.len() && c[i + 1] == 117
+                if hex { for k in i + 2..i + 6 { if !(is_digit(c[k]) || (c[k] | 32) >= 97 && (c[k] | 32) <= 102) { hex = false } } }
+                out.push(if hex { "\\" } else { "\\\\" })
+            }
+            x => out.push(text_of([x]))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn Maker.primary(mut m: Maker) -> Piece fails { Wrong } {
+    if m.at >= m.t.len() { fail .Script }
+    let t = m.t[m.at].text.clone()
+    let a = code("")
+    match m.now() {
+        .Number => {
+            m.at += 1
+            while t.len() > 1 && t.starts_with("0") && is_digit(chars_of(t)[1]) { t = t[1..].clone() }
+            return code(t)
+        }
+        .Text => {
+            m.at += 1
+            return code(quoted(t))
+        }
+        .Null => {
+            m.at += 1
+            return code("null")
+        }
+        .Name => {
+            m.at += 1
+            if m.now() is .OpenIndex {
+                let i = m.index()?
+                a = Piece { code: "pfm_rt.dot_acc(null, \"\", \"$t\", $i)", name: false, path: true }
+            } else {
+                let js: str = match t {
+                    "$$" => "this"
+                    "!" => "xfa.datasets"
+                    "$$data" => "xfa.datasets.data"
+                    "$$event" => "xfa.event"
+                    "$$form" => "xfa.form"
+                    "$$host" => "xfa.host"
+                    "$$layout" => "xfa.layout"
+                    "$$template" => "xfa.template"
+                    "$$record" => "xfa.record"
+                    _ => plain_name(t)
+                }
+                a = Piece { code: js, name: true, path: false }
+                if t != "this" && JS_WORDS.contains(" $t ") && m.now() != .Open { a = Piece { code: "pfm_rt.dot_acc(null, \"\", \"$t\", 0)", name: false, path: true } }
+            }
+        }
+        .Open => a = m.paren()?
+        _ => fail .Script
+    }
+    let n: u64 = 0
+    loop {
+        n += 1
+        if n > 256 { fail .Script }
+        let said: str = if a.name { a.code } else { "" }
+        match m.now() {
+            .Open => {
+                if !a.name { fail .Script }
+                let args = m.args()?
+                a = m.function(a.code, args)?
+                if m.now() is .OpenIndex { a = Piece { code: "pfm_rt.dot_acc(${a.code}, \"\", \"\", ${m.index()?})", name: false, path: true } }
+            }
+            .Dot => {
+                m.at += 1
+                let w = m.word()?
+                if m.now() is .Open {
+                    let args = m.args()?
+                    let which = object_args(w)
+                    let codes: Vec<str> = []
+                    for i in 0..args.len() { codes.push(if i < 32 && which >> i.to_u32() & 1 != 0 { "pfm_rt.get_jsobj(${args[i].code})" } else { "pfm_rt.get_val(${args[i].code})" }) }
+                    a = Piece { code: "(function() {\nreturn pfm_method_runner(${a.code}, function(obj) {\nreturn obj.$w(${std.text.join(codes, ", ")});\n});\n}).call(this)", name: false, path: true }
+                    if m.now() is .OpenIndex { a = Piece { code: "pfm_rt.dot_acc(${a.code}, \"\", \"\", ${m.index()?})", name: false, path: true } }
+                } else { a = Piece { code: "pfm_rt.dot_acc(${a.code}, \"$said\", \"$w\", ${m.some_index()?})", name: false, path: true } }
+            }
+            .DotDot => {
+                m.at += 1
+                let w = m.word()?
+                a = Piece { code: "pfm_rt.dotdot_acc(${a.code}, \"$said\", \"$w\", ${m.some_index()?})", name: false, path: true }
+            }
+            .DotKind => {
+                m.at += 1
+                let w = m.word()?
+                a = Piece { code: "pfm_rt.dot_acc(${a.code}, \"$said\", \"#$w\", ${m.some_index()?})", name: false, path: true }
+            }
+            .DotAll => {
+                m.at += 1
+                a = Piece { code: "pfm_rt.dot_acc(${a.code}, \"$said\", \"*\", 0)", name: false, path: true }
+            }
+            _ => return a
+        }
+    }
+}
+
+/// After a dot, words of the language are names too.
+fn Maker.word(mut m: Maker) -> str fails { Wrong } {
+    if m.at >= m.t.len() || m.t[m.at].text == "" || m.t[m.at].mark is .Text | .Number | .Bad { fail .Script }
+    m.at += 1
+    m.t[m.at - 1].text.clone()
+}
+
+fn Maker.some_index(mut m: Maker) -> str fails { Wrong } { if m.now() is .OpenIndex { m.index()? } else { "0" } }
+
+/// `[*]`, `[2]`, `[+1]` or `[-1]`: how the number counts, and the number.
+fn Maker.index(mut m: Maker) -> str fails { Wrong } {
+    m.take(.OpenIndex)?
+    if m.now() is .Times {
+        m.at += 1
+        m.take(.CloseIndex)?
+        return "1"
+    }
+    let how: str = "1"
+    if m.now() is .Plus | .Minus {
+        how = if m.now() is .Plus { "2" } else { "3" }
+        m.at += 1
+    }
+    let e = m.simple()?
+    m.take(.CloseIndex)?
+    "$how, ${e.code}"
+}
+
+fn Maker.args(mut m: Maker) -> Vec<Piece> fails { Wrong } {
+    m.take(.Open)?
+    m.depth += 1
+    if m.depth > 200 { fail .Script }
+    let out: Vec<Piece> = []
+    while m.now() != .Close {
+        if out.len() > 0 { m.take(.Comma)? }
+        out.push(m.simple()?)
+    }
+    m.at += 1
+    m.depth -= 1
+    out
+}
+
+fn Maker.function(mut m: Maker, name: str, args: Vec<Piece>) -> Piece fails { Wrong } {
+    let codes: Vec<str> = []
+    for a in args { codes.push(a.code.clone()) }
+    let list = std.text.join(codes, ", ")
+    if m.funcs.contains(name) { return code("${plain_name(name)}($list)") }
+    let low = std.text.lower(name)
+    for f in CALC_FUNCTIONS { if std.text.lower(f) == low {
+        return match f {
+            "Eval" => code("pfm_rt.Eval.call(this, $list)")
+            "Exists" => code("pfm_rt.Exists((function() {\ntry {\nreturn ${if codes.len() > 0 { codes[0] } else { "0" }};\n} catch (e) {\nreturn 0;\n}\n}).call(this))")
+            _ => code("pfm_rt.$f($list)")
+        }
+    } }
+    fail .Script
+}

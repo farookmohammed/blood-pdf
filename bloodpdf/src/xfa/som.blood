@@ -307,7 +307,7 @@ pub fn Dom.name_index(d: Dom, n: u32, by_kind: bool) -> u64 {
     0
 }
 
-fn Dom.index_of(d: Dom, n: u32) -> u64 { d.name_index(n, d.name(n) == "" || (d.is_property(n) && !d.is(n, "pageSet"))) }
+pub fn Dom.index_of(d: Dom, n: u32) -> u64 { d.name_index(n, d.name(n) == "" || (d.is_property(n) && !d.is(n, "pageSet"))) }
 
 /// Picks what an index asks for: `[2]`, `[+1]`, `[*]`, or the usual one when there is none.
 pub fn pick(mut h: Hits, index: str) {

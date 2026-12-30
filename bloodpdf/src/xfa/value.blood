@@ -44,7 +44,7 @@ pub fn Dom.is_multi(d: Dom, n: u32) -> bool {
 }
 
 /// Makes the elements that scripts expect every field to have.
-fn Dom.ready(mut d: Dom, n: u32) {
+pub fn Dom.ready(mut d: Dom, n: u32) {
     if d.is(n, "exclGroup") { for c in d.kids(n) { if d.is(c, "field") { d.ready(c) } } }
     if !(d.nodes[n.to_u64()].tag is "field" | "draw") { return }
     let w = d.widget(n)
@@ -103,7 +103,7 @@ pub fn Dom.locale_name(d: Dom, n: u32) -> str {
 
 pub fn Dom.speech(d: Dom, n: u32) -> Language { d.language(d.locale_name(n)) }
 
-fn Dom.pattern_at(d: Dom, n: u32, path: str) -> str {
+pub fn Dom.pattern_at(d: Dom, n: u32, path: str) -> str {
     let p = d.path(n, path) ?? return ""
     d.content(p) ?? ""
 }
@@ -157,7 +157,7 @@ fn Dom.places(d: Dom, n: u32, key: str) -> i64 {
     d.count(v, key)
 }
 
-fn Dom.limit_number(d: Dom, n: u32, v: str) -> str {
+pub fn Dom.limit_number(d: Dom, n: u32, v: str) -> str {
     let lead = d.places(n, "leadDigits")
     let part = d.places(n, "fracDigits")
     if lead == -1 && part == -1 { return v.clone() }
@@ -490,4 +490,60 @@ fn Dom.start_data(mut d: Dom, n: u32) {
         d.put_text(n, v)
     }
     d.set_text(x, d.to_data(n, v))
+}
+
+// Bits of an element that scripts reach by one name.
+
+/// `r,g,b` from any text with up to three numbers in it.
+fn plain_color(s: str) -> str {
+    let v: [u64; 3] = [0, 0, 0]
+    let at: u64 = 0
+    let b: [u8] = s
+    for c in b {
+        if c == 44 { at += 1 }
+        if at > 2 { break }
+        if c >= 48 && c <= 57 { v[at] = std.num.min(v[at] * 10 + (c - 48).to_u64(), 255) }
+    }
+    "${v[0]},${v[1]},${v[2]}"
+}
+
+pub fn Dom.color_at(d: Dom, n: u32, path: str, other: str) -> str {
+    let c = d.path(n, path) ?? return other.clone()
+    let s = d.attr(c, "value")
+    if s == "" { other.clone() } else { plain_color(s) }
+}
+
+pub fn Dom.set_color(mut d: Dom, n: u32, path: str, s: str) {
+    let at = n
+    for w in path.split("/") {
+        let next = d.want(at, w, 0) ?? return
+        at = next
+    }
+    d.set_attr(at, "value", plain_color(s))
+}
+
+/// The text a `validate` shows when a test fails.
+pub fn Dom.message_of(d: Dom, v: u32, name: str) -> str {
+    let m = d.child(v, "message") ?? return ""
+    for c in d.children(m, "text") { if d.name(c) == name { return d.content(c) ?? "" } }
+    ""
+}
+
+/// The namespace an element is in.
+pub fn Dom.space_of(d: Dom, n: u32) -> str {
+    let at = n
+    while at != NIL {
+        if d.own_attr(at, "ns") is .Some(s) { return s }
+        let x = d.nodes[at.to_u64()]
+        if x.ns != "" { return x.ns.clone() }
+        at = x.up
+    }
+    ""
+}
+
+/// The numbers of an `occur` element.
+pub fn Dom.occur_of(d: Dom, n: u32) -> (i64, i64) {
+    let least = d.count(n, "min")
+    let most = if d.own_attr(n, "max") is .Some(_) { d.count(n, "max") } else { std.num.max(least, 1) }
+    (least, most)
 }

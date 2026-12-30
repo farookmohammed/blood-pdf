@@ -1,0 +1,773 @@
+/// JavaScript: the XFA form as scripts see it. A node of the form is an object whose properties
+/// are looked up in the form's tree when they are asked for: attributes, elements below it and,
+/// for the script's own element, everything around it. Methods are in `xfa_call`, events in
+/// `xfa_run`, and the functions of FormCalc in `calc`.
+namespace bloodpdf.js
+
+const NIL: u32 = 0xFFFF_FFFF
+const XFA_NODE: u8 = 200
+const XFA_LIST: u8 = 201
+const XFA_NO_SET: str = "Invalid property set operation."
+
+/// What `xfa.event` tells about the event that is running.
+struct FormEvent {
+    kind: str
+    /// Sent to an element, rather than run to calculate it.
+    targeted: bool
+    /// The form is made, but not laid out yet.
+    early: bool
+    result: str
+    cancel: bool
+    change: str
+    commit: i32
+    full: str
+    key_down: bool
+    modifier: bool
+    new_type: str
+    old_type: str
+    old: str
+    reenter: bool
+    start: i32
+    end: i32
+    shift: bool
+    fault_code: str
+    fault: str
+}
+
+fn FormEvent.new(kind: str) -> FormEvent {
+    FormEvent {
+        kind: kind.clone(), targeted: true, early: false, result: "", cancel: false, change: "", commit: 0, full: "", key_down: false, modifier: false, new_type: "", old_type: "", old: ""
+        reenter: false, start: 0, end: 0, shift: false, fault_code: "", fault: ""
+    }
+}
+
+/// The text after the change.
+fn FormEvent.text(e: FormEvent) -> str {
+    let u = utf16(e.old)
+    let a = std.num.min(std.num.max(e.start, 0).to_u64(), u.len())
+    let b = std.num.max(std.num.min(std.num.max(e.end, 0).to_u64(), u.len()), a)
+    "${from_utf16(u[..a])}${e.change}${from_utf16(u[b..])}"
+}
+
+/// A list of nodes: those below `of`, as they are now, or `items`.
+struct NodeList { of: u32, items: Vec<u32> }
+
+/// The XFA form of a document and the scripts that run in it.
+pub struct XfaRun {
+    pub dom: bloodpdf.xfa.Dom
+    pub on: bool
+    pub laid: bloodpdf.xfa.Layout
+    objs: Map<u32, u32>
+    lists: Vec<NodeList>
+    node_proto: u32
+    list_proto: u32
+    methods: Map<str, u32>
+    /// The function that runs a script's text.
+    runner: Val
+    calc_obj: u32
+    /// What the scripts in `variables` declare.
+    scopes: Map<u32, u32>
+    /// The element whose script runs.
+    this: u32
+    /// The script is FormCalc.
+    calc: bool
+    resolving: u64
+    missed: Set<u32>
+    missed_at: (u64, u32)
+    ev: Option<FormEvent>
+    /// The last event as its script left it, and what a calculation answered.
+    last: Option<FormEvent>
+    answer: str
+    target: u32
+    /// The elements whose values the running calculation read.
+    reads: Option<Vec<u32>>
+    /// The elements to calculate anew when a value changes.
+    users: Map<u32, Vec<u32>>
+    to_calculate: Vec<u32>
+    calculated: Map<u32, u64>
+    to_validate: Vec<u32>
+    added: Vec<u32>
+    moved: Vec<u32>
+    calculates: bool
+    validates: bool
+    /// The person chose to ignore this element's calculation or validation.
+    ignored: Set<u32>
+    nulls: Set<u32>
+    old_nulls: Set<u32>
+    null_notes: Vec<str>
+    fresh: Set<u32>
+    pub focus: u32
+    pub page: i32
+    /// 0 before anything, 1 starting, 2 done.
+    stage: u8
+    stale: bool
+    depth: u64
+    locked: u64
+}
+
+pub fn XfaRun.none() -> XfaRun {
+    XfaRun {
+        dom: bloodpdf.xfa.Dom.none(), on: false, laid: bloodpdf.xfa.Layout.none(), objs: Map.new(), lists: [], node_proto: NONE, list_proto: NONE, methods: Map.new(), runner: .Undef, calc_obj: NONE
+        scopes: Map.new(), this: NIL, calc: false, resolving: 0, missed: Set.new(), missed_at: (0, NIL), ev: .None, last: .None, answer: "", target: NIL, reads: .None, users: Map.new(), to_calculate: []
+        calculated: Map.new(), to_validate: [], added: [], moved: [], calculates: true, validates: true, ignored: Set.new(), nulls: Set.new(), old_nulls: Set.new(), null_notes: []
+        fresh: Set.new(), focus: NIL, page: 0, stage: 0, stale: false, depth: 0, locked: 0
+    }
+}
+
+/// Gives the scripts a form.
+pub fn Js.add_xfa(mut j: Js, move d: bloodpdf.xfa.Dom) {
+    let tag = j.str("XFAObject")
+    let p = j.plain()
+    j.put_hidden(p, KEY_SYM | SYM_toStringTag, tag, CONFIG)
+    let q = j.plain()
+    j.put_hidden(q, KEY_SYM | SYM_toStringTag, tag, CONFIG)
+    j.host.xfa = true
+    j.host.x.on = true
+    j.host.x.dom = move d
+    j.host.x.node_proto = p
+    j.host.x.list_proto = q
+}
+
+fn Js.xfa_roots(j: Js, mut todo: Vec<Val>) {
+    let x = j.host.x
+    if !x.on { return }
+    todo.push(x.runner)
+    for o in [x.node_proto, x.list_proto, x.calc_obj] { if o != NONE { todo.push(.Obj(o)) } }
+    for m in [x.objs, x.scopes] { for k in m.keys_view() { if m.get_view(k) is .Some(o) { todo.push(.Obj(o.to_owned())) } } }
+    for k in x.methods.keys_view() { if x.methods.get_view(k) is .Some(o) { todo.push(.Obj(o.to_owned())) } }
+}
+
+/// The object for a node. The same node always gives the same object.
+fn Js.xfa_obj(mut j: Js, n: u32) -> Val fails { Stop } {
+    if n == NIL { return .Null }
+    j.xfa_scope(n)?
+    if j.host.x.objs.get_view(n) is .Some(o) { return .Obj(o.to_owned()) }
+    let o = j.make(.Host { what: XFA_NODE, id: n }, cp(j.host.x.node_proto))
+    let _ = j.host.x.objs.insert(n, o)
+    .Obj(o)
+}
+
+fn Js.xfa_list(mut j: Js, of: u32, move items: Vec<u32>) -> Val {
+    j.host.x.lists.push(NodeList { of, items })
+    .Obj(j.make(.Host { what: XFA_LIST, id: j.host.x.lists.len().to_u32() - 1 }, cp(j.host.x.list_proto)))
+}
+
+fn XfaRun.listed(x: XfaRun, id: u32) -> Vec<u32> {
+    let l = x.lists[id.to_u64()]
+    if l.of != NIL { x.dom.kids(l.of) } else { l.items.clone() }
+}
+
+/// The node behind an object, or `NIL`.
+fn Js.xfa_node(j: Js, v: Val) -> u32 {
+    if v is .Obj(o) { if j.objs[o.to_u64()].kind is .Host { what, id } { if what == XFA_NODE { return id } } }
+    NIL
+}
+
+// Finding things.
+
+/// Follows an expression, running the conditions in it.
+fn Js.xfa_resolve(mut j: Js, from: u32, expr: str, reach: bloodpdf.xfa.Reach) -> bloodpdf.xfa.Hits fails { Stop } {
+    let none = bloodpdf.xfa.Hits { nodes: [], attr: "", place: 0, sure: false }
+    let .Some(steps) = bloodpdf.xfa.parse_som(expr) else { return none }
+    let this = if j.host.x.this == NIL { from } else { j.host.x.this }
+    let now: Vec<u32> = [from]
+    let last = none.clone()
+    for i in 0..steps.len() {
+        let next: Vec<u32> = []
+        let s = steps[i].clone()
+        let r = if i == 0 { reach.clone() } else { bloodpdf.xfa.INSIDE }
+        for n in now {
+            let place = j.host.x.dom.index_of(n)
+            let h = j.host.x.dom.step(n, s, i, r, this, place)
+            if h.attr == "" {
+                if s.cond != "" {
+                    let kept: Vec<u32> = []
+                    let calc = s.cond.starts_with("[")
+                    let code: str = s.cond[1..s.cond.len() - 1].clone()
+                    for c in h.nodes {
+                        j.host.x.resolving += 1
+                        let v = try j.xfa_script(c, code, calc)
+                        j.host.x.resolving -= 1
+                        if j.truthy(v?) { kept.push(c) }
+                    }
+                    h.nodes = kept
+                    if s.index == "" { h.sure = true }
+                }
+                bloodpdf.xfa.pick(mut h, s.index)
+            }
+            last = h.clone()
+            next.append_copy(h.nodes)
+        }
+        if next.len() == 0 { return none }
+        now = next
+        if last.attr != "" {
+            if i + 1 == steps.len() { return bloodpdf.xfa.Hits { nodes: now, attr: last.attr.clone(), place: 0, sure: true } }
+            // An attribute that is itself a node, such as `parent`.
+            let on: Vec<u32> = []
+            for n in now {
+                let v = j.xfa_get(n, last.attr)?
+                let m = j.xfa_node(v)
+                if m != NIL { on.push(m) }
+            }
+            if on.len() == 0 { return none }
+            now = on
+            last.attr = ""
+        }
+    }
+    bloodpdf.xfa.Hits { nodes: now, attr: "", place: 0, sure: true }
+}
+
+/// One name, taken as it is, on a node.
+fn Js.xfa_look(mut j: Js, n: u32, name: str, reach: bloodpdf.xfa.Reach) -> bloodpdf.xfa.Hits {
+    let s = bloodpdf.xfa.Step { name: name.clone(), index: "", cond: "", deep: false }
+    let place = j.host.x.dom.index_of(n)
+    let this = if j.host.x.this == NIL { n } else { j.host.x.this }
+    let h = j.host.x.dom.step(n, s, 0, reach, this, place)
+    if h.attr == "" { bloodpdf.xfa.pick(mut h, "") }
+    h
+}
+
+fn Js.xfa_found(mut j: Js, h: bloodpdf.xfa.Hits) -> Option<Val> fails { Stop } {
+    if h.nodes.len() == 0 { return .None }
+    if h.attr != "" { return .Some(j.xfa_get(h.nodes[0], h.attr)?) }
+    .Some(j.xfa_obj(h.nodes[0])?)
+}
+
+/// What a name means in a script of the form, before anything else is tried.
+fn Js.host_global(mut j: Js, a: u32) -> Option<Val> fails { Stop } {
+    let this = j.host.x.this
+    if this == NIL { return .None }
+    if j.host.x.missed_at != (j.host.x.dom.stamp, this) {
+        j.host.x.missed = Set.new()
+        j.host.x.missed_at = (j.host.x.dom.stamp, this)
+    }
+    if j.host.x.missed.contains(a) { return .None }
+    let name = j.atoms.str(a)
+    if j.host.x.calc {
+        if name == "pfm_rt" { return .Some(j.calc_object()) }
+        if name != "layout" && name != "" { if j.host.x.dom.part(if name.starts_with("$$") { name[1..].clone() } else { name.clone() }) is .Some(p) { return .Some(j.xfa_obj(p)?) } }
+    }
+    let h = j.xfa_look(this, name, bloodpdf.xfa.INSIDE)
+    if h.nodes.len() == 0 { h = j.xfa_look(this, name, bloodpdf.xfa.ABOVE) }
+    let r = j.xfa_found(h)?
+    if r is .None {
+        j.host.x.missed_at = (j.host.x.dom.stamp, this)
+        let _ = j.host.x.missed.insert(a)
+    }
+    r
+}
+
+fn Js.host_set_global(mut j: Js, a: u32, v: Val) -> bool fails { Stop } {
+    let this = j.host.x.this
+    if this == NIL { return false }
+    let name = j.atoms.str(a)
+    if j.host.x.missed_at == (j.host.x.dom.stamp, this) && j.host.x.missed.contains(a) { return false }
+    let h = j.xfa_look(this, name, bloodpdf.xfa.INSIDE)
+    if h.nodes.len() == 0 { h = j.xfa_look(this, name, bloodpdf.xfa.ABOVE) }
+    if h.nodes.len() == 0 { return false }
+    if h.attr != "" { j.xfa_put(h.nodes[0], h.attr, v)? }
+    true
+}
+
+/// A property of a node's object.
+fn Js.xfa_own(mut j: Js, what: u8, n: u32, k: u64) -> Option<Slot> fails { Stop } {
+    if k >= KEY_INDEX { return .None }
+    if j.lookup(cp(j.protos[P_Object]), k)? is .Some(_) { return .None }
+    let name = j.key_text(k)
+    let class: str = if what == XFA_LIST { "TreeList" } else { j.host.x.dom.kind(n).class.clone() }
+    if has_method(class, name) { return .Some(Slot { v: j.xfa_method(name), flags: WRITE | CONFIG }) }
+    if what == XFA_LIST {
+        if name == "length" { return .Some(Slot { v: .Num(j.host.x.listed(n).len().to_f64()), flags: WRITE | CONFIG }) }
+        if name == "className" { return .Some(Slot { v: j.str("treeList"), flags: WRITE | CONFIG }) }
+        return .None
+    }
+    if j.xfa_prop(n, name)? is .Some(v) { return .Some(Slot { v, flags: WRITE | CONFIG }) }
+    .None
+}
+
+fn Js.xfa_prop(mut j: Js, n: u32, name: str) -> Option<Val> fails { Stop } {
+    if name == "xfa" { return .Some(j.xfa_obj(cp(j.host.x.dom.root))?) }
+    let h = j.xfa_look(n, name, bloodpdf.xfa.INSIDE)
+    if h.nodes.len() == 0 && (n == j.host.x.this || !j.host.x.calc) { h = j.xfa_look(n, name, bloodpdf.xfa.ABOVE) }
+    if j.xfa_found(h)? is .Some(v) { return .Some(v) }
+    if j.host.x.scopes.get_view(n) is .Some(s) {
+        let o = s.to_owned()
+        let k = j.intern(name).to_u64()
+        if j.own(o, k)? is .Some(_) { return .Some(j.get(.Obj(o), k)?) }
+    }
+    let g = j.global.to_u64()
+    let i = j.objs[g].find(j.intern(name).to_u64())
+    if i != NO { if j.objs[g].slots[i].flags & ACCESS == 0 { return .Some(j.objs[g].slots[i].v) } }
+    .None
+}
+
+fn Js.xfa_set(mut j: Js, what: u8, n: u32, k: u64, v: Val) -> bool fails { Stop } {
+    if k >= KEY_INDEX { return false }
+    if what == XFA_LIST {
+        if j.key_text(k) is "length" | "className" { fail j.error(P_Error, XFA_NO_SET) }
+        return true
+    }
+    if j.host.x.resolving > 0 { return true }
+    let name = j.key_text(k)
+    if j.host.x.dom.script_attr(n, name) {
+        j.xfa_put(n, name, v)?
+        return true
+    }
+    let plain: str = if name.starts_with("#") { name[1..].clone() } else { name.clone() }
+    let c = NIL
+    if j.host.x.dom.schema.by_name.contains(plain) { c = j.host.x.dom.want(n, plain, 0) ?? NIL } else { for x in j.host.x.dom.kids(n) { if c == NIL && j.host.x.dom.name(x) == plain { c = x } } }
+    if c != NIL && j.host.x.dom.script_attr(c, "{default}") {
+        j.xfa_put(c, "{default}", v)?
+        return true
+    }
+    if j.host.x.scopes.get_view(n) is .Some(s) { j.set(.Obj(s.to_owned()), k, v, false)? }
+    true
+}
+
+// Attributes and the like.
+
+fn is_blank_val(v: Val) -> bool { v is .Undef | .Null | .Hole }
+
+fn Js.xfa_refuse(mut j: Js) -> Stop { j.error(P_Error, XFA_NO_SET) }
+
+/// Notes that the running calculation read an element's value.
+fn Js.xfa_read(mut j: Js, n: u32) {
+    if j.host.x.reads is .None { return }
+    let on: Vec<u32> = []
+    let o = j.host.x.dom.owner(n)
+    if o != NIL { on.push(o) } else { on = j.host.x.dom.nodes[n.to_u64()].shown.clone() }
+    if j.host.x.reads is .Some(r) { for x in on { if !r.contains(x) { r.push(x) } } }
+}
+
+/// The value of a node's own content, as text, number or nothing.
+fn Js.xfa_content(mut j: Js, n: u32) -> str {
+    j.xfa_read(n)
+    j.host.x.dom.content(n) ?? ""
+}
+
+fn to_num_text(s: str) -> f64 {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && b[i] <= 32 { i += 1 }
+    let (v, _) = bloodpdf.xfa.number_at(b, i)
+    v
+}
+
+fn f32_of(v: f64) -> f64 { v.to_f32().to_f64() }
+
+fn Js.xfa_get(mut j: Js, n: u32, attr: str) -> Val fails { Stop } {
+    let how = j.host.x.dom.schema.script_name(j.host.x.dom.nodes[n.to_u64()].kind, attr) ?? return .Undef
+    let tag = j.host.x.dom.tag(n)
+    match how {
+        "s" => j.str(j.host.x.dom.attr(n, attr))
+        "b" => j.str(if j.host.x.dom.attr(n, attr) is "1" { "1" } else { "0" })
+        "i" => .Num(to_num_text(j.host.x.dom.attr(n, attr)))
+        "className" => j.str(tag)
+        "Boolean.defaultValue" | "Boolean.value" => .Bool(j.xfa_content(n) == "1")
+        "Draw.defaultValue" | "Draw.rawValue" | "ScriptSomDefaultValue_Read" => {
+            let s = j.xfa_content(n)
+            if s == "" { .Null } else { j.str(s) }
+        }
+        "ScriptSomDefaultValue" => match tag {
+            "field" => j.xfa_get(n, "rawValue")?
+            "draw" => j.xfa_get(n, "rawValue")?
+            _ => {
+                let s = j.xfa_content(n)
+                if s == "" && !(tag is "text" | "submitUrl") { .Null } else if tag == "integer" { .Num(to_num_text(s).trunc()) } else if tag is "float" | "decimal" { .Num(f32_of(to_num_text(s))) } else { j.str(s) }
+            }
+        }
+        "ExclGroup.defaultValue" | "ExclGroup.rawValue" => {
+            let s = j.xfa_content(n)
+            if s == "" && j.host.x.dom.version() >= 300 { .Null } else { j.str(s) }
+        }
+        "Field.defaultValue" | "Field.rawValue" => {
+            let s = j.xfa_content(n)
+            if s == "" { return .Null }
+            let held = NIL
+            if j.host.x.dom.child(n, "value") is .Some(v) { if j.host.x.dom.kids(v).len() > 0 { held = j.host.x.dom.kids(v)[0] } }
+            if held == NIL { return j.str(s) }
+            match j.host.x.dom.tag(held) {
+                "decimal" => if j.host.x.dom.widget(n) == "numericEdit" && j.host.x.dom.attr(held, "fracDigits") == "-1" { j.str(s) } else { .Num(f32_of(to_num_text(s))) }
+                "integer" => .Num(to_num_text(s).trunc())
+                "boolean" => .Bool(to_num_text(s).trunc() != 0.0)
+                "float" => .Num(f32_of(to_num_text(s)))
+                _ => j.str(s)
+            }
+        }
+        "Field.editValue" => j.str(j.host.x.dom.edit_value(n))
+        "Field.formattedValue" => j.str(j.host.x.dom.shown_value(n))
+        "Field.length" => .Num(j.host.x.dom.choices(n, true).len().to_f64())
+        "Field.parentSubform" => .Null
+        "Field.selectedIndex" => {
+            let p = j.host.x.dom.picked(n)
+            .Num(if p.len() > 0 { p[0].to_f64() } else { -1.0 })
+        }
+        "Field.formatMessage" => j.xfa_message(n, "formatTest")
+        "ScriptSomValidationMessage" => j.xfa_message(n, "scriptTest")
+        "ScriptSomMandatoryMessage" => j.xfa_message(n, "nullTest")
+        "ScriptSomMandatory" => {
+            let v = j.host.x.dom.want(n, "validate", 0) ?? return .Undef
+            j.str(j.host.x.dom.attr(v, "nullTest"))
+        }
+        "ScriptSomDataNode" => j.xfa_obj(cp(j.host.x.dom.nodes[n.to_u64()].data))?
+        "ScriptSomInstanceIndex" => {
+            let i: u64 = 0
+            let at = j.host.x.dom.place(n)
+            let k = j.host.x.dom.kids(j.host.x.dom.up(n))
+            while at > 0 && (j.host.x.dom.nodes[k[at - 1].to_u64()].tag is "subform" | "subformSet") {
+                i += 1
+                at -= 1
+            }
+            .Num(i.to_f64())
+        }
+        "ScriptSomFontColor" => j.str(j.host.x.dom.color_at(n, "font/fill/color", "0,0,0"))
+        "ScriptSomFillColor" => j.str(j.host.x.dom.color_at(n, "border/fill/color", "255,255,255"))
+        "ScriptSomBorderColor" => j.str(j.host.x.dom.color_at(n, "border/edge/color", "0,0,0"))
+        "ScriptSomBorderWidth" => {
+            let e = j.host.x.dom.path(n, "border/edge") ?? return j.str("0.5pt")
+            j.str(j.host.x.dom.attr(e, "thickness"))
+        }
+        "Subform.locale" => j.str(j.host.x.dom.locale_name(n))
+        "Subform.instanceManager" => {
+            let m = j.host.x.dom.manager_of(n) ?? NIL
+            j.xfa_obj(m)?
+        }
+        "InstanceManager.count" => .Num(j.host.x.dom.instances(n).len().to_f64())
+        "InstanceManager.min" => .Num(j.host.x.dom.occurs(n).0.to_f64())
+        "InstanceManager.max" => .Num(j.host.x.dom.occurs(n).1.to_f64())
+        "Occur.min" => .Num(j.host.x.dom.occur_of(n).0.to_f64())
+        "Occur.max" => .Num(j.host.x.dom.occur_of(n).1.to_f64())
+        "Tree.all" => {
+            let l = j.host.x.dom.siblings(n, false)
+            j.xfa_list(NIL, l)
+        }
+        "Tree.classAll" => {
+            let l = j.host.x.dom.siblings(n, true)
+            j.xfa_list(NIL, l)
+        }
+        "Tree.index" => .Num(j.host.x.dom.name_index(n, false).to_f64())
+        "Tree.classIndex" => .Num(j.host.x.dom.name_index(n, true).to_f64())
+        "Tree.nodes" => j.xfa_list(n, [])
+        "Tree.parent" => j.xfa_obj(j.host.x.dom.up(n))?
+        "Tree.somExpression" => j.str(j.host.x.dom.som_of(n))
+        "Node.isContainer" => .Bool(j.host.x.dom.is_container(n))
+        "Node.isNull" => .Bool(tag != "subform" && (j.host.x.dom.content(n) ?? "") == "")
+        "Node.model" => {
+            let at = n
+            while at != NIL && !(j.host.x.dom.sort(at) == "ModelNode") { at = j.host.x.dom.up(at) }
+            j.xfa_obj(at)?
+        }
+        "Node.ns" => j.str(j.host.x.dom.space_of(n))
+        "Node.oneOfChild" => {
+            let c = j.host.x.dom.chosen(n) ?? return .Undef
+            j.xfa_obj(c)?
+        }
+        "Packet.content" => j.str(cp_text(j.host.x.dom.nodes[n.to_u64()].text))
+        "Script.stateless" => j.str("0")
+        "Form.checksumS" => j.str(j.host.x.dom.attr(n, "checksum"))
+        "Xfa.thisValue" => j.xfa_obj(cp(j.host.x.this))?
+        _ => {
+            if how.starts_with("EventPseudoModel.") { return j.xfa_event_get(attr) }
+            if how.starts_with("HostPseudoModel.") { return j.xfa_host_get(attr) }
+            if how == "LayoutPseudoModel.ready" { return .Bool(j.host.x.stage == 2) }
+            .Undef
+        }
+    }
+}
+
+fn cp_text(s: str) -> str { s.clone() }
+
+fn Js.xfa_put(mut j: Js, n: u32, attr: str, v: Val) fails { Stop } {
+    let how = j.host.x.dom.schema.script_name(j.host.x.dom.nodes[n.to_u64()].kind, attr) ?? return
+    let tag = j.host.x.dom.tag(n)
+    match how {
+        "s" => j.xfa_set_attr(n, attr, j.to_text(v)?)
+        "b" => j.xfa_set_attr(n, attr, if j.truthy(v) { "1" } else { "0" })
+        "i" => j.xfa_set_attr(n, attr, "${j.to_i32(v)?}")
+        "Boolean.defaultValue" | "Boolean.value" => {
+            let s: str = if is_blank_val(v) { "" } else { j.to_text(v)? }
+            j.xfa_write(n, if to_num_text(s).trunc() == 0.0 { "0" } else { "1" })
+        }
+        "Draw.defaultValue" | "Draw.rawValue" => { if v is .Str(_) { if j.host.x.dom.widget(n) == "text" { j.xfa_write(n, j.to_text(v)?) } } }
+        "ScriptSomDefaultValue" => {
+            if tag == "field" { return j.xfa_put(n, "rawValue", v)? }
+            if tag == "draw" { return j.xfa_put(n, "rawValue", v)? }
+            j.xfa_write(n, if is_blank_val(v) { "" } else { j.to_text(v)? })
+        }
+        "ExclGroup.defaultValue" | "ExclGroup.rawValue" => j.xfa_write(n, if is_blank_val(v) { "" } else { j.to_text(v)? })
+        "Field.defaultValue" | "Field.rawValue" => {
+            j.xfa_null(n, v is .Null)
+            let s: str = if is_blank_val(v) { "" } else { j.to_text(v)? }
+            if j.host.x.dom.widget(n) == "numericEdit" { s = j.host.x.dom.limit_number(n, s) }
+            j.xfa_write(n, s)
+        }
+        "Field.editValue" => {
+            let s = j.to_text(v)?
+            let _ = j.host.x.dom.enter(n, s)
+            j.xfa_changed(n)
+        }
+        "Field.formattedValue" => {
+            let s = j.to_text(v)?
+            let p = j.host.x.dom.show_pattern(n)
+            if p != "" { s = j.host.x.dom.read_by(s, p, j.host.x.dom.sort_of_value(n), j.host.x.dom.speech(n)) ?? s }
+            j.xfa_write(n, s)
+        }
+        "Field.selectedIndex" => {
+            let i = j.to_i32(v)?
+            if i < 0 { j.host.x.dom.put(n, "") } else { j.host.x.dom.pick_item(n, i.to_u64(), true) }
+            j.xfa_changed(n)
+        }
+        "Field.formatMessage" => j.xfa_set_message(n, "formatTest", j.to_text(v)?)
+        "ScriptSomValidationMessage" => j.xfa_set_message(n, "scriptTest", j.to_text(v)?)
+        "ScriptSomMandatoryMessage" => j.xfa_set_message(n, "nullTest", j.to_text(v)?)
+        "ScriptSomMandatory" => {
+            let s = j.to_text(v)?
+            if j.host.x.dom.want(n, "validate", 0) is .Some(c) { j.xfa_set_attr(c, "nullTest", s) }
+        }
+        "ScriptSomInstanceIndex" => {
+            let to = j.to_i32(v)?
+            let from = j.to_i32(j.xfa_get(n, attr)?)?
+            let m = j.host.x.dom.manager_of(n) ?? return
+            j.xfa_move(m, from, to)?
+        }
+        "ScriptSomFontColor" => j.host.x.dom.set_color(n, "font/fill/color", j.to_text(v)?)
+        "ScriptSomFillColor" => j.host.x.dom.set_color(n, "border/fill/color", j.to_text(v)?)
+        "ScriptSomBorderColor" => {
+            let s = j.to_text(v)?
+            let b = j.host.x.dom.want(n, "border", 0) ?? return
+            if j.host.x.dom.child(b, "edge") is .None { let _ = j.host.x.dom.want(b, "edge", 0) }
+            for e in j.host.x.dom.children(b, "edge") { j.host.x.dom.set_color(e, "color", s) }
+        }
+        "ScriptSomBorderWidth" => {
+            let s = j.to_text(v)?
+            let b = j.host.x.dom.want(n, "border", 0) ?? return
+            if j.host.x.dom.child(b, "edge") is .None { let _ = j.host.x.dom.want(b, "edge", 0) }
+            for e in j.host.x.dom.children(b, "edge") { j.host.x.dom.set_attr(e, "thickness", s) }
+        }
+        "Subform.locale" => j.xfa_set_attr(n, "locale", j.to_text(v)?)
+        "InstanceManager.count" => j.xfa_count(n, j.to_i32(v)?)?
+        "Occur.min" => j.xfa_set_attr(n, "min", "${j.to_i32(v)?}")
+        "Occur.max" => j.xfa_set_attr(n, "max", "${j.to_i32(v)?}")
+        "Tree.nodes" => fail j.error(P_Error, "Unable to set ")
+        "Packet.content" => {
+            let s = j.to_text(v)?
+            j.host.x.dom.nodes[n.to_u64()].text.push(s)
+        }
+        "Form.checksumS" => j.host.x.dom.set_attr(n, "checksum", j.to_text(v)?)
+        "className" | "ScriptSomDefaultValue_Read" | "Field.length" | "Field.parentSubform" | "ScriptSomDataNode" | "Subform.instanceManager" | "InstanceManager.min" | "InstanceManager.max" => fail j.xfa_refuse()
+        "Tree.all" | "Tree.classAll" | "Tree.index" | "Tree.classIndex" | "Tree.parent" | "Tree.somExpression" => fail j.xfa_refuse()
+        "Node.isContainer" | "Node.isNull" | "Node.model" | "Node.ns" | "Node.oneOfChild" | "Script.stateless" | "ExclGroup.errorText" => fail j.xfa_refuse()
+        "LayoutPseudoModel.ready" => fail j.error(P_Error, "Unable to set ready value.")
+        _ => {
+            if how.starts_with("EventPseudoModel.") { j.xfa_event_set(attr, v)? }
+            if how.starts_with("HostPseudoModel.") { j.xfa_host_set(attr, v)? }
+        }
+    }
+}
+
+/// Remembers if a field was last set to null, and before that.
+fn Js.xfa_null(mut j: Js, n: u32, null: bool) {
+    if j.host.x.nulls.contains(n) { let _ = j.host.x.old_nulls.insert(n) } else { let _ = j.host.x.old_nulls.remove(n) }
+    if null { let _ = j.host.x.nulls.insert(n) } else { let _ = j.host.x.nulls.remove(n) }
+}
+
+/// Sets an attribute by the kind of value it takes.
+fn Js.xfa_set_attr(mut j: Js, n: u32, key: str, v: str) {
+    let s = v.clone()
+    if j.host.x.dom.kind(n).spec(key) is .Some(p) {
+        // b: yes or no; i: a number.
+        if p.kind == 98 { s = if v == "0" { "0" } else { "1" } }
+        if p.kind == 105 { s = "${to_num_text(v).round().to_i64()}" }
+    }
+    if j.host.x.dom.attr(n, key) == s && j.host.x.dom.own_attr(n, key) is .Some(_) { return }
+    j.host.x.dom.set_attr(n, key, s)
+    j.host.x.stale = true
+}
+
+/// Changes a value: a field's, or that of anything inside one, or of data.
+fn Js.xfa_write(mut j: Js, n: u32, s: str) {
+    let o = j.host.x.dom.owner(n)
+    let form = j.host.x.dom.nodes[n.to_u64()].packet is .Form
+    if form && o != NIL {
+        let own = o == n
+        // The value itself, and not a caption or an item.
+        if !own { if j.host.x.dom.child(o, "value") is .Some(v) { own = j.host.x.dom.holds(v, n) } }
+        if own {
+            if (j.host.x.dom.content(o) ?? "") == s && j.host.x.dom.nodes[o.to_u64()].data == NIL { return }
+            j.host.x.dom.put(o, s)
+            j.xfa_changed(o)
+            return
+        }
+    }
+    j.host.x.dom.set_text(n, s)
+    j.host.x.stale = true
+    for f in j.host.x.dom.nodes[n.to_u64()].shown.clone() {
+        j.host.x.dom.put_shown(f, j.host.x.dom.from_data(f, s))
+        j.xfa_changed(f)
+    }
+}
+
+fn Js.xfa_message(mut j: Js, n: u32, name: str) -> Val {
+    let v = j.host.x.dom.want(n, "validate", 0) ?? return .Undef
+    j.str(j.host.x.dom.message_of(v, name))
+}
+
+fn Js.xfa_set_message(mut j: Js, n: u32, name: str, s: str) {
+    let had = j.host.x.dom.child(n, "validate") is .Some(_)
+    let v = j.host.x.dom.want(n, "validate", 0) ?? return
+    let m = j.host.x.dom.want(v, "message", 0) ?? return
+    let t = NIL
+    for c in j.host.x.dom.children(m, "text") { if j.host.x.dom.name(c) == name { t = c } }
+    if t == NIL {
+        t = j.host.x.dom.add(.Form, "text")
+        j.host.x.dom.set_attr(t, "name", name)
+        j.host.x.dom.append(m, t)
+    }
+    j.host.x.dom.set_text(t, s)
+    if had { j.xfa_changed(n) }
+}
+
+// The event and the host.
+
+fn Js.xfa_event_get(mut j: Js, name: str) -> Val {
+    let .Some(e) = j.host.x.ev.clone() else { return .Undef }
+    match name {
+        "cancelAction" => .Bool(e.cancel)
+        "change" => j.str(e.change)
+        "commitKey" => .Num(e.commit.to_f64())
+        "fullText" => j.str(e.full)
+        "keyDown" => .Bool(e.key_down)
+        "modifier" => .Bool(e.modifier)
+        "newContentType" => j.str(e.new_type)
+        "newText" => j.str(e.text())
+        "prevContentType" => j.str(e.old_type)
+        "prevText" => j.str(e.old)
+        "reenter" => .Bool(e.reenter)
+        "selStart" => .Num(e.start.to_f64())
+        "selEnd" => .Num(e.end.to_f64())
+        "shift" => .Bool(e.shift)
+        "soapFaultCode" => j.str(e.fault_code)
+        "soapFaultString" => j.str(e.fault)
+        _ => .Undef
+    }
+}
+
+fn Js.xfa_event_set(mut j: Js, name: str, v: Val) fails { Stop } {
+    if !(name is "cancelAction" | "change" | "selStart" | "selEnd") { return }
+    let .Some(e) = j.host.x.ev.clone() else { return }
+    let most = utf16(e.old).len().to_i32()
+    match name {
+        "cancelAction" => e.cancel = j.truthy(v)
+        "change" => e.change = j.to_text(v)?
+        "selStart" => {
+            e.start = std.num.clamp(j.to_i32(v)?, 0, most)
+            e.end = std.num.max(e.start, e.end)
+        }
+        _ => {
+            e.end = std.num.clamp(j.to_i32(v)?, 0, most)
+            e.start = std.num.min(e.start, e.end)
+        }
+    }
+    j.host.x.ev = .Some(e)
+}
+
+fn Js.xfa_host_get(mut j: Js, name: str) -> Val {
+    match name {
+        "appType" => j.str("Exchange")
+        "calculationsEnabled" => .Bool(j.host.x.calculates)
+        "validationsEnabled" => .Bool(j.host.x.validates)
+        "currentPage" => .Num(j.host.x.page.to_f64())
+        "language" | "platform" | "title" => j.str("")
+        "numPages" => .Num(j.host.x.laid.pages.len().to_f64())
+        "variation" => j.str("Full")
+        "version" => j.str("11")
+        "name" => j.str("Acrobat")
+        _ => .Undef
+    }
+}
+
+fn Js.xfa_host_set(mut j: Js, name: str, v: Val) fails { Stop } {
+    match name {
+        "calculationsEnabled" => j.host.x.calculates = j.truthy(v)
+        "validationsEnabled" => j.host.x.validates = j.truthy(v)
+        "currentPage" => j.xfa_turn_to(j.to_i32(v)?)
+        "title" => {}
+        "appType" | "name" => fail j.xfa_refuse()
+        _ => fail j.error(P_Error, "Unable to set $name value.")
+    }
+}
+
+fn Js.xfa_turn_to(mut j: Js, page: i32) {
+    if page < 0 || page.to_u64() >= j.host.x.laid.pages.len() { return }
+    j.host.x.page = page
+    j.host.log.push(.GoTo { page: page.to_i64(), fit: "", args: [] })
+}
+
+// Scripts.
+
+/// Runs a script of the form with an element as `this`.
+fn Js.xfa_script(mut j: Js, n: u32, code: str, calc: bool) -> Val fails { Stop } {
+    if j.host.x.runner is .Undef {
+        let was = std.mem.replace(mut j.host.x.this, NIL)
+        let r = try j.eval("(function () { return eval(arguments[0]); })")
+        j.host.x.this = was
+        j.host.x.runner = r?
+    }
+    let text = code.clone()
+    if calc {
+        let .Some(t) = bloodpdf.xfa.calc_to_js(code) else { fail j.error(P_Error, "Compiler error.") }
+        text = t
+    }
+    let this = j.xfa_obj(n)?
+    let s = j.str(text)
+    let old = std.mem.replace(mut j.host.x.this, n)
+    let old_calc = std.mem.replace(mut j.host.x.calc, calc)
+    let r = try j.call(j.host.x.runner, this, [s])
+    j.host.x.this = old
+    j.host.x.calc = old_calc
+    r?
+}
+
+/// Runs a script in `variables` the first time it's needed, and keeps what it declares.
+fn Js.xfa_scope(mut j: Js, n: u32) fails { Stop } {
+    if !j.host.x.dom.is(n, "script") || j.host.x.scopes.contains(n) { return }
+    let p = j.host.x.dom.up(n)
+    if p == NIL || !j.host.x.dom.is(p, "variables") { return }
+    let code = j.host.x.dom.content(n) ?? ""
+    let calc = !is_js_type(j.host.x.dom.attr(n, "contentType"))
+    if calc { return }
+    let o = j.plain()
+    let _ = j.host.x.scopes.insert(n, o)
+    let text: str = "(function () {\n$code\n;return {"
+    for v in declared(code) { text.push("get $v() { return $v; }, set $v(_) { $v = _; }, ") }
+    text.push("__proto__: null}; })")
+    let up = j.host.x.dom.up(p)
+    let this = j.xfa_obj(up)?
+    let old = std.mem.replace(mut j.host.x.this, up)
+    let old_calc = std.mem.replace(mut j.host.x.calc, false)
+    let f = try j.eval(text)
+    let r: std.Result<Val, Stop> = .Err(.Throw)
+    if f is .Ok(g) { r = try j.call(g, this, []) }
+    j.host.x.this = old
+    j.host.x.calc = old_calc
+    match r {
+        .Ok(v) => { if v is .Obj(s) { let _ = j.host.x.scopes.insert(n, s) } }
+        .Err(e) => {
+            if j.halted != "" { fail e }
+            let m = j.exception_text()
+            j.host.log.push(.Failed(m))
+        }
+    }
+}
+
+/// The names a script declares at its top level.
+fn declared(code: str) -> Vec<str> {
+    let keep: Option<(Atoms, Vec<Scope>)> = .None
+    let out: Vec<str> = []
+    let r = try parse(utf16(code), Atoms { map: Map.new(), text: [] }, [], Entry { scope: NONE, strict: false, eval: true }, mut keep)
+    if r is .Ok(p) { for v in p.vars {
+        let s = p.atoms.str(v.atom)
+        if !out.contains(s) { out.push(s) }
+    } }
+    out
+}
