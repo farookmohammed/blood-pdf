@@ -1,4 +1,4 @@
-/// The MQ arithmetic decoder that JBIG2 and JPEG 2000 share.
+/// The MQ arithmetic coder, both ways, that JBIG2 and JPEG 2000 share.
 namespace bloodpdf
 
 /// Probability of the less probable symbol, by state.
@@ -75,4 +75,71 @@ fn Mq.bit(mut m: Mq, d: [u8], mut cx: Vec<u8>, i: u64) -> u8 {
         if m.a & 0x8000 != 0 { break }
     }
     out
+}
+
+/// The encoder. The last byte of `out` may still take a carry; its first byte is a dummy.
+struct MqOut { out: Vec<u8>, c: u32, a: u32, ct: u32 }
+
+fn MqOut.new() -> MqOut { MqOut { out: [0], c: 0, a: 0x8000, ct: 12 } }
+
+priv fn MqOut.byte_out(mut m: MqOut) {
+    let k = m.out.len() - 1
+    let stuff = m.out[k] == 255
+    if !stuff && m.c >= 0x800_0000 {
+        m.out[k] += 1
+        m.c = m.c & 0x7FF_FFFF
+        stuff = m.out[k] == 255
+    }
+    // A byte after 0xFF holds seven bits.
+    if stuff {
+        m.out.push((m.c >> 20).to_u8())
+        m.c = m.c & 0xF_FFFF
+        m.ct = 7
+    } else {
+        m.out.push((m.c >> 19).to_u8())
+        m.c = m.c & 0x7_FFFF
+        m.ct = 8
+    }
+}
+
+/// Encodes bit `v` in context `i`, whose bytes are as in `Mq.bit`.
+fn MqOut.bit(mut m: MqOut, mut cx: Vec<u8>, i: u64, v: u8) {
+    let s = cx[i]
+    let k = (s >> 1).to_u64()
+    let mps = s & 1
+    let qe = MQ_QE[k]
+    m.a -= qe
+    if v == mps {
+        if m.a & 0x8000 != 0 {
+            m.c += qe
+            return
+        }
+        if m.a < qe { m.a = qe } else { m.c += qe }
+        cx[i] = (MQ_NEXT_MPS[k] << 1) | mps
+    } else {
+        if m.a < qe { m.c += qe } else { m.a = qe }
+        let flip = if k == 0 || k == 6 || k == 14 { 1 - mps } else { mps }
+        cx[i] = (MQ_NEXT_LPS[k] << 1) | flip
+    }
+    while true {
+        m.a <<= 1
+        m.c <<= 1
+        m.ct -= 1
+        if m.ct == 0 { m.byte_out() }
+        if m.a & 0x8000 != 0 { break }
+    }
+}
+
+/// Ends the data. A final 0xFF is left out, since the decoder supplies it.
+fn MqOut.finish(mut m: MqOut) -> Vec<u8> {
+    let top = m.c + m.a
+    m.c = m.c | 0xFFFF
+    if m.c >= top { m.c -= 0x8000 }
+    m.c <<= m.ct
+    m.byte_out()
+    m.c <<= m.ct
+    m.byte_out()
+    let n = m.out.len()
+    if m.out[n - 1] == 255 { n -= 1 }
+    m.out.view_of()[1..n].to_vec()
 }

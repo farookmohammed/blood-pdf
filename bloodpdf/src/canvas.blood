@@ -484,10 +484,11 @@ priv fn image_dict(w: u64, h: u64, space: str, bits: i64) -> Dict {
     m
 }
 
-/// Adds a JPEG (kept as it is) or PNG file.
+/// Adds an image file of any kind that `decode_image` reads. A JPEG is kept as it is, unless it's one
+/// of the kinds that PDF doesn't allow: arithmetic-coded or with more than 8 bits.
 pub fn Doc.add_image(mut d: Doc, file: [u8]) -> Id fails { Error } {
-    if jpeg_info(file) is .Some(info) {
-        let (w, h, n) = info
+    if jpeg_frame(file) is .Some(f) && f.kind <= 2 && f.bits == 8 {
+        let (w, h, n) = (f.w, f.h, f.n)
         let m = image_dict(w, h, if n == 1 { "DeviceGray" } else if n == 3 { "DeviceRGB" } else { "DeviceCMYK" }, 8)
         m.set("Filter", name("DCTDecode"))
         // Adobe CMYK files hold inverted ink values.
@@ -506,6 +507,39 @@ pub fn Doc.add_raster(mut d: Doc, r: Raster) -> Id fails { Error } {
         m.set("SMask", a.obj())
     }
     d.add(.Stream(Stream { dict: m, data: r.data.clone() }))
+}
+
+/// Adds pixels compressed as JPEG 2000; an alpha channel becomes a soft mask without loss.
+pub fn Doc.add_raster_jpx(mut d: Doc, r: Raster, o: JpxOptions) -> Id fails { Error } {
+    if r.n != 1 && r.n != 3 && r.n != 4 { fail .Invalid("image with ${r.n} components") }
+    let data = encode_jpx(Raster { w: r.w, h: r.h, n: r.n, data: r.data.clone(), alpha: [] }, o)?
+    let m = image_dict(r.w, r.h, if r.n == 1 { "DeviceGray" } else if r.n == 3 { "DeviceRGB" } else { "DeviceCMYK" }, 8)
+    m.set("Filter", name("JPXDecode"))
+    if r.alpha.len() > 0 {
+        let a = d.add(.Stream(Stream { dict: image_dict(r.w, r.h, "DeviceGray", 8), data: r.alpha.clone() }))
+        m.set("SMask", a.obj())
+    }
+    d.add(.Stream(Stream { dict: m, data }))
+}
+
+/// Adds black and white images with JBIG2 compression, without loss. Letters and other shapes that
+/// repeat are stored once for all of them, so add the pages of a scanned document together.
+pub fn Doc.add_bitmaps_jbig2(mut d: Doc, pages: [Bitmap]) -> Vec<Id> fails { Error } {
+    let e = encode_jbig2(pages)?
+    let shared: Option<Id> = .None
+    if e.globals.len() > 0 { shared = .Some(d.add(.Stream(Stream { dict: Dict.new(), data: e.globals.clone() }))) }
+    let out: Vec<Id> = []
+    for i in 0..pages.len() {
+        let m = image_dict(pages[i].w, pages[i].h, "DeviceGray", 1)
+        m.set("Filter", name("JBIG2Decode"))
+        if shared is .Some(g) {
+            let p = Dict.new()
+            p.set("JBIG2Globals", g.obj())
+            m.set("DecodeParms", .Dict(move p))
+        }
+        out.push(d.add(.Stream(Stream { dict: m, data: e.pages[i].clone() })))
+    }
+    out
 }
 
 /// Adds a black and white image with CCITT Group 4 compression.
