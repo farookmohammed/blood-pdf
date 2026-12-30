@@ -50,7 +50,7 @@ fn Doc.field_attr(d: Doc, m: Dict, key: str) -> Obj {
     .Null
 }
 
-priv fn Doc.acro(d: Doc) -> Dict {
+fn Doc.acro(d: Doc) -> Dict {
     if d.get(d.trailer, "Root") is .Dict(c) { if d.get_dict(c, "AcroForm") is .Some(f) { return f.to_owned() } }
     Dict.new()
 }
@@ -117,7 +117,7 @@ priv fn Doc.walk_field(d: Doc, o: Obj, prefix: str, mut out: Vec<Field>, mut see
     })
 }
 
-priv fn field_kind(ft: str, flags: i64) -> FieldKind {
+fn field_kind(ft: str, flags: i64) -> FieldKind {
     match ft {
         "Tx" => .Text
         "Btn" => if flags & FIELD_BUTTON != 0 { .Button } else if flags & FIELD_RADIO != 0 { .Radio } else { .Checkbox }
@@ -142,7 +142,7 @@ fn Doc.obj_text(d: Doc, o: Obj) -> str {
     }
 }
 
-priv fn Doc.value_texts(d: Doc, v: Obj) -> Vec<str> {
+fn Doc.value_texts(d: Doc, v: Obj) -> Vec<str> {
     match d.resolve(v) {
         .Null | .Dict(_) => []
         .Arr(xs) => {
@@ -155,7 +155,7 @@ priv fn Doc.value_texts(d: Doc, v: Obj) -> Vec<str> {
 }
 
 /// The state of a check box or radio button that isn't `Off`.
-priv fn Doc.on_state(d: Doc, w: Dict) -> str {
+fn Doc.on_state(d: Doc, w: Dict) -> str {
     if d.get_dict(w, "AP") is .Some(ap) {
         for which in ["N", "D"] { if d.get_dict(ap, which) is .Some(m) { for k in m.keys { if k != "Off" { return k.clone() } } } }
     }
@@ -178,7 +178,7 @@ priv fn paint_of(v: [f64]) -> Color {
 }
 
 /// The font a widget's default appearance names, or Helvetica when that can't show `s`.
-priv fn Doc.widget_font(d: Doc, form: Dict, w: Dict, n: str, s: str, mut c: Canvas) -> Option<OutFont> {
+fn Doc.widget_font(d: Doc, form: Dict, w: Dict, n: str, s: str, mut c: Canvas) -> Option<OutFont> {
     let hold: Obj = .Null
     for place in [d.field_attr(w, "DR"), form.take_copy("DR")] {
         if !(hold is .Null) { continue }
@@ -420,7 +420,7 @@ priv fn auto_size(f: OutFont, s: str, w: f64, h: f64) -> f64 {
     fclamp(k, 4.0, 144.0)
 }
 
-priv fn Doc.option_pair(d: Doc, x: Obj) -> (str, str) {
+fn Doc.option_pair(d: Doc, x: Obj) -> (str, str) {
     if d.resolve(x) is .Arr(p) {
         if p.len() >= 2 {
             let (a, b) = (d.obj_text(p[0]), d.obj_text(p[1]))
@@ -517,7 +517,7 @@ priv fn Doc.fill(mut d: Doc, full: str, value: [str], font: Option<OutFont>) fai
 }
 
 /// Draws the on and off looks of a check box or radio button.
-priv fn Doc.make_states(mut d: Doc, w: Id, on: str) {
+fn Doc.make_states(mut d: Doc, w: Id, on: str) {
     let looks: Vec<Option<Stream>> = []
     if d.dict_at(w) is .Some(m) { for s in [on.clone(), "Off"] { looks.push(d.widget_look(m, [], s)) } }
     if looks.len() < 2 { return }
@@ -532,7 +532,7 @@ priv fn Doc.make_states(mut d: Doc, w: Id, on: str) {
     d.set_at(w, "AP", .Dict(move ap))
 }
 
-priv fn Doc.redraw(mut d: Doc, f: Field, value: [str], font: Option<OutFont>) {
+fn Doc.redraw(mut d: Doc, f: Field, value: [str], font: Option<OutFont>) {
     for w in f.widgets {
         let s: Option<Stream> = .None
         if d.dict_at(w) is .Some(m) { s = d.widget_look_with(m, value, "", font) }
@@ -759,8 +759,16 @@ pub fn Doc.add_signature_field(mut d: Doc, page: Id, r: Rect, full: str) -> Id f
 
 /// The form's values as an FDF file.
 pub fn Doc.export_fdf(d: Doc) -> Vec<u8> {
+    let all: Set<str> = Set.new()
+    for f in d.fields() { let _ = all.insert(f.name.clone()) }
+    d.fdf_of(all)
+}
+
+/// The values of some of the fields as an FDF file.
+fn Doc.fdf_of(d: Doc, which: Set<str>) -> Vec<u8> {
     let xs: Vec<Obj> = []
     for f in d.fields() {
+        if !which.contains(f.name) { continue }
         if f.flags & FIELD_NO_EXPORT != 0 || f.kind is .Button | .Signature | .Unknown { continue }
         let m = Dict.new()
         m.set("T", text(f.name))

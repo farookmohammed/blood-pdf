@@ -1,0 +1,488 @@
+/// JavaScript: the `AF` functions that forms made by Acrobat call to format, check and add up.
+namespace bloodpdf.js
+
+const DATE_FORMATS: [str; 14] = ["m/d", "m/d/yy", "mm/dd/yy", "mm/yy", "d-mmm", "d-mmm-yy", "dd-mmm-yy", "yy-mm-dd", "mmm-yy", "mmmm-yy", "mmm d, yyyy", "mmmm d, yyyy", "m/d/yy h:MM tt", "m/d/yy HH:MM"]
+const TIME_FORMATS: [str; 4] = ["HH:MM", "h:MM tt", "HH:MM:ss", "h:MM:ss tt"]
+const TOO_LONG: str = "The input value is too long."
+
+fn Js.warn(mut j: Js, who: str, what: str) { j.host.log.push(.Alert { text: what.clone(), title: who.clone(), icon: 3, kind: 0 }) }
+
+/// The number a text begins with, or 0.
+fn number_in(s: str) -> f64 {
+    let (x, n) = leading_num(utf16(s.trim()))
+    if n == 0 { 0.0 } else { x }
+}
+
+fn Js.event_text(mut j: Js, msg: str) -> str fails { Stop } {
+    if j.host.ev.value is .Some(s) { return s.clone() }
+    fail j.oops(msg)
+}
+
+/// A number stays one; other text is kept.
+fn Js.coerce(mut j: Js, s: str) -> Val {
+    if s == "" { return j.str("") }
+    if s == "NaN" { return .Num(std.f64.NAN) }
+    let x = text_num(utf16(s))
+    if x.is_nan() { j.str(s) } else { .Num(x) }
+}
+
+fn style_of(n: i32) -> i32 { if n >= 0 && n < 4 { n } else { 0 } }
+
+/// Puts a mark between groups of three digits. `s` starts with its digits.
+fn thousands(s: str, mark: str) -> str {
+    let b: [u8] = s
+    let n: u64 = 0
+    while n < b.len() && b[n] >= '0' && b[n] <= '9' { n += 1 }
+    let out: str = ""
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push(mark) }
+        out.push_byte(b[i])
+    }
+    out.push(s[n..])
+    out
+}
+
+/// A number in one of Acrobat's separator styles, without its sign.
+fn styled(x: f64, places: u64, style: i32) -> str {
+    let s = fixed_text(x.abs(), places)
+    if style == 2 || style == 3 { s = s.replace(".", ",") }
+    match style {
+        0 => thousands(s, ",")
+        2 => thousands(s, ".")
+        1 | 3 => s
+        _ => thousands(s, "'")
+    }
+}
+
+// pdf AFNumber_Format
+fn af_number_format(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 6 { fail j.oops(PARAMS) }
+    let s = j.event_text("No event handler")?.trim().clone()
+    if s == "" { return .Undef }
+    let places = std.num.min(j.to_i32(j.arg(a, 0))?.to_i64().abs().to_u64(), 15)
+    let style = style_of(j.to_i32(j.arg(a, 1))?)
+    let minus = style_of(j.to_i32(j.arg(a, 2))?)
+    let coin = j.to_text(j.arg(a, 4))?
+    let first = j.truthy(j.arg(a, 5))
+    let x = number_in(s.replace(",", "."))
+    // The nudge makes halves such as 1.005 round up.
+    if places > 0 { x += 0.000000000000001 }
+    let t = styled(if x.is_finite() { x } else { 0.0 }, places, style)
+    t = if first { "$coin$t" } else { "$t$coin" }
+    if x < 0.0 {
+        if minus == 0 { t = "-$t" } else if minus >= 2 { t = "($t)" }
+    }
+    j.host.ev.value = .Some(t)
+    .Undef
+}
+
+/// If text that has only `.` marks is a number, or empty.
+fn is_number(s: str) -> bool {
+    let u = utf16(s.trim())
+    let dot = false
+    let exp = false
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i]
+        if c == '.' || c == ',' {
+            if dot { return false }
+            dot = true
+        } else if c == '-' || c == '+' { if i != 0 { return false } } else if c == 'e' || c == 'E' {
+            if exp { return false }
+            i += 1
+            if i >= u.len() || !(u[i] is '+' | '-') { return false }
+            exp = true
+        } else if !is_digit16(c) { return false }
+        i += 1
+    }
+    true
+}
+
+// pdf AFNumber_Keystroke
+// pdf AFPercent_Keystroke
+fn af_number_keystroke(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 2 { fail j.oops(PARAMS) }
+    let s = j.event_text(GONE)?
+    if j.host.ev.will_commit {
+        if s.trim() == "" { return .Undef }
+        if !is_number(s.replace(",", ".")) {
+            j.host.ev.rc = false
+            j.warn("AFNumber_Keystroke", BAD_INPUT)
+            fail j.oops(BAD_INPUT)
+        }
+        return .Undef
+    }
+    let u = utf16(s)
+    let (from, to) = j.host.ev.selection(u.len())
+    let picked = u[from..to].to_vec()
+    let minus: u16 = '-'
+    let has_sign = has16(u, minus) && !has16(picked, minus)
+    if has_sign && picked.len() > 0 && from == 0 {
+        j.host.ev.rc = false
+        return .Undef
+    }
+    let style = style_of(j.to_i32(j.arg(a, 1))?)
+    let mark: u16 = if style >= 2 { ',' } else { '.' }
+    let has_mark = has16(u, mark)
+    let new = utf16(j.host.ev.change)
+    for i in 0..new.len() {
+        let c = new[i]
+        let ok = if c == mark { !has_mark } else if c == '-' { !has_sign && i == 0 && from == 0 } else { is_digit16(c) }
+        if !ok {
+            j.host.ev.rc = false
+            return .Undef
+        }
+        if c == mark { has_mark = true }
+        if c == '-' { has_sign = true }
+    }
+    j.host.ev.value = .Some(j.host.ev.merged())
+    .Undef
+}
+
+/// The selection, kept within a value of `n` units.
+fn Event.selection(e: Event, n: u64) -> (u64, u64) {
+    let from = std.num.min(std.num.max(e.sel_start, 0).to_u64(), n)
+    let to = if e.sel_end < 0 { n } else { std.num.min(e.sel_end.to_u64(), n) }
+    (from, std.num.max(from, to))
+}
+
+/// The value with the typed text put in.
+fn Event.merged(e: Event) -> str {
+    let u = utf16(e.value ?? "")
+    let (from, to) = e.selection(u.len())
+    let out = u[..from].to_vec()
+    add16(mut out, utf16(e.change))
+    add16(mut out, u[to..])
+    utf8(out)
+}
+
+// pdf AFPercent_Format
+fn af_percent_format(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 2 { fail j.oops(PARAMS) }
+    let s = j.event_text(GONE)?
+    let places = j.to_i32(j.arg(a, 0))?
+    let style = j.to_i32(j.arg(a, 1))?
+    let first = a.n > 2 && j.truthy(j.arg(a, 2))
+    if places < 0 || style < 0 || style > 49 { fail j.oops(BAD_VALUE) }
+    if places > 512 {
+        j.host.ev.value = .Some("%")
+        return .Undef
+    }
+    let x = number_in(s) * 100.0
+    if !x.is_finite() { x = 0.0 }
+    let t = styled(x, places.to_u64(), style)
+    if x < 0.0 { t = "-$t" }
+    j.host.ev.value = .Some(if first { "%$t" } else { "$t%" })
+    .Undef
+}
+
+fn no_date(f: str) -> str { "The input value can't be parsed as a valid date/time ($f)." }
+
+/// The format in the argument: itself, or a place in a list.
+fn Js.format_arg(mut j: Js, a: Args, list: [str]) -> str fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    if list.len() == 0 { return j.to_text(j.arg(a, 0))? }
+    let n = j.to_i32(j.arg(a, 0))?
+    if n >= 0 && n.to_u64() < list.len() { list[n.to_u64()].clone() } else { list[0].clone() }
+}
+
+fn Js.date_format(mut j: Js, f: str) -> Val fails { Stop } {
+    let s = j.event_text(GONE)?
+    if s == "" { return .Undef }
+    let t: f64 = 0.0
+    if s.contains("GMT") {
+        t = j.parse_date(utf16(s)) + j.zone
+        if t.is_nan() { t = written_gmt(s) }
+    } else { t = j.scan_date(utf16(s), utf16(f)).0 }
+    if t.is_nan() {
+        j.warn("AFDate_FormatEx", no_date(f))
+        fail j.oops("The input value can't be parsed as a valid date/time (%ls).")
+    }
+    j.host.ev.value = .Some(date_by_format(t, utf16(f)))
+    .Undef
+}
+
+/// Text such as `Tue Aug 11 14:24:16 GMT+08002009`.
+fn written_gmt(s: str) -> f64 {
+    let p: Vec<str> = []
+    for w in s.replace(":", " ").split(" ") { p.push(w.clone()) }
+    if p.len() != 8 { return std.f64.NAN }
+    let m: f64 = 0.0
+    for i in 0u64..12 { if MONTHS[i] == p[1] { m = i.to_f64() } }
+    time_of(day_of(number_in(p[7]), m, number_in(p[2])), number_in(p[3]), number_in(p[4]), number_in(p[5]), 0.0)
+}
+
+fn Js.date_keystroke(mut j: Js, f: str) -> Val fails { Stop } {
+    if !j.host.ev.will_commit { return .Undef }
+    let s = j.event_text(GONE)?
+    if s == "" { return .Undef }
+    let (t, wrong) = j.scan_date(utf16(s), utf16(f))
+    if wrong || t.is_nan() {
+        j.warn("AFDate_KeystrokeEx", no_date(f))
+        j.host.ev.rc = false
+    }
+    .Undef
+}
+
+// pdf AFDate_FormatEx
+// pdf AFTime_FormatEx
+fn af_date_format_ex(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.format_arg(a, [])?
+    j.date_format(f)?
+}
+
+// pdf AFDate_KeystrokeEx
+// pdf AFTime_KeystrokeEx
+fn af_date_keystroke_ex(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops("AFDate_KeystrokeEx's parameter size not correct") }
+    let f = j.format_arg(a, [])?
+    j.date_keystroke(f)?
+}
+
+// pdf AFDate_Format
+fn af_date_format(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.format_arg(a, DATE_FORMATS)?
+    j.date_format(f)?
+}
+
+// pdf AFDate_Keystroke
+fn af_date_keystroke(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.format_arg(a, DATE_FORMATS)?
+    j.date_keystroke(f)?
+}
+
+// pdf AFTime_Format
+fn af_time_format(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.format_arg(a, TIME_FORMATS)?
+    j.date_format(f)?
+}
+
+// pdf AFTime_Keystroke
+fn af_time_keystroke(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.format_arg(a, TIME_FORMATS)?
+    j.date_keystroke(f)?
+}
+
+// pdf AFSpecial_Format
+fn af_special_format(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let s = utf16(j.event_text(GONE)?)
+    let f: str = match j.to_i32(j.arg(a, 0))? {
+        0 => "99999"
+        1 => "99999-9999"
+        2 => if mask_text(utf16("9999999999"), s).len() >= 10 { "(999) 999-9999" } else { "999-9999" }
+        3 => "999-99-9999"
+        _ => ""
+    }
+    j.host.ev.value = .Some(utf8(mask_text(utf16(f), s)))
+    .Undef
+}
+
+fn fits_mask(c: u16, m: u16) -> bool {
+    match m {
+        '9' => is_digit16(c)
+        'A' => is_alpha16(c)
+        'O' => is_digit16(c) || is_alpha16(c)
+        'X' => true
+        _ => c == m
+    }
+}
+
+fn Js.masked(mut j: Js, f: str) -> Val fails { Stop } {
+    let s = utf16(j.event_text(GONE)?)
+    if f == "" { return .Undef }
+    let m = utf16(f)
+    let who = "AFSpecial_KeystrokeEx"
+    if j.host.ev.will_commit {
+        if s.len() == 0 { return .Undef }
+        if s.len() > m.len() {
+            j.warn(who, TOO_LONG)
+            j.host.ev.rc = false
+            return .Undef
+        }
+        let n: u64 = 0
+        while n < s.len() && fits_mask(s[n], m[n]) { n += 1 }
+        if n != m.len() {
+            j.warn(who, BAD_INPUT)
+            j.host.ev.rc = false
+        }
+        return .Undef
+    }
+    let new = utf16(j.host.ev.change)
+    if new.len() == 0 { return .Undef }
+    let (from, to) = j.host.ev.selection(s.len())
+    if s.len() + new.len() - (to - from) > m.len() || from + new.len() > m.len() {
+        j.warn(who, TOO_LONG)
+        j.host.ev.rc = false
+        return .Undef
+    }
+    for i in 0..new.len() {
+        let k = m[from + i]
+        if !(k is '9' | 'A' | 'O' | 'X') { new[i] = k }
+        if !fits_mask(new[i], k) {
+            j.host.ev.rc = false
+            return .Undef
+        }
+    }
+    j.host.ev.change = utf8(new)
+    .Undef
+}
+
+// pdf AFSpecial_KeystrokeEx
+fn af_special_keystroke_ex(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 1 { fail j.oops(PARAMS) }
+    let _ = j.event_text(GONE)?
+    let f = j.to_text(j.arg(a, 0))?
+    j.masked(f)?
+}
+
+// pdf AFSpecial_Keystroke
+fn af_special_keystroke(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let s = j.event_text(GONE)?
+    let f: str = match j.to_i32(j.arg(a, 0))? {
+        0 => "99999"
+        1 | 3 => "999999999"
+        2 => if utf16(s).len() + utf16(j.host.ev.change).len() > 7 { "9999999999" } else { "9999999" }
+        _ => ""
+    }
+    j.masked(f)?
+}
+
+// pdf AFMergeChange
+fn af_merge_change(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let s = if !j.host.ev.will_commit { j.host.ev.merged() } else if j.host.ev.value is .Some(v) { v.clone() } else { "" }
+    j.str(s)
+}
+
+// pdf AFParseDateEx
+fn af_parse_date_ex(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 2 { fail j.oops(PARAMS) }
+    let s = j.to_units(j.arg(a, 0))?
+    let f = j.to_text(j.arg(a, 1))?
+    let t = j.scan_date(s, utf16(f)).0
+    if t.is_nan() {
+        j.warn("AFParseDateEx", no_date(f))
+        fail j.oops("The input value can't be parsed as a valid date/time (%ls).")
+    }
+    .Num(t)
+}
+
+fn combine(how: str, x: f64, y: f64) -> Option<f64> {
+    match std.text.upper(how) {
+        "AVG" | "SUM" => .Some(x + y)
+        "PRD" => .Some(x * y)
+        "MIN" => .Some(if x < y { x } else { y })
+        "MAX" => .Some(if x > y { x } else { y })
+        _ => .None
+    }
+}
+
+// pdf AFSimple
+fn af_simple(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 3 { fail j.oops(PARAMS) }
+    let how = j.to_text(j.arg(a, 0))?
+    let x = j.to_num(j.arg(a, 1))?
+    let y = j.to_num(j.arg(a, 2))?
+    if x.is_nan() || y.is_nan() { fail j.oops(BAD_VALUE) }
+    let .Some(v) = combine(how, x, y) else { fail j.oops(BAD_VALUE) }
+    .Num(if std.text.upper(how) == "AVG" { v / 2.0 } else { v })
+}
+
+// pdf AFMakeNumber
+fn af_make_number(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let s = j.to_text(j.arg(a, 0))?
+    let v = j.coerce(s.replace(",", "."))
+    if v is .Num(_) { v } else { .Num(0.0) }
+}
+
+// pdf AFSimple_Calculate
+fn af_simple_calculate(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 2 { fail j.oops(PARAMS) }
+    let how = std.text.upper(j.to_text(j.arg(a, 0))?)
+    let names: Vec<str> = []
+    if j.is_array(j.arg(a, 1))? { for v in j.collect_list(j.arg(a, 1))? { names.push(j.to_text(v)?) } } else if j.arg(a, 1) is .Str(s) {
+        for x in j.text(s).split(",") { names.push(x.trim().clone()) }
+    } else { fail j.oops(PARAMS) }
+    let sum: f64 = if how == "PRD" { 1.0 } else { 0.0 }
+    let count: u64 = 0
+    for full in names {
+        for f in j.host.under(full) {
+            let x: f64 = 0.0
+            match j.host.form[f].kind {
+                .Text | .Combo => x = number_in(j.host.value(f))
+                .Checkbox | .Radio => { for b in 0..j.host.form[f].widgets.len() { if x == 0.0 && j.host.is_on(f, b) { x = number_in(j.host.export_of(f, b)) } } }
+                .List => { if j.host.values(f, "V").len() <= 1 { x = number_in(j.host.value(f)) } }
+                _ => {}
+            }
+            if count == 0 && (how == "MIN" || how == "MAX") { sum = x }
+            let .Some(v) = combine(how, sum, x) else { fail j.oops(BAD_VALUE) }
+            sum = v
+            count += 1
+        }
+    }
+    if how == "AVG" && count > 0 { sum /= count.to_f64() }
+    sum = std.f64.floor(sum * 1000000.0 + 0.49) / 1000000.0
+    if j.host.ev.value is .Some(_) { j.host.ev.value = .Some(num_text(sum)) }
+    .Undef
+}
+
+// pdf AFRange_Validate
+fn af_range_validate(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 4 { fail j.oops(PARAMS) }
+    let s = j.event_text(GONE)?
+    if s == "" { return .Undef }
+    let x = number_in(s)
+    let low_on = j.truthy(j.arg(a, 0))
+    let lowest = j.to_num(j.arg(a, 1))?
+    let high_on = j.truthy(j.arg(a, 2))
+    let highest = j.to_num(j.arg(a, 3))?
+    if !(low_on && x < lowest) && !(high_on && x > highest) { return .Undef }
+    let l = j.to_text(j.arg(a, 1))?
+    let h = j.to_text(j.arg(a, 3))?
+    j.warn("AFRange_Validate", if low_on && high_on { "The input value must be greater than or equal to $l and less than or equal to $h." } else if low_on { "The input value must be greater than or equal to $l." } else { "The input value must be less than or equal to $h." })
+    j.host.ev.rc = false
+    .Undef
+}
+
+// pdf AFExtractNums
+fn af_extract_nums(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let s = j.to_text(j.arg(a, 0))?
+    if s.starts_with(".") || s.starts_with(",") { s = "0$s" }
+    let out: Vec<Val> = []
+    let part: str = ""
+    let b: [u8] = s
+    for c in b {
+        if c >= '0' && c <= '9' { part.push_byte(c) } else if part != "" {
+            out.push(j.str(part))
+            part = ""
+        }
+    }
+    if part != "" { out.push(j.str(part)) }
+    if out.len() == 0 { .Undef } else { j.array(out) }
+}
+
+fn has16(u: [u16], c: u16) -> bool {
+    for x in u { if x == c { return true } }
+    false
+}
+
+fn has_int(v: [i32], n: i32) -> bool {
+    for x in v { if x == n { return true } }
+    false
+}
+
+fn has_place(v: [u64], n: u64) -> bool {
+    for x in v { if x == n { return true } }
+    false
+}
+
+fn has_name(v: [str], s: str) -> bool {
+    for x in v { if x == s { return true } }
+    false
+}
+
+fn add16(mut out: Vec<u16>, u: [u16]) { for c in u { out.push(c) } }

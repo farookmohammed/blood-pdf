@@ -1,0 +1,566 @@
+/// JavaScript: the form behind the `Field` objects. Changing a value here runs the field's own
+/// scripts in PDFium's order: keystroke, validate, calculate, format.
+namespace bloodpdf.js
+
+const ANNOT_HIDDEN: i64 = 2
+const ANNOT_INVISIBLE: i64 = 1
+const ANNOT_PRINT: i64 = 4
+const ANNOT_NO_VIEW: i64 = 32
+
+/// Finds the form's fields and the pages their widgets are on.
+pub fn Js.load_form(mut j: Js) {
+    j.host.form = []
+    j.host.by_name = Map.new()
+    j.host.page_of = Map.new()
+    let at: Map<str, u64> = Map.new()
+    for f in j.host.doc.fields() {
+        // Fields of the same name are one field.
+        if at.get_view(f.name) is .Some(i) {
+            for w in f.widgets { j.host.form[i].widgets.push(w) }
+            continue
+        }
+        let i = j.host.form.len()
+        let _ = at.insert(f.name.clone(), i)
+        j.host.form.push(FormField { id: f.id, name: f.name.clone(), kind: f.kind, widgets: f.widgets.clone() })
+        let part: str = ""
+        j.host.name_field(part, i)
+        for c in f.name.split(".") {
+            if part != "" { part.push(".") }
+            part.push(c)
+            j.host.name_field(part, i)
+        }
+    }
+    let n: u64 = 0
+    for p in j.host.doc.pages() {
+        let ids: Vec<u32> = []
+        if j.host.doc.dict_at(p) is .Some(m) { if j.host.doc.get_arr(m, "Annots") is .Some(xs) { for x in xs { if x.as_ref() is .Some(r) { ids.push(r.num) } } } }
+        for i in ids { let _ = j.host.page_of.insert(i, n) }
+        n += 1
+    }
+}
+
+fn Host.name_field(mut h: Host, part: str, i: u64) {
+    let v: Vec<u64> = []
+    if h.by_name.get_view(part) is .Some(x) { v = x.to_owned() }
+    if v.len() == 0 || v[v.len() - 1] != i { v.push(i) }
+    let _ = h.by_name.insert(part.clone(), v)
+}
+
+/// The fields under a name: the field itself, or all below it.
+fn Host.under(h: Host, full: str) -> Vec<u64> {
+    if h.by_name.get_view(full) is .Some(v) { return v.to_owned() }
+    []
+}
+
+fn Host.dict_of(h: Host, f: u64) -> bloodpdf.Dict { h.dict(h.form[f].id) }
+
+fn Host.box_of(h: Host, f: u64, b: u64) -> bloodpdf.Dict { h.dict(h.form[f].widgets[b]) }
+
+fn Host.dict(h: Host, id: bloodpdf.Id) -> bloodpdf.Dict {
+    if h.doc.dict_at(id) is .Some(m) { return m.to_owned() }
+    bloodpdf.Dict.new()
+}
+
+fn Host.inner(h: Host, m: bloodpdf.Dict, key: str) -> bloodpdf.Dict {
+    if h.doc.get_dict(m, key) is .Some(x) { return x.to_owned() }
+    bloodpdf.Dict.new()
+}
+
+/// The place just after the last `mark`, or 0.
+fn after_last(s: str, mark: str) -> u64 {
+    let at = std.text.rfind(s, mark) catch { _ => return 0 }
+    at + mark.len()
+}
+
+/// If a widget is on a page.
+fn Host.placed(h: Host, w: bloodpdf.Id) -> bool { h.page_of.contains(w.num) }
+
+fn Host.flags(h: Host, f: u64) -> i64 { h.doc.field_attr(h.dict_of(f), "Ff").as_int() ?? 0 }
+
+/// The choices of a field, or the export values of its boxes.
+fn Host.options(h: Host, f: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if h.doc.resolve(h.doc.field_attr(h.dict_of(f), "Opt")) is .Arr(xs) { for x in xs { out.push(h.doc.option_pair(x)) } }
+    out
+}
+
+fn Host.values(h: Host, f: u64, key: str) -> Vec<str> { h.doc.value_texts(h.doc.field_attr(h.dict_of(f), key)) }
+
+/// The text of a choice's or text field's value.
+fn Host.value(h: Host, f: u64) -> str {
+    if h.form[f].kind is .Checkbox | .Radio {
+        for b in 0..h.form[f].widgets.len() { if h.is_on(f, b) { return h.export_of(f, b) } }
+        return "Off"
+    }
+    let v = h.values(f, "V")
+    if v.len() == 0 && !(h.form[f].kind is .Text) { v = h.values(f, "DV") }
+    if v.len() > 0 { v[0].clone() } else { "" }
+}
+
+fn Host.export_of(h: Host, f: u64, b: u64) -> str {
+    let o = h.options(f)
+    let s: str = if o.len() > 0 { if b < o.len() { o[b].0.clone() } else { "" } } else { h.doc.on_state(h.box_of(f, b)) }
+    if s == "" { "Yes" } else { s }
+}
+
+fn Host.is_on(h: Host, f: u64, b: u64) -> bool {
+    let w = h.box_of(f, b)
+    let s = h.doc.get_name(w, "AS")
+    s != "" && s != "Off" && s == h.doc.on_state(w)
+}
+
+/// The places of the chosen options; -1 for a value that isn't among them.
+fn Host.picks(h: Host, f: u64) -> Vec<i32> {
+    let o = h.options(f)
+    let out: Vec<i32> = []
+    for v in h.values(f, "V") {
+        if v == "" { continue }
+        let at: i32 = -1
+        for i in 0..o.len() { if at < 0 && o[i].0 == v { at = i.to_i32() } }
+        for i in 0..o.len() { if at < 0 && o[i].1 == v { at = i.to_i32() } }
+        out.push(at)
+    }
+    // `I` tells apart options with the same value.
+    if h.doc.resolve(h.doc.field_attr(h.dict_of(f), "I")) is .Arr(xs) {
+        if xs.len() == out.len() || h.values(f, "V").len() == 0 {
+            let same: Vec<i32> = []
+            let vs = h.values(f, "V")
+            for i in 0..xs.len() {
+                let n = h.doc.resolve(xs[i]).as_int() ?? -1
+                if n < 0 || n >= o.len().to_i64() { return out }
+                if vs.len() > 0 && o[n.to_u64()].0 != vs[i] { return out }
+                same.push(n.to_i32())
+            }
+            return same
+        }
+    }
+    out
+}
+
+fn Host.find_option(h: Host, f: u64, s: str) -> i32 {
+    let o = h.options(f)
+    for i in 0..o.len() { if o[i].0 == s { return i.to_i32() } }
+    for i in 0..o.len() { if o[i].1 == s { return i.to_i32() } }
+    -1
+}
+
+/// The action a field has for an event, `K`, `V`, `C` or `F` and so on. A widget's own comes first.
+fn Host.field_action(h: Host, f: u64, b: u64, key: str) -> bloodpdf.Obj {
+    if b < h.form[f].widgets.len() {
+        if h.doc.get_dict(h.box_of(f, b), "AA") is .Some(a) { if a.has(key) { return a.take_copy(key) } }
+    }
+    if h.doc.resolve(h.doc.field_attr(h.dict_of(f), "AA")) is .Dict(a) { return a.take_copy(key) }
+    .Null
+}
+
+fn Host.script_of(h: Host, o: bloodpdf.Obj) -> str {
+    if o is .Null { return "" }
+    if h.doc.action(o) is .Some(a) { if a is .JavaScript(s) { return s.clone() } }
+    ""
+}
+
+// Storing values, with no scripts.
+
+fn Host.store(mut h: Host, f: u64, s: str) {
+    let id = h.form[f].id
+    h.dirty = true
+    h.doc.set_at(id, "V", bloodpdf.text(s))
+    h.doc.remove_at(id, "RV")
+    if h.form[f].kind is .Combo {
+        let i = h.find_option(f, s)
+        if i < 0 { h.doc.remove_at(id, "I") } else {
+            h.doc.set_at(id, "V", bloodpdf.text(h.options(f)[i.to_u64()].0))
+            h.doc.set_at(id, "I", .Arr([.Int(i.to_i64())]))
+        }
+    }
+}
+
+fn Host.store_picks(mut h: Host, f: u64, picks: [i32]) {
+    let id = h.form[f].id
+    h.dirty = true
+    let o = h.options(f)
+    let vs: Vec<bloodpdf.Obj> = []
+    let at: Vec<bloodpdf.Obj> = []
+    let sorted: Vec<i32> = picks.to_vec()
+    sorted.sort()
+    for p in sorted {
+        if p < 0 || p.to_u64() >= o.len() { continue }
+        vs.push(bloodpdf.text(o[p.to_u64()].0))
+        at.push(.Int(p.to_i64()))
+    }
+    if vs.len() == 0 {
+        h.doc.remove_at(id, "V")
+        h.doc.remove_at(id, "I")
+        return
+    }
+    h.doc.set_at(id, "V", if vs.len() == 1 { vs[0].clone() } else { .Arr(vs) })
+    h.doc.set_at(id, "I", .Arr(at))
+}
+
+/// Turns one box on or off, and the others of its field off.
+fn Host.store_check(mut h: Host, f: u64, b: u64, on: bool) {
+    h.dirty = true
+    let id = h.form[f].id
+    let n = h.form[f].widgets.len()
+    let alike = h.flags(f) & 0x200_0000 != 0
+    let mine = h.export_of(f, b)
+    for i in 0..n {
+        let w = h.form[f].widgets[i]
+        let m = h.box_of(f, i)
+        let state = h.doc.on_state(m)
+        let drawn = false
+        if h.doc.get_dict(m, "AP") is .Some(ap) { if h.doc.get_dict(ap, "N") is .Some(_) { drawn = true } }
+        if !drawn { h.doc.make_states(w, state) }
+        let set = on && (i == b || (h.export_of(f, i) == mine && (alike || h.form[f].kind is .Checkbox)))
+        h.doc.set_at(w, "AS", bloodpdf.name(if set { state } else { "Off" }))
+    }
+    let v: str = if on { h.doc.on_state(h.box_of(f, b)) } else { "Off" }
+    h.doc.set_at(id, "V", bloodpdf.name(v))
+}
+
+// Values as scripts and people change them.
+
+/// Runs a field's script for an event and any actions chained to it.
+fn Js.run_field_script(mut j: Js, f: u64, b: u64, key: str, move ev: Event) -> Event fails { Stop } {
+    let o = j.host.field_action(f, b, key)
+    if o is .Null { return ev }
+    j.act(o, move ev)?
+}
+
+/// Asks the field's keystroke and validate scripts about a value. `None` when they refuse it.
+fn Js.before_change(mut j: Js, f: u64, s: str, typed: bool) -> Option<str> fails { Stop } {
+    let v = s.clone()
+    let full = j.host.form[f].name.clone()
+    for step in ["K", "V"] {
+        if j.host.script_of(j.host.field_action(f, 0, step)) == "" { continue }
+        let ev = Event.new(if step == "K" { .Keystroke } else { .Validate }, full)
+        ev.value = .Some(v.clone())
+        ev.rc = true
+        ev.will_commit = typed && step == "K"
+        ev.key_down = typed
+        if step == "K" { ev.commit_key = 0 }
+        let r = j.run_field_script(f, 0, step, move ev)?
+        if !r.rc { return .None }
+        if r.value is .Some(x) { v = x.clone() }
+    }
+    .Some(v)
+}
+
+/// Gives a text field or combo box a value the way a script does. False when it was refused.
+fn Js.change_value(mut j: Js, f: u64, s: str) -> bool fails { Stop } {
+    let .Some(v) = j.before_change(f, s, false)? else { return false }
+    j.host.store(f, v)
+    j.calculate(j.host.form[f].name.clone())?
+    j.show_field(f, true)?
+    true
+}
+
+/// Runs the calculations, in the form's order.
+pub fn Js.calculate(mut j: Js, source: str) fails { Stop } {
+    if j.host.busy || !j.host.calculate { return }
+    j.host.busy = true
+    let r = try j.calculate_all(source)
+    j.host.busy = false
+    r?
+}
+
+fn Js.calculate_all(mut j: Js, source: str) fails { Stop } {
+    for f in j.host.order_of_calculation() {
+        if f == NO || !(j.host.form[f].kind is .Text | .Combo) { continue }
+        let code = j.host.script_of(j.host.field_action(f, 0, "C"))
+        if code == "" { continue }
+        let old = j.host.value(f)
+        let ev = Event.new(.Calculate, j.host.form[f].name.clone())
+        ev.source = source.clone()
+        ev.value = .Some(old.clone())
+        ev.rc = true
+        let (r, ok) = j.run_event(move ev, code)?
+        if !ok || !r.rc { continue }
+        if r.value is .Some(v) { if v != old { let _ = j.change_value(f, v)? } }
+    }
+}
+
+/// The fields of `/CO`; `NO` for one that isn't in the form.
+fn Host.order_of_calculation(h: Host) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if h.doc.get_arr(h.doc.acro(), "CO") is .Some(xs) { for x in xs {
+        let at = NO
+        if x.as_ref() is .Some(r) { for i in 0..h.form.len() { if h.form[i].id.num == r.num { at = i } } }
+        out.push(at)
+    } }
+    out
+}
+
+/// The text a field shows, when it has a format script.
+fn Js.format_field(mut j: Js, f: u64) -> Option<str> fails { Stop } {
+    let code = j.host.script_of(j.host.field_action(f, 0, "F"))
+    if code == "" { return .None }
+    let v = j.host.value(f)
+    if j.host.form[f].kind is .Combo {
+        let p = j.host.picks(f)
+        if p.len() > 0 { if p[0] >= 0 { v = j.host.options(f)[p[0].to_u64()].1.clone() } }
+    }
+    let ev = Event.new(.Format, j.host.form[f].name.clone())
+    ev.value = .Some(v)
+    ev.rc = true
+    let (r, ok) = j.run_event(move ev, code)?
+    if ok { r.value } else { .None }
+}
+
+/// Draws a field's widgets again.
+fn Js.show_field(mut j: Js, f: u64, formatted: bool) fails { Stop } {
+    let kind = j.host.form[f].kind
+    let shown: Vec<str> = []
+    if kind is .Text | .Combo {
+        shown = [j.host.value(f)]
+        if formatted { if j.format_field(f)? is .Some(s) { shown = [s] } }
+    } else if kind is .List { shown = j.host.values(f, "V") }
+    j.draw(f, shown)
+}
+
+fn Js.draw(mut j: Js, f: u64, shown: [str]) {
+    let kind = j.host.form[f].kind
+    for w in j.host.form[f].widgets.clone() {
+        if !j.host.placed(w) { continue }
+        if kind is .Checkbox | .Radio {
+            let state: str = ""
+            if j.host.doc.dict_at(w) is .Some(m) { state = j.host.doc.on_state(m) }
+            j.host.doc.make_states(w, state)
+            continue
+        }
+        let look: Option<bloodpdf.Stream> = .None
+        if j.host.doc.dict_at(w) is .Some(m) { look = j.host.doc.widget_look(m, shown, "") }
+        if move look is .Some(s) {
+            let id = j.host.doc.add(.Stream(s))
+            j.host.doc.set_appearance(w, id)
+        }
+    }
+}
+
+fn Js.change_check(mut j: Js, f: u64, b: u64, on: bool) fails { Stop } {
+    j.host.store_check(f, b, on)
+    j.calculate(j.host.form[f].name.clone())?
+}
+
+/// Sets a value as `field.value = ` does.
+fn Js.set_value(mut j: Js, full: str, vs: [str]) fails { Stop } {
+    if vs.len() == 0 { return }
+    for f in j.host.under(full) {
+        if j.host.form[f].name != full { continue }
+        match j.host.form[f].kind {
+            .Text | .Combo => { if j.host.value(f) != vs[0] { let _ = j.change_value(f, vs[0])? } }
+            .Checkbox | .Radio => {
+                if j.host.value(f) == vs[0] { continue }
+                let hit = false
+                for b in 0..j.host.form[f].widgets.len() {
+                    if !hit && j.host.export_of(f, b) == vs[0] {
+                        hit = true
+                        j.change_check(f, b, true)?
+                    }
+                }
+                if !hit && vs[0] == "Off" { for b in 0..j.host.form[f].widgets.len() { if j.host.is_on(f, b) { j.change_check(f, b, false)? } } }
+            }
+            .List => {
+                let want: Vec<i32> = []
+                for v in vs {
+                    let i = j.host.find_option(f, v)
+                    if i >= 0 && !has_int(want, i) { want.push(i) }
+                }
+                let have = j.host.picks(f)
+                have.sort()
+                want.sort()
+                if want != have { j.change_picks(f, want)? }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Js.change_picks(mut j: Js, f: u64, want: [i32]) fails { Stop } {
+    let o = j.host.options(f)
+    let s: str = if want.len() > 0 { o[want[0].to_u64()].0.clone() } else { "" }
+    if j.before_change(f, s, false)? is .None { return }
+    j.host.store_picks(f, want)
+    j.calculate(j.host.form[f].name.clone())?
+    j.show_field(f, false)?
+}
+
+/// Puts fields back to their defaults, then calculates.
+pub fn Js.reset_fields(mut j: Js, which: [u64]) fails { Stop } {
+    for f in which {
+        let d = j.host.values(f, "DV")
+        let v: str = if d.len() > 0 { d[0].clone() } else { "" }
+        match j.host.form[f].kind {
+            .Text | .Combo => {
+                if d.len() > 0 { j.host.store(f, v) } else {
+                    j.host.doc.remove_at(j.host.form[f].id, "V")
+                    j.host.doc.remove_at(j.host.form[f].id, "I")
+                }
+            }
+            .List => {
+                let p: Vec<i32> = []
+                for x in d { p.push(j.host.find_option(f, x)) }
+                j.host.store_picks(f, p)
+            }
+            .Checkbox | .Radio => {
+                let hit = false
+                for b in 0..j.host.form[f].widgets.len() {
+                    if !hit && v != "" && v != "Off" && j.host.doc.on_state(j.host.box_of(f, b)) == v {
+                        hit = true
+                        j.host.store_check(f, b, true)
+                    }
+                }
+                if !hit && j.host.form[f].widgets.len() > 0 { j.host.store_check(f, 0, false) }
+            }
+            _ => continue
+        }
+        j.host.dirty = true
+        j.show_field(f, true)?
+    }
+    j.calculate("")?
+}
+
+// Actions.
+
+/// Carries out an action and those after it.
+pub fn Js.act(mut j: Js, o: bloodpdf.Obj, move ev: Event) -> Event fails { Stop } {
+    let seen: Set<u32> = Set.new()
+    j.act_at(o, move ev, mut seen, 0)?
+}
+
+fn Js.act_at(mut j: Js, o: bloodpdf.Obj, move ev: Event, mut seen: Set<u32>, depth: u64) -> Event fails { Stop } {
+    if depth > 64 { return ev }
+    if o.as_ref() is .Some(r) { if !seen.insert(r.num) { return ev } }
+    let m = bloodpdf.Dict.new()
+    match j.host.doc.resolve(o) {
+        .Dict(x) => m = x.clone()
+        .Str(s) => {
+            // An action given as bare text is a script.
+            let code = bloodpdf.decode_text(s)
+            return j.run_event(move ev, code)?.0
+        }
+        _ => return ev
+    }
+    let now = move ev
+    if j.host.doc.action(.Dict(m.clone())) is .Some(a) {
+        if a is .JavaScript(s) {
+            let code = s.clone()
+            if code != "" { now = j.run_event(move now, code)?.0 }
+        } else {
+            let user = now.cause is .MouseDown | .MouseUp | .Keystroke
+            j.plain_action(m, a, user)?
+        }
+    }
+    let next = m.take_copy("Next")
+    let list: Vec<bloodpdf.Obj> = []
+    match j.host.doc.resolve(next) {
+        .Arr(xs) => list = xs.clone()
+        .Dict(_) => list = [next.clone()]
+        _ => {}
+    }
+    for x in list { now = j.act_at(x, move now, mut seen, depth + 1)? }
+    now
+}
+
+fn Js.plain_action(mut j: Js, m: bloodpdf.Dict, a: bloodpdf.Action, user: bool) fails { Stop } {
+    match a {
+        .GoTo(t) => j.host.log.push(.GoTo { page: t.page.to_i64(), fit: t.fit.clone(), args: t.args.clone() })
+        .Named(n) => j.host.log.push(.Named(n.clone()))
+        .Uri(u) => { if user { j.host.log.push(.OpenUri(u.clone())) } }
+        .Other(kind) => match kind {
+            "Hide" => {
+                let hide = !(j.host.doc.get(m, "H") is .Bool(false))
+                for f in j.host.action_fields(m, "T") {
+                    for w in j.host.form[f].widgets.clone() {
+                        if !j.host.placed(w) { continue }
+                        let old = j.host.annot_flags(w)
+                        let new = old & ~(ANNOT_INVISIBLE | ANNOT_NO_VIEW | ANNOT_HIDDEN)
+                        if hide { new |= ANNOT_HIDDEN }
+                        j.host.doc.set_at(w, "F", .Int(new))
+                        j.host.dirty = true
+                    }
+                }
+            }
+            "ResetForm" => {
+                let list = j.host.action_fields(m, "Fields")
+                let all = m.has("Fields")
+                j.reset_fields(if all { j.host.chosen(list, j.host.doc.get_int(m, "Flags", 0) & 1 != 0) } else { j.host.under("") })?
+            }
+            "SubmitForm" => {
+                if !user { return }
+                let url = j.host.doc.get_text(m, "F") ?? ""
+                if j.host.doc.get_dict(m, "F") is .Some(x) { url = j.host.doc.get_text(x, "F") ?? "" }
+                if url == "" { return }
+                let list = j.host.action_fields(m, "Fields")
+                let bits = j.host.doc.get_int(m, "Flags", 0)
+                j.submit(url, if list.len() > 0 { j.host.chosen(list, bits & 1 != 0) } else { j.host.under("") }, bits & 4 != 0)
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+fn Host.annot_flags(h: Host, w: bloodpdf.Id) -> i64 { if h.doc.dict_at(w) is .Some(m) { h.doc.get_int(m, "F", 0) } else { 0 } }
+
+/// The fields an action names, by name or by reference.
+fn Host.action_fields(h: Host, m: bloodpdf.Dict, key: str) -> Vec<u64> {
+    let raw = m.take_copy(key)
+    let xs: Vec<bloodpdf.Obj> = match h.doc.resolve(raw) {
+        .Arr(v) => v.clone()
+        .Null => []
+        _ => [raw.clone()]
+    }
+    let out: Vec<u64> = []
+    for x in xs {
+        if h.doc.resolve(x) is .Str(s) {
+            for f in h.under(bloodpdf.decode_text(s)) { out.push(f) }
+            continue
+        }
+        if x.as_ref() is .Some(r) { for i in 0..h.form.len() { if h.form[i].id.num == r.num { out.push(i) } else { for w in h.form[i].widgets { if w.num == r.num { out.push(i) } } } } }
+    }
+    out
+}
+
+/// The listed fields, or all others.
+fn Host.chosen(h: Host, list: [u64], others: bool) -> Vec<u64> {
+    if !others { return list.to_vec() }
+    let out: Vec<u64> = []
+    for i in 0..h.form.len() { if !has_place(list, i) { out.push(i) } }
+    out
+}
+
+/// Hands the form's data to the host to send, unless a required field is empty.
+fn Js.submit(mut j: Js, url: str, which: [u64], encoded: bool) {
+    let names: Set<str> = Set.new()
+    for f in which {
+        let k = j.host.form[f].kind
+        if k is .Button { continue }
+        if j.host.flags(f) & bloodpdf.FIELD_REQUIRED != 0 && j.host.value(f) == "" { return }
+        let _ = names.insert(j.host.form[f].name.clone())
+    }
+    if !encoded {
+        j.host.log.push(.Submit { url: url.clone(), data: j.host.doc.fdf_of(names) })
+        return
+    }
+    let s: str = ""
+    for f in which {
+        if j.host.form[f].kind is .Button | .Signature { continue }
+        if s != "" { s.push("&") }
+        push_encoded(mut s, j.host.form[f].name)
+        s.push("=")
+        push_encoded(mut s, j.host.value(f))
+    }
+    let b: [u8] = s
+    j.host.log.push(.Submit { url: url.clone(), data: b.to_vec() })
+}
+
+fn push_encoded(mut out: str, s: str) {
+    let b: [u8] = s
+    for c in b {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '-' | '_' | '.' | '*' { out.push_byte(c) } else if c == ' ' { out.push("+") } else {
+            out.push("%")
+            out.push(std.text.upper(hex2(c)))
+        }
+    }
+}

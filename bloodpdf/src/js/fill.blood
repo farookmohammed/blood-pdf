@@ -1,0 +1,297 @@
+/// JavaScript: a person filling in the form. Focus, the mouse and typed characters run the
+/// fields' scripts as they do in a viewer.
+namespace bloodpdf.js
+
+/// Runs one of a widget's own actions, such as `E` when the mouse enters.
+fn Js.widget_event(mut j: Js, f: u64, b: u64, key: str, cause: Cause) -> Event fails { Stop } {
+    let ev = Event.new(cause, j.host.form[f].name.clone())
+    if key == "Fo" || key == "Bl" { ev.value = .Some(j.host.value(f)) }
+    if j.host.notifying { return ev }
+    let o = j.host.field_action(f, b, key)
+    // Letting go of the button also sets off the widget's plain action.
+    if o is .Null && key == "U" { o = j.host.box_of(f, b).take_copy("A") }
+    if o is .Null { return ev }
+    j.host.notifying = true
+    let r = try j.act(o, move ev)
+    j.host.notifying = false
+    r?
+}
+
+/// Moves the focus to a box of a field.
+pub fn Js.focus_box(mut j: Js, f: u64, b: u64) fails { Stop } {
+    if j.host.active is .Some(a) { if a.field == f && a.box == b { return } }
+    j.leave_field()?
+    let _ = j.widget_event(f, b, "Fo", .Focus)?
+    if j.host.active is .Some(_) { return }
+    let s = j.host.edit_text(f)
+    let n = utf16(s).len()
+    j.host.active = .Some(Active { field: f, box: b, text: s, at: n, to: n, changed: false })
+}
+
+/// The text to edit: a combo box shows its choice's label.
+fn Host.edit_text(h: Host, f: u64) -> str {
+    if h.form[f].kind is .Combo {
+        let p = h.picks(f)
+        if p.len() > 0 { if p[0] >= 0 { return h.options(f)[p[0].to_u64()].1.clone() } }
+    }
+    h.value(f)
+}
+
+/// Takes the focus away, which commits what was typed.
+pub fn Js.leave_field(mut j: Js) fails { Stop } {
+    let .Some(a) = std.mem.replace(mut j.host.active, .None) else { return }
+    if a.field >= j.host.form.len() { return }
+    j.commit(a)?
+    let _ = j.widget_event(a.field, a.box, "Bl", .Blur)?
+}
+
+/// Stores typed text, unless the field's scripts refuse it.
+fn Js.commit(mut j: Js, a: Active) fails { Stop } {
+    if !a.changed || !(j.host.form[a.field].kind is .Text | .Combo) || a.text == j.host.edit_text(a.field) { return }
+    if j.before_change(a.field, a.text, true)? is .Some(v) {
+        j.host.store(a.field, v)
+        j.calculate(j.host.form[a.field].name.clone())?
+        j.show_field(a.field, true)?
+    }
+}
+
+fn Host.locked(h: Host, f: u64) -> bool { !h.allowed || h.flags(f) & 1 != 0 }
+
+/// Types into the field with the focus, replacing what is selected. A keystroke script may change
+/// or refuse it.
+pub fn Js.type_text(mut j: Js, s: str) fails { Stop } {
+    let .Some(a) = j.host.active.clone() else { return }
+    j.replace_typed(a.at, a.to, s, "")?
+}
+
+fn Js.replace_typed(mut j: Js, at: u64, to: u64, s: str, export: str) fails { Stop } {
+    let .Some(a) = j.host.active.clone() else { return }
+    let f = a.field
+    let kind = j.host.form[f].kind
+    if !(kind is .Text | .Combo) || j.host.locked(f) { return }
+    if kind is .Combo && export == "" && j.host.flags(f) & bloodpdf.FIELD_EDIT == 0 { return }
+    let u = utf16(a.text)
+    let most = if kind is .Text { (j.host.doc.field_attr(j.host.dict_of(f), "MaxLen").as_int() ?? 0).to_u64() } else { 0 }
+    let full = most > 0 && u.len() >= most && at == to
+    let ev = Event.new(.Keystroke, j.host.form[f].name.clone())
+    ev.value = .Some(a.text.clone())
+    ev.change = if full { "" } else { s.clone() }
+    ev.change_ex = export.clone()
+    ev.full = full
+    ev.key_down = true
+    ev.rc = true
+    ev.sel_start = at.to_i32()
+    ev.sel_end = to.to_i32()
+    let o = j.host.field_action(f, a.box, "K")
+    if !(o is .Null) && !j.host.notifying {
+        j.host.notifying = true
+        let r = try j.act(o, move ev)
+        j.host.notifying = false
+        ev = r?
+        if !ev.rc { return }
+    }
+    // The script may have moved the focus or set the value itself.
+    let .Some(now) = j.host.active.clone() else { return }
+    if now.field != f { return }
+    let v = utf16(now.text)
+    let from = std.num.min(std.num.max(ev.sel_start, 0).to_u64(), v.len())
+    let end = if ev.sel_end < 0 { v.len() } else { std.num.max(std.num.min(ev.sel_end.to_u64(), v.len()), from) }
+    let new = utf16(ev.change)
+    if most > 0 {
+        let room = most - std.num.min(most, v.len() - (end - from))
+        if new.len() > room { new = new[..room].to_vec() }
+    }
+    let out = v[..from].to_vec()
+    add16(mut out, new)
+    let k = out.len()
+    add16(mut out, v[end..])
+    j.host.active = .Some(Active { field: f, box: a.box, text: utf8(out), at: k, to: k, changed: true })
+}
+
+/// One typed character, by its code: 8 deletes backwards, 13 commits, 27 gives up, and a space
+/// or return works a check box.
+pub fn Js.type_char(mut j: Js, code: u32) fails { Stop } {
+    let .Some(a) = j.host.active.clone() else { return }
+    let kind = j.host.form[a.field].kind
+    if code == 27 {
+        let s = j.host.edit_text(a.field)
+        let n = utf16(s).len()
+        j.host.active = .Some(Active { field: a.field, box: a.box, text: s, at: n, to: n, changed: false })
+        return
+    }
+    if kind is .Checkbox | .Radio | .Button { return if code == 13 || code == 32 { j.press(a.field, a.box)? } }
+    if code == 13 && !(kind is .Text && j.host.flags(a.field) & bloodpdf.FIELD_MULTILINE != 0) {
+        j.commit(a)?
+        if j.host.active is .Some(x) { if x.field == a.field { j.host.active = .Some(Active { field: x.field, box: x.box, text: j.host.edit_text(x.field), at: x.at, to: x.at, changed: false }) } }
+        return
+    }
+    if code == 1 {
+        j.host.active = .Some(Active { field: a.field, box: a.box, text: a.text.clone(), at: 0, to: utf16(a.text).len(), changed: a.changed })
+        return
+    }
+    if code == 8 { return j.replace_typed(if a.at < a.to { a.at } else { a.at - std.num.min(a.at, 1) }, a.to, "", "")? }
+    if code < 32 && code != 13 { return }
+    let s: str = ""
+    if code == 13 { s = "\n" } else { bloodpdf.push_cp(mut s, code) }
+    j.type_text(s)?
+}
+
+/// A key that isn't a character, by its Windows code: tab, delete, home, end and the arrows.
+pub fn Js.press_key(mut j: Js, code: u32, shift: bool) fails { Stop } {
+    if code == 9 { return j.next_field(shift)? }
+    let .Some(a) = j.host.active.clone() else { return }
+    let n = utf16(a.text).len()
+    let at = match code {
+        46 => return j.replace_typed(a.at, if a.at < a.to { a.to } else { std.num.min(a.at + 1, n) }, "", "")?
+        35 | 40 => n
+        36 | 38 => 0
+        37 => a.at - std.num.min(a.at, 1)
+        39 => std.num.min(a.to + 1, n)
+        _ => return
+    }
+    j.host.active = .Some(Active { field: a.field, box: a.box, text: a.text.clone(), at, to: at, changed: a.changed })
+}
+
+/// Every widget of a page with its field and box, in the page's order.
+fn Host.widgets_on(h: Host, page: u64) -> Vec<(u64, u64)> {
+    let at: Map<u32, (u64, u64)> = Map.new()
+    for f in 0..h.form.len() { for b in 0..h.form[f].widgets.len() { let _ = at.insert(h.form[f].widgets[b].num, (f, b)) } }
+    let out: Vec<(u64, u64)> = []
+    let ps = h.doc.pages()
+    if page >= ps.len() { return out }
+    if h.doc.dict_at(ps[page]) is .Some(m) { if h.doc.get_arr(m, "Annots") is .Some(xs) { for x in xs { if x.as_ref() is .Some(r) { if at.get_view(r.num) is .Some(p) { out.push(p.to_owned()) } } } } }
+    out
+}
+
+fn Js.next_field(mut j: Js, back: bool) fails { Stop } {
+    let list: Vec<(u64, u64)> = []
+    for p in j.host.widgets_on(j.host.page ?? 0) { if !(j.host.form[p.0].kind is .Signature | .Unknown) && j.host.annot_flags(j.host.form[p.0].widgets[p.1]) & (ANNOT_HIDDEN | ANNOT_NO_VIEW) == 0 { list.push(p) } }
+    if list.len() == 0 { return }
+    let to: u64 = if back { list.len() - 1 } else { 0 }
+    if j.host.active is .Some(a) {
+        for i in 0..list.len() { if list[i].0 == a.field && list[i].1 == a.box {
+            if back { if i == 0 { return j.leave_field()? } } else if i + 1 >= list.len() { return j.leave_field()? }
+            to = if back { i - 1 } else { i + 1 }
+        } }
+    }
+    j.focus_box(list[to].0, list[to].1)?
+}
+
+/// The topmost visible widget at a point of a page, in the page's own coordinates.
+pub fn Host.widget_under(h: Host, page: u64, x: f64, y: f64) -> Option<(u64, u64)> {
+    let hit: Option<(u64, u64)> = .None
+    for p in h.widgets_on(page) {
+        let w = h.box_of(p.0, p.1)
+        if h.doc.get_int(w, "F", 0) & (ANNOT_HIDDEN | ANNOT_NO_VIEW | ANNOT_INVISIBLE) != 0 || h.form[p.0].kind is .Signature { continue }
+        if bloodpdf.Rect.from_nums(h.doc.get_nums(w, "Rect")) is .Some(r) { if x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1 { hit = .Some(p) } }
+    }
+    hit
+}
+
+pub fn Js.move_mouse(mut j: Js, page: u64, x: f64, y: f64) fails { Stop } {
+    let now = j.host.widget_under(page, x, y)
+    if now == j.host.hover { return }
+    if std.mem.replace(mut j.host.hover, now) is .Some(p) { let _ = j.widget_event(p.0, p.1, "X", .MouseExit)? }
+    if now is .Some(p) { let _ = j.widget_event(p.0, p.1, "E", .MouseEnter)? }
+}
+
+pub fn Js.push_mouse(mut j: Js, page: u64, x: f64, y: f64) fails { Stop } {
+    j.host.page = .Some(page)
+    let .Some(p) = j.host.widget_under(page, x, y) else { return j.leave_field()? }
+    let _ = j.widget_event(p.0, p.1, "D", .MouseDown)?
+    j.focus_box(p.0, p.1)?
+}
+
+pub fn Js.lift_mouse(mut j: Js, page: u64, x: f64, y: f64) fails { Stop } {
+    let .Some(p) = j.host.widget_under(page, x, y) else { return }
+    if j.host.form[p.0].kind is .List {
+        // The option under the mouse, by the height of a line.
+        let w = j.host.box_of(p.0, p.1)
+        let r = bloodpdf.Rect.from_nums(j.host.doc.get_nums(w, "Rect")) ?? bloodpdf.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let size = bloodpdf.parse_look(j.host.look_text(w)).size
+        let n = std.f64.floor((r.y1 - y) / ((if size > 0.0 { size } else { 12.0 }) * 1.15)).to_i32()
+        let _ = j.widget_event(p.0, p.1, "U", .MouseUp)?
+        if n >= 0 && n.to_u64() < j.host.options(p.0).len() && !j.host.locked(p.0) { j.choose(p.0, [n])? }
+        return
+    }
+    j.press(p.0, p.1)?
+}
+
+/// Works a button, check box or radio button.
+pub fn Js.press(mut j: Js, f: u64, b: u64) fails { Stop } {
+    let _ = j.widget_event(f, b, "U", .MouseUp)?
+    let kind = j.host.form[f].kind
+    if j.host.locked(f) { return }
+    if kind is .Checkbox { j.change_check(f, b, !j.host.is_on(f, b))? }
+    if kind is .Radio { if !j.host.is_on(f, b) { j.change_check(f, b, true)? } else if j.host.flags(f) & bloodpdf.FIELD_NO_TOGGLE_OFF == 0 { j.change_check(f, b, false)? } }
+}
+
+/// Picks options of a list or combo box, as with the mouse.
+pub fn Js.choose(mut j: Js, f: u64, picks: [i32]) fails { Stop } {
+    if picks.len() == 0 { return }
+    let o = j.host.options(f)
+    for p in picks { if p < 0 || p.to_u64() >= o.len() { return } }
+    if j.host.form[f].kind is .Combo {
+        j.focus_box(f, 0)?
+        let (e, t) = o[picks[0].to_u64()].clone()
+        let n: u64 = if j.host.active is .Some(a) { utf16(a.text).len() } else { return }
+        j.replace_typed(0, n, t, if e == "" { t } else { e })?
+        if j.host.flags(f) & 0x400_0000 != 0 { if j.host.active.clone() is .Some(a) { j.commit(a)? } }
+        return
+    }
+    if !(j.host.form[f].kind is .List) { return }
+    let want: Vec<i32> = picks.to_vec()
+    want.sort()
+    let have = j.host.picks(f)
+    have.sort()
+    if want == have { return }
+    let first = o[want[0].to_u64()].1.clone()
+    if j.before_change(f, first, true)? is .None { return }
+    j.host.store_picks(f, want)
+    j.calculate(j.host.form[f].name.clone())?
+    j.show_field(f, false)?
+}
+
+/// Lets time pass, running the timers that come due in order.
+pub fn Js.wait(mut j: Js, ms: f64) fails { Stop } {
+    let end = j.now + ms
+    let runs: u64 = 0
+    while runs < 100_000 {
+        let next = NO
+        for i in 0..j.host.timers.len() { if j.host.timers[i].due <= end && (next == NO || j.host.timers[i].due < j.host.timers[next].due) { next = i } }
+        if next == NO { break }
+        runs += 1
+        let t = j.host.timers[next].clone()
+        if t.due > j.now { j.now = t.due }
+        if t.every > 0.0 { j.host.timers[next].due = t.due + t.every } else { let _ = try j.host.timers.remove(next) }
+        let _ = j.run_event(Event.new(.Exec, ""), t.script)?
+    }
+    if end > j.now { j.now = end }
+}
+
+/// Replaces a field's whole text and leaves it.
+pub fn Js.retype(mut j: Js, f: u64, s: str) fails { Stop } {
+    j.focus_box(f, 0)?
+    if j.host.active is .Some(a) { if a.field == f { j.replace_typed(0, utf16(a.text).len(), s, "")? } }
+    j.leave_field()?
+}
+
+pub fn Js.pick(mut j: Js, f: u64, picks: [i32]) fails { Stop } {
+    j.choose(f, picks)?
+    j.leave_field()?
+}
+
+/// Formats the fields of a page coming into view, and draws those that have no look yet.
+pub fn Js.show_page(mut j: Js, page: u64) fails { Stop } {
+    j.host.page = .Some(page)
+    let seen: Set<u64> = Set.new()
+    for p in j.host.widgets_on(page) {
+        let kind = j.host.form[p.0].kind
+        if kind is .Signature | .Unknown || !seen.insert(p.0) { continue }
+        let bare = !j.host.box_of(p.0, p.1).has("AP")
+        if bare { j.show_field(p.0, true)? } else if kind is .Text | .Combo {
+            // A combo box is drawn again when its text has a format.
+            if j.format_field(p.0)? is .Some(s) { if kind is .Combo { j.draw(p.0, [s]) } }
+        }
+    }
+}

@@ -13,6 +13,15 @@ The lines are, for a function `fn name(mut j: Js, t: Val, a: Args) -> Val fails 
     // js alias Set.prototype.keys = values
     // js proto Name : Parent "Tag"    a prototype without a constructor
     // js object Math "Tag"            a global object
+
+and, for the objects a PDF gives its scripts, above `fn name(mut j: Js, id: u32, a: Args) -> Val`:
+
+    // pdf app.alert                   a method; `// pdf AFSimple` is a global function
+    // pdf get app.language            a property's getter; `set` likewise
+    // pdf set-by host_ignore Document: author title     setters that share one function
+    // pdf all-by host_blank Document: layout zoom       getters and setters
+    // pdf calls-by host_nothing Document: addLink       methods
+    // pdf const border s "solid"      a constant of a global object
 """
 import glob, os, re, unicodedata
 
@@ -40,7 +49,12 @@ installs = []     # (holder, member, fn, len, how)
 protos = []       # (name, parent, tag, ctor fn, len, hidden)
 objects = []      # (name, tag)
 aliases = []
+members = {}      # (class, name) -> [getter, setter, method]
+host_fns = []
+consts = []       # (object, name, value)
 line = re.compile(r"^// js (.+)$")
+pdf_line = re.compile(r"^// pdf (.+)$")
+pdf_fn = re.compile(r"^(?:pub |priv )?fn ([a-z_0-9]+)\(mut j: Js, id: u32, a: Args\) -> Val fails")
 fn = re.compile(r"^(?:pub |priv )?fn ([a-z_0-9]+)\(mut j: Js, t: Val, a: Args\) -> Val fails")
 
 
@@ -51,9 +65,48 @@ def member(path):
     return m[1], bool(m[2]), m[3]
 
 
+def host_member(path, at, name):
+    h, _, m = path.rpartition(".")
+    row = members.setdefault((h, m), [None, None, None])
+    assert row[at] is None, path
+    row[at] = name
+
+
 for f in files:
     held = []
+    waiting = []
     for row in text[f].split("\n"):
+        m = pdf_line.match(row)
+        if m:
+            d = m[1]
+            p = re.fullmatch(r"(get|set|all|calls)-by (\w+) (\w+): (.+)", d)
+            if p:
+                for w in p[4].split():
+                    if p[1] == "calls":
+                        host_member(p[3] + "." + w, 2, p[2])
+                    else:
+                        if p[1] != "get":
+                            host_member(p[3] + "." + w, 1, p[2])
+                        if p[1] != "set":
+                            host_member(p[3] + "." + w, 0, p[2])
+            elif d.startswith("const "):
+                p = re.fullmatch(r"const (\w+) (\w+) (.+)", d)
+                consts.append((p[1], p[2], p[3]))
+            else:
+                waiting.append(d)
+            continue
+        m = pdf_fn.match(row)
+        if m:
+            host_fns.append(m[1])
+            for d in waiting:
+                if d.startswith("get "):
+                    host_member(d[4:], 0, m[1])
+                elif d.startswith("set "):
+                    host_member(d[4:], 1, m[1])
+                else:
+                    host_member(d, 2, m[1])
+        if row and not row.startswith("//"):
+            waiting = []
         m = line.match(row)
         if m:
             d = m[1]
@@ -194,6 +247,36 @@ out += ["    }", "}", ""]
 out.append("fn Js.install(mut j: Js) {")
 out += body
 out += ["}", ""]
+out.append("@derive(Copy, Eq)")
+out.append("pub enum HostFn {")
+out += ["    None"] + ["    " + camel(n) for n in host_fns]
+out += ["}", ""]
+out.append("fn Js.host_run(mut j: Js, f: HostFn, id: u32, a: Args) -> Val fails { Stop } {")
+out.append("    match f {")
+out += ["        .None => .Undef"] + ["        .%s => %s(mut j, id, a)?" % (camel(n), n) for n in host_fns]
+out += ["    }", "}", ""]
+classes = []
+for h, _ in members:
+    if h and h not in classes:
+        classes.append(h)
+objs = []
+for o, _, _ in consts:
+    if o not in objs:
+        objs.append(o)
+for i, c in enumerate(classes + objs):
+    out.append("pub const W_%s: u8 = %d" % (c, i))
+out.append("pub const HOST_CLASSES: [str; %d] = [%s]" % (len(classes + objs), ", ".join(quote(c) for c in classes + objs)))
+out.append("/// Class, name, getter, setter, method.")
+out.append("const HOST_MEMBERS: [(u8, str, HostFn, HostFn, HostFn); %d] = [" % len(members))
+for (h, m), row in members.items():
+    for n in row:
+        assert n is None or n in host_fns, n
+    out.append("    (%s, %s, %s)," % ("W_" + h if h else "255", quote(m), ", ".join("." + (camel(n) if n else "None") for n in row)))
+out += ["]", ""]
+out.append("const HOST_CONSTS: [(u8, str, str); %d] = [" % len(consts))
+for o, m, v in consts:
+    out.append("    (W_%s, %s, %s)," % (o, quote(m), quote(v)))
+out += ["]", ""]
 open(os.path.join(src, "tables.blood"), "w", encoding="utf-8").write("\n".join(out))
 
 # Normal forms.

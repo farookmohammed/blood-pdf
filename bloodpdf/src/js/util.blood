@@ -1,0 +1,557 @@
+/// JavaScript: `util`, and the date and mask formats that the form functions share.
+namespace bloodpdf.js
+
+const FULL_MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const FULL_DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+fn is_digit16(c: u16) -> bool { c >= '0' && c <= '9' }
+fn is_alpha16(c: u16) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// One `%` conversion of `printf`: its letter, or 0 when it isn't one that can be used.
+struct Spec { left: bool, plus: bool, space: bool, alt: bool, zero: bool, width: u64, prec: Option<u64>, kind: u16, rest: u64 }
+
+fn parse_spec(u: [u16]) -> Option<Spec> {
+    let s = Spec { left: false, plus: false, space: false, alt: false, zero: false, width: 0, prec: .None, kind: 0, rest: 0 }
+    let i: u64 = 1
+    while i < u.len() {
+        let c = u[i]
+        if c == '-' { s.left = true } else if c == '+' { s.plus = true } else if c == ' ' { s.space = true } else if c == '#' { s.alt = true } else if c == '0' { s.zero = true } else { break }
+        i += 1
+    }
+    while i < u.len() && is_digit16(u[i]) {
+        s.width = std.num.min(s.width * 10 + (u[i] - '0').to_u64(), 10_000)
+        i += 1
+    }
+    if i < u.len() && u[i] == '.' {
+        i += 1
+        let from = i
+        let p: u64 = 0
+        while i < u.len() && is_digit16(u[i]) {
+            p = std.num.min(p * 10 + (u[i] - '0').to_u64(), 10_000)
+            i += 1
+        }
+        s.prec = .Some(p)
+        s.rest = i - from
+    }
+    if i >= u.len() { return .None }
+    s.kind = u[i]
+    let whole = match s.kind {
+        'd' | 'i' | 'o' | 'u' | 'x' | 'X' | 'c' | 'C' => true
+        'e' | 'E' | 'f' | 'g' | 'G' | 's' | 'S' => false
+        _ => return .None
+    }
+    if whole && s.rest > 2 { return .None }
+    s.rest = i + 1
+    .Some(s)
+}
+
+/// Puts a sign, zeros and spaces around a number or text.
+fn pad_spec(s: Spec, sign: str, body: str, zeros: bool) -> str {
+    let n: u64 = 0
+    for _ in body.chars() { n += 1 }
+    n += sign.len()
+    let out: str = ""
+    let gap = if s.width > n { s.width - n } else { 0 }
+    if !s.left && !(zeros && s.zero) { for _ in 0..gap { out.push(" ") } }
+    out.push(sign)
+    if !s.left && zeros && s.zero { for _ in 0..gap { out.push("0") } }
+    out.push(body)
+    if s.left { for _ in 0..gap { out.push(" ") } }
+    out
+}
+
+fn format_int(s: Spec, n: i32) -> str {
+    let raw = n.to_i64()
+    let digits: str = ""
+    let sign: str = ""
+    match s.kind {
+        'c' | 'C' => {
+            if n > 0 { bloodpdf.push_cp(mut digits, n.to_u32()) }
+            return pad_spec(s, "", digits, false)
+        }
+        'd' | 'i' => {
+            if raw < 0 { sign = "-" } else if s.plus { sign = "+" } else if s.space { sign = " " }
+            digits = "${raw.abs()}"
+        }
+        _ => {
+            let v = uint32(n.to_f64())
+            digits = match s.kind {
+                'u' => "$v"
+                'o' => radix_text(v.to_f64(), 8)
+                _ => radix_text(v.to_f64(), 16)
+            }
+            if s.alt && v != 0 { if s.kind == 'o' { digits = "0$digits" } else if s.kind != 'u' { sign = "0x" } }
+            if s.kind == 'X' {
+                digits = std.text.upper(digits)
+                sign = std.text.upper(sign)
+            }
+        }
+    }
+    if s.prec is .Some(p) {
+        if p == 0 && n == 0 { digits = "" }
+        while digits.len() < p { digits = "0$digits" }
+    }
+    pad_spec(s, sign, digits, s.prec is .None)
+}
+
+fn format_float(s: Spec, x: f64) -> str {
+    let minus = x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)
+    let sign: str = if minus { "-" } else if s.plus { "+" } else if s.space { " " } else { "" }
+    let a = x.abs()
+    if x.is_nan() || x.is_infinite() {
+        let w: str = if x.is_nan() { "nan" } else { "inf" }
+        if s.kind == 'E' || s.kind == 'G' { w = std.text.upper(w) }
+        return pad_spec(s, sign, w, false)
+    }
+    let p = std.num.min(s.prec ?? 6, 400)
+    let body: str = ""
+    if s.kind == 'f' { body = fixed_text(a, p) } else if s.kind == 'e' || s.kind == 'E' {
+        let (d, e) = lead_digits(a, p + 1)
+        body = c_exponent(d, e)
+    } else {
+        if p == 0 { p = 1 }
+        let (d, e) = lead_digits(a, p)
+        if e < -4 || e >= p.to_i64() {
+            let end = d.len()
+            if !s.alt { while end > 1 && d[..end].ends_with("0") { end -= 1 } }
+            body = c_exponent(d[..end], e)
+        } else {
+            body = fixed_text(a, (p.to_i64() - 1 - e).to_u64())
+            if !s.alt && body.contains(".") {
+                while body.ends_with("0") { body = body[..body.len() - 1].clone() }
+                if body.ends_with(".") { body = body[..body.len() - 1].clone() }
+            }
+        }
+    }
+    if s.kind == 'E' || s.kind == 'G' { body = std.text.upper(body) }
+    pad_spec(s, sign, body, true)
+}
+
+/// Exponents in C have at least two digits.
+fn c_exponent(d: str, e: i64) -> str {
+    let s: str = d[..1].clone()
+    if d.len() > 1 {
+        s.push(".")
+        s.push(d[1..])
+    }
+    s.push(if e < 0 { "e-" } else { "e+" })
+    if e.abs() < 10 { s.push("0") }
+    s.push_i64(e.abs())
+    s
+}
+
+// pdf util.printf
+fn util_printf(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 1 { fail j.oops(PARAMS) }
+    let u = j.to_units(j.arg(a, 0))?
+    let out: str = ""
+    let at: u64 = 0
+    while at < u.len() && u[at] != '%' { at += 1 }
+    out.push(utf8(u[..at]))
+    let n: u64 = 1
+    while at < u.len() {
+        let end = at + 1
+        while end < u.len() && u[end] != '%' { end += 1 }
+        let part = u[at..end].to_vec()
+        at = end
+        if n < a.n && parse_spec(part) is .Some(s) {
+            match s.kind {
+                's' | 'S' => {
+                    let t = j.to_text(j.arg(a, n))?
+                    if s.prec is .Some(p) {
+                        let cut: str = ""
+                        let k: u64 = 0
+                        for c in t.chars() {
+                            if k >= p { break }
+                            cut.push_char(c)
+                            k += 1
+                        }
+                        t = cut
+                    }
+                    out.push(pad_spec(s, "", t, false))
+                }
+                'e' | 'E' | 'f' | 'g' | 'G' => out.push(format_float(s, j.to_num(j.arg(a, n))?))
+                _ => out.push(format_int(s, j.to_i32(j.arg(a, n))?))
+            }
+            out.push(utf8(part[s.rest..]))
+        } else { out.push(utf8(part)) }
+        n += 1
+    }
+    j.str(out)
+}
+
+fn pad2(mut s: str, x: f64) { bloodpdf.pad_num(mut s, x.abs().to_u64(), 2) }
+
+fn run_length(u: [u16], i: u64) -> u64 {
+    let n: u64 = 1
+    while i + n < u.len() && u[i + n] == u[i] { n += 1 }
+    n
+}
+
+fn hour12(h: f64) -> f64 { if h % 12.0 == 0.0 { 12.0 } else { h % 12.0 } }
+
+// pdf util.printd
+fn util_printd(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 2 { fail j.oops(PARAMS) }
+    let is_date = false
+    if j.arg(a, 1) is .Obj(o) { is_date = j.objs[o.to_u64()].kind is .Date(_) }
+    if !is_date { fail j.oops("The second parameter can't be converted to a Date.") }
+    let t = j.to_num(j.arg(a, 1))?
+    if t.is_nan() { fail j.oops("The second parameter is an invalid Date.") }
+    let p = date_parts(t + j.zone)
+    let out: str = ""
+    match j.arg(a, 0) {
+        .Num(x) => {
+            let n = int32(x)
+            if n < 0 || n > 2 { fail j.oops(BAD_VALUE) }
+            let (d, gap, c): (str, str, str) = match n { 0 => ("", "", ""), 1 => (".", " ", ":"), _ => ("/", " ", ":") }
+            if n == 0 { out.push("D:") }
+            bloodpdf.pad_num(mut out, p.year.abs().to_u64(), 4)
+            out.push(d)
+            pad2(mut out, p.month + 1.0)
+            out.push(d)
+            pad2(mut out, p.day)
+            out.push(gap)
+            pad2(mut out, p.hour)
+            out.push(c)
+            pad2(mut out, p.min)
+            out.push(c)
+            pad2(mut out, p.sec)
+            return j.str(out)
+        }
+        .Str(_) => {}
+        _ => fail j.oops(BAD_TYPE)
+    }
+    if a.n > 2 && j.truthy(j.arg(a, 2)) { fail j.oops(NO_SUPPORT) }
+    if p.year < 0.0 { fail j.oops(BAD_VALUE) }
+    let u: Vec<u16> = []
+    for c in j.to_units(j.arg(a, 0))? { if c != '%' { u.push(c) } }
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i]
+        let n = run_length(u, i)
+        let used: u64 = 1
+        match c {
+            'm' => {
+                used = std.num.min(n, 4)
+                let m = p.month.to_u64()
+                match used {
+                    4 => out.push(FULL_MONTHS[m])
+                    3 => out.push(MONTHS[m])
+                    2 => pad2(mut out, p.month + 1.0)
+                    _ => out.push_u64(m + 1)
+                }
+            }
+            'd' => {
+                used = std.num.min(n, 4)
+                match used {
+                    4 => out.push(FULL_DAYS[p.week])
+                    3 => out.push(DAYS[p.week])
+                    2 => pad2(mut out, p.day)
+                    _ => out.push_u64(p.day.to_u64())
+                }
+            }
+            'y' => {
+                if n >= 4 {
+                    used = 4
+                    out.push_u64(p.year.to_u64())
+                } else if n >= 2 {
+                    used = 2
+                    pad2(mut out, p.year % 100.0)
+                } else { out.push("y") }
+            }
+            'H' | 'h' | 'M' | 's' => {
+                used = std.num.min(n, 2)
+                let v = match c { 'H' => p.hour, 'h' => hour12(p.hour), 'M' => p.min, _ => p.sec }
+                if used == 2 { pad2(mut out, v) } else { out.push_u64(v.to_u64()) }
+            }
+            't' | 'T' => {
+                if n >= 2 {
+                    used = 2
+                    let w: str = if p.hour >= 12.0 { "pm" } else { "am" }
+                    out.push(if c == 'T' { std.text.upper(w) } else { w })
+                } else { out.push(if c == 't' { "t" } else { "T" }) }
+            }
+            _ => {
+                // A run of other text, taken whole so that surrogate pairs stay together.
+                let e = i
+                while e < u.len() && !(u[e] is 'm' | 'd' | 'y' | 'H' | 'h' | 'M' | 's' | 't' | 'T') { e += 1 }
+                out.push(utf8(u[i..e]))
+                used = e - i
+            }
+        }
+        i += used
+    }
+    j.str(out)
+}
+
+// pdf util.printx
+fn util_printx(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 2 { fail j.oops(PARAMS) }
+    let f = j.to_units(j.arg(a, 0))?
+    let s = j.to_units(j.arg(a, 1))?
+    j.str16(mask_text(f, s))
+}
+
+/// Pours `s` into a mask such as `(999) 999-9999`.
+fn mask_text(f: [u16], s: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    let mode: u16 = '='
+    while i < f.len() {
+        let c = f[i]
+        match c {
+            '\\' => {
+                i += 1
+                if i < f.len() {
+                    out.push(f[i])
+                    i += 1
+                }
+            }
+            '<' | '>' | '=' => {
+                mode = c
+                i += 1
+            }
+            '?' => {
+                if k < s.len() { out.push(in_case(s[k], mode)) }
+                k += 1
+                i += 1
+            }
+            '*' => {
+                if k < s.len() { out.push(in_case(s[k], mode)) } else { i += 1 }
+                k += 1
+            }
+            'X' | 'A' | '9' => {
+                if k >= s.len() { i += 1 } else {
+                    let d = is_digit16(s[k])
+                    let l = is_alpha16(s[k])
+                    if match c { '9' => d, 'A' => l, _ => d || l } {
+                        out.push(in_case(s[k], mode))
+                        i += 1
+                    }
+                    k += 1
+                }
+            }
+            _ => {
+                out.push(c)
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+fn in_case(c: u16, mode: u16) -> u16 {
+    if mode == '<' && c >= 'A' && c <= 'Z' { return c + 32 }
+    if mode == '>' && c >= 'a' && c <= 'z' { return c - 32 }
+    c
+}
+
+// pdf util.byteToChar
+fn util_byte_to_char(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 1 { fail j.oops(PARAMS) }
+    let n = j.to_i32(j.arg(a, 0))?
+    if n < 0 || n > 255 { fail j.oops(BAD_VALUE) }
+    j.str16([n.to_u16()])
+}
+
+// pdf util.scand
+fn util_scand(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 2 { fail j.oops(PARAMS) }
+    let f = j.to_units(j.arg(a, 0))?
+    let s = j.to_units(j.arg(a, 1))?
+    let t = j.now + j.zone
+    if s.len() > 0 { t = j.scan_date(s, f).0 }
+    if t.is_nan() { return .Undef }
+    .Obj(j.make(.Date(t - j.zone), j.protos[P_Date]))
+}
+
+// Dates typed in a format. All of these are in local time.
+
+/// Up to `most` digits at `at`, and how many there were.
+fn some_digits(u: [u16], at: u64, most: u64) -> (f64, u64) {
+    let v: f64 = 0.0
+    let n: u64 = 0
+    while n < most && at + n < u.len() && is_digit16(u[at + n]) {
+        v = v * 10.0 + (u[at + n] - '0').to_f64()
+        n += 1
+    }
+    (v, n)
+}
+
+fn word_at(u: [u16], at: u64) -> u64 {
+    let n: u64 = 0
+    while at + n < u.len() && (is_digit16(u[at + n]) || is_alpha16(u[at + n]) || u[at + n] >= 0xC0) { n += 1 }
+    n
+}
+
+/// A date read the way its format says: the time, or nothing and whether the text matched the
+/// format at all.
+fn Js.format_date(j: Js, v: [u16], f: [u16]) -> (Option<f64>, bool) {
+    let now = j.now + j.zone
+    if v.len() == 0 || f.len() == 0 { return (.Some(now), true) }
+    let p = date_parts(now)
+    let (year, month, day, hour, min, sec) = (p.year, p.month + 1.0, p.day, p.hour, p.min, p.sec)
+    let pm = false
+    let half = false
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < f.len() {
+        let c = f[i]
+        if c is ':' | '.' | '-' | '\\' | '/' {
+            i += 1
+            k += 1
+            continue
+        }
+        if !(c is 'y' | 'm' | 'd' | 'H' | 'h' | 'M' | 's' | 't') {
+            if k >= v.len() { break }
+            if c != v[k] { return (.None, false) }
+            i += 1
+            k += 1
+            continue
+        }
+        let n = run_length(f, i)
+        let was = k
+        if n > 4 {
+            if k >= v.len() || v[k] != c { return (.None, false) }
+            i += 1
+            k += 1
+            continue
+        }
+        if c == 't' {
+            pm = k < v.len() && (v[k] == 'p' || v[k] == 'P')
+            half = true
+            k += n
+        } else if c == 'y' && (n == 1 || n == 3) { k += n } else if c == 'm' && n >= 3 {
+            let len = word_at(v, k)
+            let word = std.text.lower(utf8(v[k..k + len]))
+            let hit = false
+            if len > 0 && (n == 4 || len == 3) && len <= 9 {
+                for m in 0u64..12 {
+                    let w: str = if n == 3 { std.text.lower(MONTHS[m]) } else { std.text.lower(FULL_MONTHS[m]) }
+                    if !hit && (if n == 3 { w == word } else { w.contains(word) }) {
+                        month = m.to_f64() + 1.0
+                        hit = true
+                    }
+                }
+            }
+            if hit { k += len } else {
+                let (x, used) = some_digits(v, k, n)
+                month = x
+                k += used
+            }
+        } else if n >= 3 && c != 'y' { k += n } else {
+            let (x, used) = some_digits(v, k, if n > 2 { 4 } else { 2 })
+            k += used
+            match c {
+                'y' => year = x
+                'm' => month = x
+                'd' => day = x
+                'H' => hour = x
+                'h' => hour = x
+                'M' => min = x
+                _ => sec = x
+            }
+        }
+        i += n
+        if k == was { return (.None, false) }
+    }
+    if half {
+        if pm && hour < 12.0 { hour += 12.0 } else if !pm && hour == 12.0 { hour = 0.0 }
+    }
+    if year >= 0.0 && year <= 99.0 { year += 2000.0 }
+    if month < 1.0 || month > 12.0 || day < 1.0 || day > 31.0 || hour > 24.0 || min > 60.0 || sec > 60.0 { return (.None, true) }
+    let t = time_of(day_of(year, month - 1.0, day), hour, min, sec, 0.0)
+    (if t.is_nan() { Option.None } else { Option.Some(t) }, true)
+}
+
+/// A date from text, by the format when it fits and by guessing when not. The flag says the text
+/// held no date.
+fn Js.scan_date(j: Js, v: [u16], f: [u16]) -> (f64, bool) {
+    let (t, fits) = j.format_date(v, f)
+    if t is .Some(x) { return (x, false) }
+    if fits {
+        let x = j.parse_date(v)
+        if !x.is_nan() { return (x + j.zone, false) }
+    }
+    let nums: Vec<f64> = []
+    let i: u64 = 0
+    while i < v.len() && nums.len() < 3 {
+        let (x, n) = some_digits(v, i, 4)
+        if n > 0 { nums.push(x) }
+        i += std.num.max(n, 1)
+    }
+    let now = j.now + j.zone
+    let p = date_parts(now)
+    let (year, month, day) = (p.year, p.month + 1.0, p.day)
+    match nums.len() {
+        2 => {
+            if m_ok(nums[0]) && d_ok(nums[1]) {
+                month = nums[0]
+                day = nums[1]
+            } else if d_ok(nums[0]) && m_ok(nums[1]) {
+                day = nums[0]
+                month = nums[1]
+            }
+        }
+        3 => {
+            if nums[0] > 12.0 && m_ok(nums[1]) && d_ok(nums[2]) {
+                year = nums[0]
+                month = nums[1]
+                day = nums[2]
+            } else if m_ok(nums[0]) && d_ok(nums[1]) && nums[2] > 31.0 {
+                month = nums[0]
+                day = nums[1]
+                year = nums[2]
+            } else if d_ok(nums[0]) && m_ok(nums[1]) && nums[2] > 31.0 {
+                day = nums[0]
+                month = nums[1]
+                year = nums[2]
+            }
+        }
+        _ => return (now, true)
+    }
+    (time_of(day_of(year, month - 1.0, day), p.hour, p.min, p.sec, 0.0), false)
+}
+
+/// A local time in a format such as `mmm d, yyyy`, as the `AFDate` functions write it.
+fn date_by_format(t: f64, f: [u16]) -> str {
+    let p = date_parts(t)
+    let out: str = ""
+    let i: u64 = 0
+    while i < f.len() {
+        let c = f[i]
+        if !(c is 'y' | 'm' | 'd' | 'H' | 'h' | 'M' | 's' | 't') {
+            let e = i
+            while e < f.len() && !(f[e] is 'y' | 'm' | 'd' | 'H' | 'h' | 'M' | 's' | 't') { e += 1 }
+            out.push(utf8(f[i..e]))
+            i = e
+            continue
+        }
+        let n = run_length(f, i)
+        if n > 4 {
+            out.push(utf8(f[i..i + 1]))
+            i += 1
+            continue
+        }
+        let v = match c { 'y' => p.year, 'm' => p.month + 1.0, 'd' => p.day, 'H' => p.hour, 'h' => hour12(p.hour), 'M' => p.min, _ => p.sec }
+        match c {
+            't' => match n {
+                1 => out.push(if p.hour >= 12.0 { "p" } else { "a" })
+                2 => out.push(if p.hour >= 12.0 { "pm" } else { "am" })
+                _ => out.push(utf8(f[i..i + n]))
+            }
+            _ => {
+                if c == 'm' && n > 2 { out.push(if n == 3 { MONTHS[p.month.to_u64()] } else { FULL_MONTHS[p.month.to_u64()] }) } else if c == 'd' && n > 2 { out.push(if n == 3 { DAYS[p.week] } else { FULL_DAYS[p.week] }) } else if c == 'y' {
+                    if n == 4 { bloodpdf.pad_num(mut out, v.abs().to_u64(), 4) } else if n == 2 { pad2(mut out, v % 100.0) } else { out.push(utf8(f[i..i + n])) }
+                } else if n == 1 { out.push_u64(v.to_u64()) } else if n == 2 { pad2(mut out, v) } else { out.push(utf8(f[i..i + n])) }
+            }
+        }
+        i += n
+    }
+    out
+}
+
+fn m_ok(x: f64) -> bool { x >= 1.0 && x <= 12.0 }
+fn d_ok(x: f64) -> bool { x >= 1.0 && x <= 31.0 }

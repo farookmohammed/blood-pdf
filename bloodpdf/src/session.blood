@@ -1,0 +1,223 @@
+/// A document whose scripts run: it is opened, its pages shown, its form filled in, and closed,
+/// and the scripts see each step as they would in a viewer.
+///
+/// Nothing a script asks for leaves the library. Messages, mail, printing, links and form data to
+/// send are written down in `events`, and the caller decides what to do with them. Time only
+/// passes with `wait`.
+namespace bloodpdf
+
+pub struct Session { pub js: js.Js }
+
+pub struct SessionOptions {
+    /// The file's path, for scripts that ask.
+    pub path: str = ""
+    /// Milliseconds since 1970, UTC.
+    pub now: f64 = 0.0
+    /// Local time minus UTC, in milliseconds.
+    pub zone: f64 = 0.0
+    /// Replies to `app.response`, in turn.
+    pub answers: Vec<str> = []
+    /// If scripts may change the form, as the document's permissions say.
+    pub allowed: bool = true
+}
+
+pub fn Session.new(move d: Doc, o: SessionOptions) -> Session {
+    let h = js.Host.new(move d)
+    h.path = o.path.clone()
+    h.answers = o.answers.clone()
+    h.allowed = o.allowed
+    let j = js.Js.new(move h, o.now, o.zone, o.now.abs().to_u64() + 1)
+    j.load_form()
+    j.add_document_objects()
+    Session { js: move j }
+}
+
+/// What the scripts asked for since the last call.
+pub fn Session.events(mut s: Session) -> Vec<js.HostEvent> { std.mem.replace(mut s.js.host.log, []) }
+
+/// Runs the document's own scripts and its opening action.
+pub fn Session.open(mut s: Session) {
+    for e in s.js.host.doc.names("JavaScript") { s.act(e.1, .DocOpen) }
+    if s.js.host.doc.root() is .Some(r) { if s.js.host.doc.dict_at(r) is .Some(m) {
+        let o = m.take_copy("OpenAction")
+        // It may be a plain destination instead of an action.
+        if s.js.host.doc.resolve(o) is .Dict(_) { s.act(o, .DocOpen) }
+    } }
+}
+
+fn Session.act(mut s: Session, o: Obj, why: js.Cause) {
+    if o is .Null { return }
+    let r = try s.js.act(o, js.Event.new(why, ""))
+    if r is .Err(_) { s.note_stop() }
+}
+
+/// A limit was reached outside a script's own event.
+fn Session.note_stop(mut s: Session) {
+    if s.js.halted == "" { return }
+    s.js.host.log.push(.Failed(s.js.halted.clone()))
+    s.js.halted = ""
+}
+
+fn Session.done(mut s: Session, r: std.Result<(), js.Stop>) { if r is .Err(_) { s.note_stop() } }
+
+/// Brings a page into view: its fields are formatted and its opening action runs.
+pub fn Session.show_page(mut s: Session, page: u64) {
+    let r = try s.js.show_page(page)
+    s.done(r)
+    s.page_action(page, "O", .PageOpen)
+}
+
+pub fn Session.hide_page(mut s: Session, page: u64) {
+    s.page_action(page, "C", .PageClose)
+    s.js.host.page = .None
+}
+
+fn Session.page_action(mut s: Session, page: u64, key: str, why: js.Cause) {
+    let ps = s.js.host.doc.pages()
+    if page >= ps.len() { return }
+    let o: Obj = .Null
+    if s.js.host.doc.dict_at(ps[page]) is .Some(m) { if s.js.host.doc.get_dict(m, "AA") is .Some(a) { o = a.take_copy(key) } }
+    s.act(o, why)
+}
+
+/// Tells the document's scripts that it is about to be closed (`WC`) or saved (`WS`), was saved
+/// (`DS`), is about to be printed (`WP`) or was printed (`DP`).
+pub fn Session.tell(mut s: Session, key: str) {
+    let why: js.Cause = match key { "WS" => .WillSave, "DS" => .DidSave, "WP" => .WillPrint, "DP" => .DidPrint, _ => .WillClose }
+    let o: Obj = .Null
+    if s.js.host.doc.root() is .Some(r) { if s.js.host.doc.dict_at(r) is .Some(m) { if s.js.host.doc.get_dict(m, "AA") is .Some(a) { o = a.take_copy(key) } } }
+    s.act(o, why)
+}
+
+/// Leaves the field being edited, runs the closing action and hands the document back.
+pub fn Session.close(move s: Session) -> Doc {
+    s.blur()
+    s.tell("WC")
+    s.into_doc()
+}
+
+/// The document as it is now.
+pub fn Session.into_doc(move s: Session) -> Doc { std.mem.replace(mut s.js.host.doc, Doc.new()) }
+
+/// Runs a script and answers its value as text, or the text of its error.
+pub fn Session.run(mut s: Session, code: str) -> std.Result<str, str> {
+    s.js.steps = 200_000_000
+    s.js.halted = ""
+    let r = try s.js.eval(code)
+    if r is .Ok(v) {
+        let _ = try s.js.run_jobs()
+        let t = try s.js.to_text(v)
+        if t is .Ok(x) { return .Ok(x.clone()) }
+    }
+    let m = if s.js.halted != "" { s.js.halted.clone() } else { s.js.exception_text() }
+    s.js.halted = ""
+    .Err(m)
+}
+
+/// The place of a field in `js.host.form`.
+fn Session.find(s: Session, full: str) -> Option<u64> {
+    for i in 0..s.js.host.form.len() { if s.js.host.form[i].name == full { return .Some(i) } }
+    .None
+}
+
+/// Fills in a field as a person would: focus, typing, and leaving it. Text is typed as one piece;
+/// a choice is picked by export value or label; a check box or radio button takes its state,
+/// `Yes` or `Off`. Fails when the form has no such field or choice.
+pub fn Session.fill(mut s: Session, full: str, value: [str]) fails { Error } {
+    let .Some(f) = s.find(full) else { fail .Invalid("no field named $full") }
+    let r: std.Result<(), js.Stop> = .Ok(())
+    match s.js.host.form[f].kind {
+        .Text => r = try s.js.retype(f, if value.len() > 0 { value[0] } else { "" })
+        .Combo | .List => {
+            let picks: Vec<i32> = []
+            for v in value {
+                let i = s.js.host.find_option(f, v)
+                if i < 0 {
+                    if s.js.host.form[f].kind is .Combo && s.js.host.flags(f) & FIELD_EDIT != 0 {
+                        r = try s.js.retype(f, v)
+                        s.done(r)
+                        return
+                    }
+                    fail .Invalid("$v is not a choice of $full")
+                }
+                picks.push(i)
+            }
+            r = try s.js.pick(f, picks)
+        }
+        .Checkbox | .Radio => {
+            let v: str = if value.len() > 0 { value[0].clone() } else { "Off" }
+            let n = s.js.host.form[f].widgets.len()
+            let at: Option<u64> = .None
+            for b in 0..n { if at is .None && (s.js.host.export_of(f, b) == v || (s.js.host.form[f].kind is .Checkbox && v is "Yes" | "On" | "true" | "1")) { at = .Some(b) } }
+            if at is .Some(b) { if !s.js.host.is_on(f, b) { r = try s.js.press(f, b) } } else if v is "" | "Off" | "No" | "false" | "0" {
+                for b in 0..n { if s.js.host.is_on(f, b) { r = try s.js.press(f, b) } }
+            } else { fail .Invalid("$v is not a state of $full") }
+        }
+        _ => fail .Invalid("$full cannot be filled in")
+    }
+    s.done(r)
+}
+
+/// A field's value: text, export value, or `Off`.
+pub fn Session.value(s: Session, full: str) -> Option<str> { .Some(s.js.host.value(s.find(full)?)) }
+
+/// Presses a button, check box or radio button.
+pub fn Session.press(mut s: Session, full: str, box: u64) fails { Error } {
+    let .Some(f) = s.find(full) else { fail .Invalid("no field named $full") }
+    if box >= s.js.host.form[f].widgets.len() { fail .Invalid("$full has no box $box") }
+    let r = try s.js.press(f, box)
+    s.done(r)
+}
+
+pub fn Session.focus(mut s: Session, full: str) fails { Error } {
+    let .Some(f) = s.find(full) else { fail .Invalid("no field named $full") }
+    let r = try s.js.focus_box(f, 0)
+    s.done(r)
+}
+
+/// Takes the focus from the field being edited, which stores what was typed.
+pub fn Session.blur(mut s: Session) {
+    let r = try s.js.leave_field()
+    s.done(r)
+}
+
+/// Types text, a character at a time, into the field with the focus.
+pub fn Session.typing(mut s: Session, text: str) {
+    for c in text.chars() {
+        let r = try s.js.type_char(if c == 10 { 13 } else { c })
+        s.done(r)
+    }
+}
+
+pub fn Session.char_code(mut s: Session, code: u32) {
+    let r = try s.js.type_char(code)
+    s.done(r)
+}
+
+/// A key by its Windows code, such as 9 for tab.
+pub fn Session.key(mut s: Session, code: u32, shift: bool) {
+    let r = try s.js.press_key(code, shift)
+    s.done(r)
+}
+
+/// The mouse, in the page's own coordinates.
+pub fn Session.mouse_move(mut s: Session, page: u64, x: f64, y: f64) {
+    let r = try s.js.move_mouse(page, x, y)
+    s.done(r)
+}
+
+pub fn Session.mouse_down(mut s: Session, page: u64, x: f64, y: f64) {
+    let r = try s.js.push_mouse(page, x, y)
+    s.done(r)
+}
+
+pub fn Session.mouse_up(mut s: Session, page: u64, x: f64, y: f64) {
+    let r = try s.js.lift_mouse(page, x, y)
+    s.done(r)
+}
+
+/// Lets time pass for timers.
+pub fn Session.wait(mut s: Session, ms: f64) {
+    let r = try s.js.wait(ms)
+    s.done(r)
+}

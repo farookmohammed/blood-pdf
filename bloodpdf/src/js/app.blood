@@ -1,0 +1,431 @@
+/// JavaScript: `app`, `console`, `global`, `event` and the constants.
+namespace bloodpdf.js
+
+// pdf const border s "solid"
+// pdf const border b "beveled"
+// pdf const border d "dashed"
+// pdf const border i "inset"
+// pdf const border u "underline"
+// pdf const display visible 0
+// pdf const display hidden 1
+// pdf const display noPrint 2
+// pdf const display noView 3
+// pdf const font Times "Times-Roman"
+// pdf const font TimesB "Times-Bold"
+// pdf const font TimesI "Times-Italic"
+// pdf const font TimesBI "Times-BoldItalic"
+// pdf const font Helv "Helvetica"
+// pdf const font HelvB "Helvetica-Bold"
+// pdf const font HelvI "Helvetica-Oblique"
+// pdf const font HelvBI "Helvetica-BoldOblique"
+// pdf const font Cour "Courier"
+// pdf const font CourB "Courier-Bold"
+// pdf const font CourI "Courier-Oblique"
+// pdf const font CourBI "Courier-BoldOblique"
+// pdf const font Symbol "Symbol"
+// pdf const font ZapfD "ZapfDingbats"
+// pdf const highlight n "none"
+// pdf const highlight i "invert"
+// pdf const highlight p "push"
+// pdf const highlight o "outline"
+// pdf const position textOnly 0
+// pdf const position iconOnly 1
+// pdf const position iconTextV 2
+// pdf const position textIconV 3
+// pdf const position iconTextH 4
+// pdf const position textIconH 5
+// pdf const position overlay 6
+// pdf const scaleHow proportional 0
+// pdf const scaleHow anamorphic 1
+// pdf const scaleWhen always 0
+// pdf const scaleWhen never 1
+// pdf const scaleWhen tooBig 2
+// pdf const scaleWhen tooSmall 3
+// pdf const style ch "check"
+// pdf const style cr "cross"
+// pdf const style di "diamond"
+// pdf const style ci "circle"
+// pdf const style st "star"
+// pdf const style sq "square"
+// pdf const zoomtype none "NoVary"
+// pdf const zoomtype fitP "FitPage"
+// pdf const zoomtype fitW "FitWidth"
+// pdf const zoomtype fitH "FitHeight"
+// pdf const zoomtype fitV "FitVisibleWidth"
+// pdf const zoomtype pref "Preferred"
+// pdf const zoomtype refW "ReflowWidth"
+
+// pdf calls-by host_blank console: clear hide show
+// pdf all-by host_refuse app: fs fullscreen media
+// pdf set-by host_refuse app: activeDocs formsVersion language platform viewerType viewerVariation viewerVersion
+// pdf calls-by host_blank app: browseForDoc execDialog findComponent goBack goForward launchURL newFDF openFDF
+// pdf calls-by host_refuse app: execMenuItem newDoc openDoc popUpMenu popUpMenuEx
+
+// pdf console.println
+fn console_println(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let s = j.text_or(if a.n > 0 { j.arg(a, 0) } else { .Hole }, "")?
+    j.host.log.push(.Console(s))
+    .Undef
+}
+
+// pdf get app.activeDocs
+fn app_active_docs(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { fail j.oops(WRONG_OBJ) }
+
+// pdf get app.calculate
+// pdf get Document.calculate
+fn app_calculate(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.calculate) }
+
+// pdf set app.calculate
+// pdf set Document.calculate
+fn app_set_calculate(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.host.calculate = j.truthy(j.arg(a, 0))
+    .Undef
+}
+
+// pdf get app.formsVersion
+fn app_forms_version(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Num(7.0) }
+
+// pdf get app.viewerVersion
+fn app_viewer_version(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Num(if j.host.xfa { 11.0 } else { 8.0 }) }
+
+// pdf get app.language
+fn app_language(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str("ENU") }
+
+// pdf get app.platform
+fn app_platform(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str("WIN") }
+
+// pdf get app.viewerType
+fn app_viewer_type(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str("pdfium") }
+
+// pdf get app.viewerVariation
+fn app_viewer_variation(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str("Full") }
+
+// pdf get app.runtimeHighlight
+fn app_highlight(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.highlight) }
+
+// pdf set app.runtimeHighlight
+fn app_set_highlight(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.host.highlight = j.truthy(j.arg(a, 0))
+    .Undef
+}
+
+// pdf app.alert
+fn app_alert(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let p = j.named_args(a, ["cMsg", "nIcon", "nType", "cTitle"])?
+    if p[0] is .Hole { fail j.oops(PARAMS) }
+    let text: str = ""
+    if j.is_array(p[0])? {
+        text = "["
+        let items = j.collect_list(p[0])?
+        for i in 0..items.len() {
+            if i > 0 { text.push(", ") }
+            text.push(j.to_text(items[i])?)
+        }
+        text.push("]")
+    } else { text = j.to_text(p[0])? }
+    let icon = if p[1] is .Hole { 0 } else { j.to_i32(p[1])? }
+    let kind = if p[2] is .Hole { 0 } else { j.to_i32(p[2])? }
+    let title = j.text_or(p[3], "Alert")?
+    j.leave_field()?
+    j.host.log.push(.Alert { text, title, icon, kind })
+    .Num(j.host.button.to_f64())
+}
+
+/// The elements of an array.
+fn Js.collect_list(mut j: Js, v: Val) -> Vec<Val> fails { Stop } {
+    let out: Vec<Val> = []
+    if v is .Obj(o) {
+        let n = j.length_of(o)?
+        if n > 1_000_000 { fail j.range_error("Invalid array length") }
+        for i in 0..n { out.push(j.item(o, i)?) }
+    }
+    out
+}
+
+// pdf app.beep
+fn app_beep(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let n = j.to_i32(j.arg(a, 0))?
+    j.host.log.push(.Beep(n))
+    .Undef
+}
+
+// pdf app.response
+fn app_response(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let p = j.named_args(a, ["cQuestion", "cTitle", "cDefault", "bPassword", "cLabel"])?
+    if p[0] is .Hole { fail j.oops(PARAMS) }
+    let question = j.to_text(p[0])?
+    let title = j.text_or(p[1], "PDF")?
+    let value = j.text_or(p[2], "")?
+    let password = j.truthy(p[3])
+    let label = j.text_or(p[4], "")?
+    j.host.log.push(.Ask { question, title, value, label, password })
+    let reply: str = ""
+    if j.host.answers.len() > 0 { reply = j.host.answers.remove(0) ?? "" }
+    j.str(reply)
+}
+
+// pdf app.mailMsg
+fn app_mail_msg(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let p = j.named_args(a, MAIL_ARGS)?
+    if p[0] is .Hole { fail j.oops(PARAMS) }
+    if p[1] is .Hole && !j.truthy(p[0]) { fail j.oops(PARAMS) }
+    j.mail(p, [])?
+}
+
+const MAIL_ARGS: [str; 6] = ["bUI", "cTo", "cCc", "cBcc", "cSubject", "cMsg"]
+
+fn Js.mail(mut j: Js, p: Vec<Val>, data: Vec<u8>) -> Val fails { Stop } {
+    let ui = p[0] is .Hole || j.truthy(p[0])
+    let to = j.text_or(p[1], "")?
+    let cc = j.text_or(p[2], "")?
+    let bcc = j.text_or(p[3], "")?
+    let subject = j.text_or(p[4], "")?
+    let body = j.text_or(p[5], "")?
+    j.host.log.push(.Mail { ui, to, cc, bcc, subject, body, data: data.clone() })
+    .Undef
+}
+
+fn Js.start_timer(mut j: Js, a: Args, again: bool) -> Val fails { Stop } {
+    if a.n == 0 || a.n > 2 { fail j.oops(PARAMS) }
+    let script = j.to_text(j.arg(a, 0))?
+    if script == "" { fail j.oops(BAD_INPUT) }
+    let wait = if a.n > 1 { std.num.max(j.to_i32(j.arg(a, 1))?, 0).to_f64() } else { 1000.0 }
+    if j.host.timers.len() >= 10_000 { fail j.oops("System is busy.") }
+    j.host.timer_count += 1
+    let id = j.host.timer_count
+    // A one-shot timer of no length never fires.
+    if again || wait > 0.0 { j.host.timers.push(Timer { id, script, due: j.now + wait, every: if again { if wait < 1.0 { 1.0 } else { wait } } else { 0.0 } }) }
+    j.host_obj(W_TimerObj, id)
+}
+
+// pdf app.setInterval
+fn app_set_interval(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.start_timer(a, true)? }
+
+// pdf app.setTimeOut
+fn app_set_time_out(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.start_timer(a, false)? }
+
+// pdf app.clearInterval
+// pdf app.clearTimeOut
+fn app_clear_timer(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    if j.arg(a, 0) is .Obj(o) { if j.objs[o.to_u64()].kind is .Host { what, id: n } { if what == W_TimerObj { j.host.timers.retain({ t => t.id != n }) } } }
+    .Undef
+}
+
+// pdf get TimerObj.__none
+fn timer_none(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Undef }
+
+// global
+
+// pdf global.setPersistent
+fn global_set_persistent(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 2 { fail j.oops(PARAMS) }
+    let k = j.to_key(j.arg(a, 0))?
+    let o = j.host.singles[W_global.to_u64()].to_u64()
+    if j.objs[o].find(k) == NO { fail j.oops("Global value not found.") }
+    .Undef
+}
+
+// event
+
+// pdf set-by host_refuse event: changeEx commitKey fieldFull keyDown modifier name shift source target targetName type willCommit
+// pdf all-by host_blank event: richChange richChangeEx richValue
+
+// pdf get event.change
+fn event_change(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(j.host.ev.change.clone()) }
+
+// pdf set event.change
+fn event_set_change(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if j.arg(a, 0) is .Str(s) { j.host.ev.change = j.text(s) }
+    .Undef
+}
+
+// pdf get event.changeEx
+fn event_change_ex(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(j.host.ev.change_ex.clone()) }
+
+// pdf get event.commitKey
+fn event_commit_key(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Num(j.host.ev.commit_key.to_f64()) }
+
+// pdf get event.fieldFull
+fn event_field_full(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if !(j.host.ev.cause is .Keystroke) { fail j.oops("unrecognized event") }
+    .Bool(j.host.ev.full)
+}
+
+// pdf get event.keyDown
+fn event_key_down(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.ev.key_down) }
+
+// pdf get event.modifier
+fn event_modifier(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.ev.modifier) }
+
+// pdf get event.shift
+fn event_shift(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.ev.shift) }
+
+// pdf get event.willCommit
+fn event_will_commit(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.ev.will_commit) }
+
+// pdf get event.name
+fn event_name(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(j.host.ev.cause.words().0) }
+
+// pdf get event.type
+fn event_type(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(j.host.ev.cause.words().1) }
+
+// pdf get event.rc
+fn event_rc(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.ev.rc) }
+
+// pdf set event.rc
+fn event_set_rc(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.host.ev.rc = j.truthy(j.arg(a, 0))
+    .Undef
+}
+
+// pdf get event.selStart
+fn event_sel_start(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { if j.host.ev.cause is .Keystroke { .Num(j.host.ev.sel_start.to_f64()) } else { .Undef } }
+
+// pdf set event.selStart
+fn event_set_sel_start(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if j.host.ev.cause is .Keystroke { j.host.ev.sel_start = j.to_i32(j.arg(a, 0))? }
+    .Undef
+}
+
+// pdf get event.selEnd
+fn event_sel_end(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { if j.host.ev.cause is .Keystroke { .Num(j.host.ev.sel_end.to_f64()) } else { .Undef } }
+
+// pdf set event.selEnd
+fn event_set_sel_end(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if j.host.ev.cause is .Keystroke { j.host.ev.sel_end = j.to_i32(j.arg(a, 0))? }
+    .Undef
+}
+
+// pdf get event.source
+fn event_source(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.field_obj(j.host.ev.source.clone()) }
+
+// pdf get event.target
+fn event_target(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.field_obj(j.host.ev.target.clone()) }
+
+// pdf get event.targetName
+fn event_target_name(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(j.host.ev.target.clone()) }
+
+// pdf get event.value
+fn event_value(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if j.host.ev.cause.words().1 != "Field" { fail j.oops("Bad event type.") }
+    if j.host.ev.value is .Some(s) { return j.str(s.clone()) }
+    fail j.oops(GONE)
+}
+
+// pdf set event.value
+fn event_set_value(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if j.host.ev.cause.words().1 != "Field" { fail j.oops("Bad event type.") }
+    if j.host.ev.value is .None { fail j.oops(GONE) }
+    let v = j.arg(a, 0)
+    if v is .Undef | .Null | .Bool(_) { fail j.oops(NO_SET) }
+    j.host.ev.value = .Some(j.to_text(v)?)
+    .Undef
+}
+
+// color
+
+// pdf get-by color_get color: black blue cyan dkGray gray green ltGray magenta red transparent white yellow
+// pdf set-by color_set color: black blue cyan dkGray gray green ltGray magenta red transparent white yellow
+fn color_get(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let c: Vec<f64> = []
+    if j.host.colors.get_view(j.host.asked) is .Some(x) { c = x.to_owned() } else {
+        c = match j.host.asked {
+            "black" => [0.0]
+            "white" => [1.0]
+            "red" => [1.0, 0.0, 0.0]
+            "green" => [0.0, 1.0, 0.0]
+            "blue" => [0.0, 0.0, 1.0]
+            "cyan" => [1.0, 0.0, 0.0, 0.0]
+            "magenta" => [0.0, 1.0, 0.0, 0.0]
+            "yellow" => [0.0, 0.0, 1.0, 0.0]
+            "dkGray" => [0.25]
+            "gray" => [0.5]
+            "ltGray" => [0.75]
+            _ => []
+        }
+    }
+    j.color_val(c)
+}
+
+fn color_set(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if !j.is_array(j.arg(a, 0))? { fail j.oops(BAD_TYPE) }
+    let c = j.color_of(j.arg(a, 0))?
+    let k = j.host.asked.clone()
+    j.host.colors.insert(k, c)
+    .Undef
+}
+
+/// A colour from an array such as `["RGB", 1, 0, 0]`. An unknown space is transparent.
+fn Js.color_of(mut j: Js, v: Val) -> Vec<f64> fails { Stop } {
+    let xs = j.collect_list(v)?
+    if xs.len() == 0 { return [] }
+    let n: u64 = match j.to_text(xs[0])? {
+        "G" => 1
+        "RGB" => 3
+        "CMYK" => 4
+        _ => 0
+    }
+    let out: Vec<f64> = []
+    for i in 0..n { out.push(if i + 1 < xs.len() { j.to_num(xs[i + 1])?.to_f32().to_f64() } else { 0.0 }) }
+    out
+}
+
+fn Js.color_val(mut j: Js, c: [f64]) -> Val {
+    let xs: Vec<Val> = [j.str(match c.len() { 1 => "G", 3 => "RGB", 4 => "CMYK", _ => "T" })]
+    for x in c { xs.push(.Num(x)) }
+    j.array(xs)
+}
+
+/// PDFium's conversions between the colour spaces of `color`, in the precision it uses.
+fn convert_color(c: [f64], n: u64) -> Vec<f64> {
+    if c.len() == n || c.len() == 0 { return c.to_vec() }
+    let v: Vec<f32> = []
+    let good = true
+    for x in c {
+        if !(x >= 0.0 && x <= 1.0) { good = false }
+        v.push(x.to_f32())
+    }
+    let one: f32 = 1.0
+    let r: Vec<f32> = []
+    if !good { for _ in 0..n { r.push(0.0) } } else if n == 1 {
+        let s = v[0] * 0.3 + v[1] * 0.59 + v[2] * 0.11
+        r.push(if c.len() == 4 { one - low(one, s + v[3]) } else { s })
+    } else if n == 3 { for i in 0u64..3 { r.push(if c.len() == 1 { v[0] } else { one - low(one, v[i] + v[3]) }) } } else if n == 4 {
+        if c.len() == 1 { r = [0.0, 0.0, 0.0, one - v[0]] } else {
+            let (x, y, z) = (one - v[0], one - v[1], one - v[2])
+            r = [x, y, z, low(x, low(y, z))]
+        }
+    }
+    let out: Vec<f64> = []
+    for x in r { out.push(x.to_f64()) }
+    out
+}
+
+fn low(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+// pdf color.convert
+fn color_convert(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 2 { fail j.oops(PARAMS) }
+    if !j.is_array(j.arg(a, 0))? { fail j.oops(BAD_TYPE) }
+    let n: u64 = match j.to_text(j.arg(a, 1))? {
+        "G" => 1
+        "RGB" => 3
+        "CMYK" => 4
+        _ => 0
+    }
+    let c = j.color_of(j.arg(a, 0))?
+    j.color_val(convert_color(c, n))
+}
+
+// pdf color.equal
+fn color_equal(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 2 { fail j.oops(PARAMS) }
+    if !j.is_array(j.arg(a, 0))? || !j.is_array(j.arg(a, 1))? { fail j.oops(BAD_TYPE) }
+    let x = j.color_of(j.arg(a, 0))?
+    let y = j.color_of(j.arg(a, 1))?
+    let n = std.num.max(x.len(), y.len())
+    let (p, q) = (convert_color(x, n), convert_color(y, n))
+    .Bool(p == q)
+}

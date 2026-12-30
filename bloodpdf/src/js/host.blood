@@ -1,23 +1,470 @@
-/// JavaScript: what the surroundings of a script provide.
+/// JavaScript: what a document gives its scripts. This file holds the state behind those
+/// objects, how their properties are found, and events; the objects are in `app`, `document`,
+/// `field` and `aform`.
+///
+/// PDFium is the model: what it leaves out or ignores is left out or ignored here too, and its
+/// error texts are used, since scripts look at them.
 namespace bloodpdf.js
 
-pub struct Host { pub out: Vec<str> }
+/// What a script asked of whoever runs it.
+pub enum HostEvent {
+    Alert { text: str, title: str, icon: i32, kind: i32 }
+    Beep(i32)
+    Ask { question: str, title: str, value: str, label: str, password: bool }
+    Mail { ui: bool, to: str, cc: str, bcc: str, subject: str, body: str, data: Vec<u8> }
+    Print { ui: bool, first: i32, last: i32, silent: bool, shrink: bool, image: bool, reverse: bool, notes: bool }
+    Submit { url: str, data: Vec<u8> }
+    GoTo { page: i64, fit: str, args: Vec<f64> }
+    Named(str)
+    OpenUri(str)
+    Console(str)
+    /// A script that ended with an error.
+    Failed(str)
+}
 
-fn Js.host_own(mut j: Js, what: u8, id: u32, o: u32, k: u64) -> Option<Slot> fails { Stop } { .None }
-fn Js.host_set(mut j: Js, what: u8, id: u32, o: u32, k: u64, v: Val) -> bool fails { Stop } { false }
+/// The event in one line, in the form PDFium's test program prints.
+pub fn HostEvent.show(e: HostEvent) -> str {
+    match e {
+        .Alert { text, title, icon, kind } => if icon != 0 || kind != 0 { "$title[icon=$icon,type=$kind]: $text" } else { "$title: $text" }
+        .Beep(n) => "BEEP!!! $n"
+        .Ask { question, title, value, label, password } => "$title: $question, defaultValue=$value, label=$label, isPassword=${bit(password)}, length=2048"
+        .Mail { ui, to, cc, bcc, subject, body, .. } => "Mail Msg: ${bit(ui)}, to=$to, cc=$cc, bcc=$bcc, subject=$subject, body=$body"
+        .Print { ui, first, last, silent, shrink, image, reverse, notes } => "Doc Print: ${bit(ui)}, $first, $last, ${bit(silent)}, ${bit(shrink)}, ${bit(image)}, ${bit(reverse)}, ${bit(notes)}"
+        .Submit { url, data } => {
+            let s: str = "Doc Submit Form: url=$url + ${data.len()} data bytes:\n"
+            for b in data {
+                s.push(" ")
+                s.push(hex2(b))
+            }
+            s
+        }
+        .GoTo { page, .. } => "Goto Page: $page"
+        .Named(n) => "Execute named action: $n"
+        .OpenUri(u) => "Open: $u"
+        .Console(s) => s.clone()
+        .Failed(s) => "Error: $s"
+    }
+}
+
+fn bit(b: bool) -> u8 { if b { 1 } else { 0 } }
+
+fn hex2(b: u8) -> str {
+    let d = "0123456789abcdef"
+    let s: str = d[(b / 16).to_u64()..(b / 16).to_u64() + 1].clone()
+    s.push(d[(b % 16).to_u64()..(b % 16).to_u64() + 1])
+    s
+}
+
+/// What set a script off: `event.name` and `event.type`.
+@derive(Copy, Eq)
+pub enum Cause {
+    DocOpen, WillClose, WillSave, DidSave, WillPrint, DidPrint, PageOpen, PageClose, InView, OutView, Exec
+    MouseEnter, MouseExit, MouseDown, MouseUp, Focus, Blur, Keystroke, Validate, Calculate, Format
+}
+
+pub fn Cause.words(c: Cause) -> (str, str) {
+    match c {
+        .DocOpen => ("Open", "Doc")
+        .WillClose => ("WillClose", "Doc")
+        .WillSave => ("WillSave", "Doc")
+        .DidSave => ("DidSave", "Doc")
+        .WillPrint => ("WillPrint", "Doc")
+        .DidPrint => ("DidPrint", "Doc")
+        .PageOpen => ("Open", "Page")
+        .PageClose => ("Close", "Page")
+        .InView => ("InView", "Page")
+        .OutView => ("OutView", "Page")
+        .Exec => ("Exec", "External")
+        .MouseEnter => ("Mouse Enter", "Field")
+        .MouseExit => ("Mouse Exit", "Field")
+        .MouseDown => ("Mouse Down", "Field")
+        .MouseUp => ("Mouse Up", "Field")
+        .Focus => ("Focus", "Field")
+        .Blur => ("Blur", "Field")
+        .Keystroke => ("Keystroke", "Field")
+        .Validate => ("Validate", "Field")
+        .Calculate => ("Calculate", "Field")
+        .Format => ("Format", "Field")
+    }
+}
+
+/// The state behind the `event` object.
+pub struct Event {
+    pub cause: Cause
+    pub target: str
+    pub source: str
+    pub change: str
+    pub change_ex: str
+    pub commit_key: i32
+    pub key_down: bool
+    pub modifier: bool
+    pub shift: bool
+    pub will_commit: bool
+    pub full: bool
+    pub rc: bool
+    pub sel_start: i32
+    pub sel_end: i32
+    pub value: Option<str>
+}
+
+pub fn Event.new(cause: Cause, target: str) -> Event {
+    Event {
+        cause, target: target.clone(), source: "", change: "", change_ex: "", commit_key: if cause is .Keystroke | .Format { 0 } else { -1 }
+        key_down: false, modifier: false, shift: false, will_commit: cause is .Format, full: false, rc: false, sel_start: 0, sel_end: 0, value: .None
+    }
+}
+
+/// A field as a script holds it: every field under a name, or one box of a field.
+struct FieldRef { name: str, box: i32, delay: bool }
+
+/// A change held back while `delay` is set.
+priv enum Late { Border(str), Picks(Vec<i32>), Display(i32), Width(i32), Rect(Vec<f64>), Value(Vec<str>) }
+
+struct LateChange { name: str, box: i32, what: Late }
+
+pub struct Timer { pub id: u32, pub script: str, pub due: f64, pub every: f64 }
+
+/// A field with every widget it has, from `Doc.fields`.
+pub struct FormField {
+    pub id: bloodpdf.Id
+    pub name: str
+    pub kind: bloodpdf.FieldKind
+    pub widgets: Vec<bloodpdf.Id>
+}
+
+/// The field being filled in: which box has the focus, and the text typed so far.
+struct Active { field: u64, box: u64, text: str, at: u64, to: u64, changed: bool }
+
+pub struct Host {
+    pub doc: bloodpdf.Doc
+    pub form: Vec<FormField>
+    by_name: Map<str, Vec<u64>>
+    page_of: Map<u32, u64>
+    pub log: Vec<HostEvent>
+    /// What `app.response` answers, in turn; then nothing.
+    pub answers: Vec<str>
+    /// What `app.alert` answers.
+    pub button: i32
+    pub path: str
+    /// The page in view.
+    pub page: Option<u64>
+    pub allowed: bool
+    pub dirty: bool
+    pub calculate: bool
+    pub xfa: bool
+    ev: Event
+    going: Set<str>
+    /// Set while a field's own actions run, or the calculations.
+    notifying: bool
+    busy: bool
+    active: Option<Active>
+    refs: Vec<FieldRef>
+    ref_at: Map<str, u32>
+    delay: bool
+    late: Vec<LateChange>
+    annots: Vec<bloodpdf.Id>
+    icons: Vec<str>
+    icon_names: Vec<str>
+    /// The widget under the mouse.
+    hover: Option<(u64, u64)>
+    pub timers: Vec<Timer>
+    timer_count: u32
+    base_url: str
+    highlight: bool
+    members: Vec<Map<u64, Slot>>
+    order: Vec<Vec<u64>>
+    protos: Vec<u32>
+    singles: Vec<u32>
+    /// The exception being raised is a bare text that still needs its function's name.
+    raw: bool
+    /// The property being read or set, for functions that serve several.
+    asked: str
+    colors: Map<str, Vec<f64>>
+}
+
+/// The surroundings of a script with no document.
+pub fn Host.none() -> Host { Host.new(bloodpdf.Doc.new()) }
+
+pub fn Host.new(move doc: bloodpdf.Doc) -> Host {
+    Host {
+        doc, form: [], by_name: Map.new(), page_of: Map.new(), log: [], answers: [], button: 0, path: "", page: .None, allowed: true, dirty: false
+        calculate: true, xfa: false, ev: Event.new(.Exec, ""), going: Set.new(), notifying: false, busy: false, active: .None, refs: [], ref_at: Map.new()
+        delay: false, late: [], annots: [], icons: [], icon_names: [], hover: .None, timers: [], timer_count: 0, base_url: "", highlight: false, members: [], order: [], protos: []
+        singles: [], raw: false, asked: "", colors: Map.new()
+    }
+}
+
+const NO_CLASS: u8 = 255
+
+/// Turns the global object into the document and adds `app`, `event` and the rest.
+pub fn Js.add_document_objects(mut j: Js) {
+    for i in 0..HOST_CLASSES.len() {
+        j.host.members.push(Map.new())
+        j.host.order.push([])
+        // Constructors only refuse, except for what scripts could make many of.
+        let made = i == W_Field.to_u64() || i == W_Annot.to_u64() || i == W_Icon.to_u64() || i == W_TimerObj.to_u64()
+        let p = j.plain()
+        let c = j.native_fn(.HostCtor, [.Bool(made)])
+        j.put_hidden(p, K_constructor, c, HIDDEN)
+        j.host.protos.push(p)
+        j.host.singles.push(NONE)
+        if !made && i != W_Document.to_u64() {
+            let o = j.make(.Host { what: i.to_u8(), id: 0 }, p)
+            j.host.singles[i] = o
+            j.put_hidden(cp(j.global), j.intern(HOST_CLASSES[i]).to_u64(), .Obj(o), WRITE | ENUM | CONFIG)
+        }
+    }
+    let g = j.global.to_u64()
+    j.objs[g].kind = .Host { what: W_Document, id: 0 }
+    j.objs[g].proto = j.host.protos[W_Document.to_u64()]
+    let tag = j.str("global")
+    j.put_hidden(cp(j.global), KEY_SYM | SYM_toStringTag, tag, CONFIG)
+    for i in 0..HOST_MEMBERS.len() {
+        let (what, name, get, set, call) = HOST_MEMBERS[i]
+        let k = j.intern(name).to_u64()
+        let n: Val = .Num(i.to_f64())
+        let s = Slot { v: .Undef, flags: ENUM | CONFIG }
+        if call != .None { s.v = j.host_fn(name, n, 2) } else {
+            s.flags |= ACCESS
+            if get != .None { s.v = j.host_fn(name, n, 0) }
+            if set != .None { if j.host_fn(name, n, 1) is .Obj(o) { s.set = o } }
+        }
+        if what == NO_CLASS { j.put_hidden(cp(j.global), k, s.v, s.flags) } else {
+            j.host.members[what.to_u64()].insert(k, s)
+            j.host.order[what.to_u64()].push(k)
+        }
+    }
+    for c in HOST_CONSTS {
+        let v: Val = if c.2.starts_with("\"") { j.str(c.2[1..c.2.len() - 1]) } else { .Num(text_num(utf16(c.2))) }
+        j.put(cp(j.host.singles[c.0.to_u64()]), c.1, v)
+    }
+    for c in ID_TEXTS {
+        let v = j.str(c.1)
+        j.put(cp(j.global), c.0, v)
+    }
+    for c in ID_PATTERNS {
+        let vs: Vec<Val> = []
+        for x in c.1.split("\n") { vs.push(j.str(x)) }
+        let v = j.array(vs)
+        j.put(cp(j.global), c.0, v)
+    }
+    j.made = 0
+}
+
+const ID_TEXTS: [(str, str); 10] = [
+    ("IDS_GREATER_THAN", "Invalid value: must be greater than or equal to % s.")
+    ("IDS_GT_AND_LT", "Invalid value: must be greater than or equal to % s and less than or equal to % s.")
+    ("IDS_LESS_THAN", "Invalid value: must be less than or equal to % s.")
+    ("IDS_INVALID_MONTH", "**Invalid**")
+    ("IDS_INVALID_DATE", "Invalid date / time: please ensure that the date / time exists.Field")
+    ("IDS_INVALID_VALUE", "The value entered does not match the format of the field")
+    ("IDS_AM", "am")
+    ("IDS_PM", "pm")
+    ("IDS_MONTH_INFO", "January[1] February[2] March[3] April[4] May[5] June[6] July[7] August[8] September[9] October[10] November[11] December[12] Sept[9] Jan[1] Feb[2] Mar[3] Apr[4] Jun[6] Jul[7] Aug[8] Sep[9] Oct[10] Nov[11] Dec[12]")
+    ("IDS_STARTUP_CONSOLE_MSG", "** ^ _ ^ **")
+]
+
+const ID_PATTERNS: [(str, str); 12] = [
+    ("RE_NUMBER_ENTRY_DOT_SEP", "[+-]?\\d*\\.?\\d*")
+    ("RE_NUMBER_COMMIT_DOT_SEP", "[+-]?\\d+(\\.\\d+)?\n[+-]?\\.\\d+\n[+-]?\\d+\\.")
+    ("RE_NUMBER_ENTRY_COMMA_SEP", "[+-]?\\d*,?\\d*")
+    ("RE_NUMBER_COMMIT_COMMA_SEP", "[+-]?\\d+([.,]\\d+)?\n[+-]?[.,]\\d+\n[+-]?\\d+[.,]")
+    ("RE_ZIP_ENTRY", "\\d{0,5}")
+    ("RE_ZIP_COMMIT", "\\d{5}")
+    ("RE_ZIP4_ENTRY", "\\d{0,5}(\\.|[- ])?\\d{0,4}")
+    ("RE_ZIP4_COMMIT", "\\d{5}(\\.|[- ])?\\d{4}")
+    ("RE_PHONE_ENTRY", "\\d{0,3}(\\.|[- ])?\\d{0,3}(\\.|[- ])?\\d{0,4}\n\\(\\d{0,3}\n\\(\\d{0,3}\\)(\\.|[- ])?\\d{0,3}(\\.|[- ])?\\d{0,4}\n\\(\\d{0,3}(\\.|[- ])?\\d{0,3}(\\.|[- ])?\\d{0,4}\n\\d{0,3}\\)(\\.|[- ])?\\d{0,3}(\\.|[- ])?\\d{0,4}\n011(\\.|[- \\d])*")
+    ("RE_PHONE_COMMIT", "\\d{3}(\\.|[- ])?\\d{4}\n\\d{3}(\\.|[- ])?\\d{3}(\\.|[- ])?\\d{4}\n\\(\\d{3}\\)(\\.|[- ])?\\d{3}(\\.|[- ])?\\d{4}\n011(\\.|[- \\d])*")
+    ("RE_SSN_ENTRY", "\\d{0,3}(\\.|[- ])?\\d{0,2}(\\.|[- ])?\\d{0,4}")
+    ("RE_SSN_COMMIT", "\\d{3}(\\.|[- ])?\\d{2}(\\.|[- ])?\\d{4}")
+]
+
+fn Js.host_fn(mut j: Js, name: str, n: Val, way: u8) -> Val {
+    let o = j.add_native(name, .HostMethod, 0, j.protos[P_Function])
+    j.objs[o.to_u64()].elems = [n, .Num(way.to_f64())]
+    .Obj(o)
+}
+
+/// An object of a document class.
+fn Js.host_obj(mut j: Js, what: u8, id: u32) -> Val {
+    let o = j.make(.Host { what, id }, j.host.protos[what.to_u64()])
+    .Obj(o)
+}
+
+/// Every property and method of the document's objects runs through here.
+// js internal/2
+fn host_method(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let (.Num(n), .Num(w)) = (j.kept(0), j.kept(1)) else { return .Undef }
+    let (what, name, get, set, call) = HOST_MEMBERS[n.to_u64()]
+    let f = if w == 0.0 { get } else if w == 1.0 { set } else { call }
+    let id: u32 = 0
+    if what != NO_CLASS && !(what == W_Document && is_nothing(t)) {
+        let .Obj(o) = t else { return .Undef }
+        match j.objs[o.to_u64()].kind {
+            .Host { what: x, id: y } => {
+                if x != what { return .Undef }
+                id = y
+            }
+            _ => return .Undef
+        }
+    }
+    j.host.asked = name.clone()
+    let r = try j.host_run(f, id, a)
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            if j.host.raw && e is .Throw {
+                j.host.raw = false
+                let m = j.exc
+                let s = j.to_text(m)?
+                j.exc = j.str(if what == NO_CLASS { "$name: $s" } else { "${HOST_CLASSES[what.to_u64()]}.$name: $s" })
+            }
+            fail e
+        }
+    }
+}
+
+/// `app.constructor` and the like.
+// js internal/1
+fn host_ctor(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let words = if j.target is .Undef { "illegal constructor" } else if j.kept(0) is .Bool(true) { "" } else { "not a dynamic object" }
+    if words == "" { return .Obj(j.plain()) }
+    let v = j.str(words)
+    fail j.throw(v)
+}
+
+/// Fails with one of PDFium's messages. The caller adds the name of the function.
+fn Js.oops(mut j: Js, m: str) -> Stop {
+    j.host.raw = true
+    let v = j.str(m)
+    j.throw(v)
+}
+
+const PARAMS: str = "Incorrect number of parameters passed to function."
+const BAD_INPUT: str = "The input value is invalid."
+const NO_SUPPORT: str = "Operation not supported."
+const READ_ONLY: str = "Cannot assign to readonly property."
+const BAD_TYPE: str = "Incorrect parameter type."
+const BAD_VALUE: str = "Incorrect parameter value."
+const NO_LEAVE: str = "Permission denied."
+const GONE: str = "Object no longer exists."
+const WRONG_OBJ: str = "Object is of the wrong type."
+const NO_SET: str = "Set not possible, invalid or unknown."
+const NEED_USER: str = "User gesture required."
+
+fn host_blank(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Undef }
+fn host_refuse(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { fail j.oops(NO_SUPPORT) }
+fn host_fixed(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { fail j.oops(READ_ONLY) }
+
+// What the engine asks.
+
+fn Js.host_own(mut j: Js, what: u8, id: u32, o: u32, k: u64) -> Option<Slot> fails { Stop } {
+    if j.host.members.len() == 0 { return .None }
+    if j.objs[o.to_u64()].find(k) != NO { return .None }
+    if j.host.members[what.to_u64()].get_view(k) is .Some(s) { return .Some(s.to_owned()) }
+    .None
+}
+
+/// The `global` object forgets what is set to undefined.
+fn Js.host_set(mut j: Js, what: u8, id: u32, o: u32, k: u64, v: Val) -> bool fails { Stop } {
+    if what != W_global || !(v is .Undef) { return false }
+    let i = j.objs[o.to_u64()].find(k)
+    if i != NO { j.objs[o.to_u64()].drop_at(i) }
+    true
+}
+
 fn Js.host_delete(mut j: Js, what: u8, id: u32, k: u64) -> bool { false }
-fn Js.host_keys(mut j: Js, what: u8, id: u32) -> Vec<u64> { [] }
-fn Js.host_roots(j: Js, mut todo: Vec<Val>) {}
+
+fn Js.host_keys(mut j: Js, what: u8, id: u32) -> Vec<u64> { if j.host.order.len() > 0 { j.host.order[what.to_u64()].clone() } else { [] } }
+
+/// The names of `global`, which come sorted.
+fn Js.sorted_names(mut j: Js, o: u32) -> Vec<u64> {
+    let named: Vec<(str, u64)> = []
+    for k in j.objs[o.to_u64()].keys.clone() { if k < KEY_INDEX { named.push((j.key_text(k), k)) } }
+    named.sort()
+    let out: Vec<u64> = []
+    for p in named { out.push(p.1) }
+    out
+}
+
+fn Js.host_roots(j: Js, mut todo: Vec<Val>) {
+    for m in j.host.members {
+        for k in m.keys_view() {
+            if m.get_view(k) is .Some(s) {
+                todo.push(s.v)
+                if s.set != NONE { todo.push(.Obj(s.set)) }
+            }
+        }
+    }
+    for o in j.host.protos { todo.push(.Obj(o)) }
+    for o in j.host.singles { if o != NONE { todo.push(.Obj(o)) } }
+}
+
 fn Js.host_global(mut j: Js, a: u32) -> Option<Val> fails { Stop } { .None }
 fn Js.host_set_global(mut j: Js, a: u32, v: Val) -> bool fails { Stop } { false }
 
-// js print/1
+/// Lets scripts write lines with `print`. Only for scripts without a document.
+pub fn Js.add_print(mut j: Js) {
+    let f = j.native_fn(.HostPrint, [])
+    j.put_hidden(cp(j.global), j.intern("print").to_u64(), f, HIDDEN)
+}
+
+// js internal/1
 fn host_print(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let s: str = ""
     for i in 0..a.n {
         if i > 0 { s.push(" ") }
         s.push(j.to_text(j.arg(a, i))?)
     }
-    j.host.out.push(s)
+    j.host.log.push(.Console(s))
     .Undef
+}
+
+/// The arguments by position, or by name when a single object is passed.
+fn Js.named_args(mut j: Js, a: Args, names: [str]) -> Vec<Val> fails { Stop } {
+    let out: Vec<Val> = []
+    for i in 0..names.len() { out.push(if i < a.n { j.arg(a, i) } else { .Hole }) }
+    if a.n != 1 { return out }
+    if j.arg(a, 0) is .Obj(o) {
+        if j.objs[o.to_u64()].kind is .Array(_) { return out }
+        out[0] = .Hole
+        for i in 0..names.len() {
+            let v = j.at(o, names[i])?
+            if !(v is .Undef) { out[i] = v }
+        }
+    }
+    out
+}
+
+fn Js.text_or(mut j: Js, v: Val, other: str) -> str fails { Stop } { if v is .Hole { other.clone() } else { j.to_text(v)? } }
+
+// Events.
+
+/// Runs a script for an event and answers the event as the script left it. The flag says that
+/// the script ran to its end. Only a reached limit stops the caller.
+pub fn Js.run_event(mut j: Js, move ev: Event, script: str) -> (Event, bool) fails { Stop } {
+    let mark: str = "${ev.cause.words().0}/${ev.cause.words().1}/${ev.target}"
+    if j.host.going.contains(mark) { return (ev, false) }
+    let _ = j.host.going.insert(mark.clone())
+    let old = std.mem.replace(mut j.host.ev, move ev)
+    if j.nested == 0 {
+        j.steps = 200_000_000
+        j.halted = ""
+    }
+    let r = try j.eval(script)
+    let ok = r is .Ok(_)
+    if ok && j.nested == 0 { let _ = try j.run_jobs() }
+    let now = std.mem.replace(mut j.host.ev, move old)
+    let _ = j.host.going.remove(mark)
+    if j.halted != "" {
+        if j.nested > 0 { fail .Halt }
+        j.host.log.push(.Failed(j.halted.clone()))
+        return (now, false)
+    }
+    if !ok {
+        j.host.raw = false
+        let m = j.exception_text()
+        j.host.log.push(.Failed(m))
+    }
+    (now, ok)
 }

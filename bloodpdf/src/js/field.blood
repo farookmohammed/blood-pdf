@@ -1,0 +1,659 @@
+/// JavaScript: the `Field` objects. Properties that PDFium lets scripts set without effect, such
+/// as `textColor`, have no effect here either.
+namespace bloodpdf.js
+
+/// The object for a field name; `name.3` can stand for the fourth box of `name`.
+fn Js.field_obj(mut j: Js, full: str) -> Val {
+    let s = full.replace("..", ".")
+    let r: u32 = 0
+    if j.host.ref_at.get_view(s) is .Some(n) { r = n.to_owned() } else {
+        let f = FieldRef { name: s.clone(), box: -1, delay: false }
+        if j.host.under(s).len() == 0 {
+            let at = after_last(s, ".")
+            let tail = utf16(s[at..])
+            let (n, used) = some_digits(tail, 0, 5)
+            if at > 1 && used > 0 && used == tail.len() {
+                f.name = s[..at - 1].clone()
+                f.box = n.to_i32()
+            }
+        }
+        r = j.host.refs.len().to_u32()
+        j.host.refs.push(f)
+        let _ = j.host.ref_at.insert(s, r)
+    }
+    j.host_obj(W_Field, r)
+}
+
+/// The first field a `Field` object stands for.
+fn Js.first_of(mut j: Js, id: u32) -> u64 fails { Stop } {
+    let v = j.host.under(j.host.refs[id.to_u64()].name)
+    if v.len() == 0 { fail j.oops(GONE) }
+    v[0]
+}
+
+/// The box a `Field` object stands for.
+fn Js.box_at(mut j: Js, id: u32, f: u64) -> u64 fails { Stop } {
+    let b = std.num.max(j.host.refs[id.to_u64()].box, 0).to_u64()
+    if b >= j.host.form[f].widgets.len() { fail j.oops(GONE) }
+    b
+}
+
+/// The same, for what needs the box to be on a page.
+fn Js.widget_at(mut j: Js, id: u32, f: u64) -> u64 fails { Stop } {
+    let b = j.box_at(id, f)?
+    if !j.host.placed(j.host.form[f].widgets[b]) { fail j.oops(GONE) }
+    b
+}
+
+fn Js.may_change(mut j: Js) fails { Stop } { if !j.host.allowed { fail j.oops(READ_ONLY) } }
+
+/// Every placed widget the object stands for, with its field.
+fn Host.reach(h: Host, full: str, box: i32) -> Vec<(u64, bloodpdf.Id)> {
+    let out: Vec<(u64, bloodpdf.Id)> = []
+    for f in h.under(full) {
+        let ws = h.form[f].widgets.clone()
+        for b in 0..ws.len() { if (box < 0 || box.to_u64() == b) && h.placed(ws[b]) { out.push((f, ws[b])) } }
+    }
+    out
+}
+
+// pdf get-by field_get Field: alignment charLimit comb doNotScroll fileSelect multiline password richText buttonAlignX buttonAlignY buttonFitBounds buttonPosition buttonScaleHow buttonScaleWhen highlight calcOrderIndex doNotSpellCheck commitOnSelChange currentValueIndices numItems editable multipleSelection exportValues style radiosInUnison defaultValue required readonly type userName
+fn field_get(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let k = j.host.form[f].kind
+    let want = j.host.asked.clone()
+    let fits = match want {
+        "alignment" | "charLimit" | "comb" | "doNotScroll" | "fileSelect" | "multiline" | "password" | "richText" => k is .Text
+        "buttonAlignX" | "buttonAlignY" | "buttonFitBounds" | "buttonPosition" | "buttonScaleHow" | "buttonScaleWhen" | "highlight" => k is .Button
+        "calcOrderIndex" | "doNotSpellCheck" => k is .Text | .Combo
+        "commitOnSelChange" | "currentValueIndices" | "numItems" => k is .Combo | .List
+        "editable" => k is .Combo
+        "multipleSelection" => k is .List
+        "exportValues" | "style" => k is .Checkbox | .Radio
+        "radiosInUnison" => k is .Radio
+        "defaultValue" => !(k is .Button | .Signature)
+        "required" => !(k is .Button)
+        _ => true
+    }
+    if !fits { fail j.oops(WRONG_OBJ) }
+    let flags = j.host.flags(f)
+    let bit: i64 = match want {
+        "comb" => 0x100_0000
+        "doNotScroll" => 0x80_0000
+        "fileSelect" => 0x10_0000
+        "multiline" => 0x1000
+        "password" => 0x2000
+        "richText" | "radiosInUnison" => 0x200_0000
+        "doNotSpellCheck" => 0x40_0000
+        "commitOnSelChange" => 0x400_0000
+        "editable" => 0x4_0000
+        "multipleSelection" => 0x20_0000
+        "readonly" => 1
+        "required" => 2
+        _ => 0
+    }
+    if bit != 0 { return .Bool(flags & bit != 0) }
+    match want {
+        "charLimit" => return .Num((j.host.doc.field_attr(j.host.dict_of(f), "MaxLen").as_int() ?? 0).to_f64())
+        "calcOrderIndex" => {
+            let co = j.host.order_of_calculation()
+            for i in 0..co.len() { if co[i] == f { return .Num(i.to_f64()) } }
+            return .Num(-1.0)
+        }
+        "currentValueIndices" => {
+            let p = j.host.picks(f)
+            if p.len() == 0 { return .Num(-1.0) }
+            if p.len() == 1 { return .Num(p[0].to_f64()) }
+            let out: Vec<Val> = []
+            for x in p { out.push(.Num(x.to_f64())) }
+            return j.array(out)
+        }
+        "numItems" => return .Num(j.host.options(f).len().to_f64())
+        "exportValues" => {
+            let b = j.host.refs[id.to_u64()].box
+            let n = j.host.form[f].widgets.len()
+            if b >= 0 && b.to_u64() >= n { fail j.oops(BAD_VALUE) }
+            let out: Vec<Val> = []
+            for i in 0..n { if b < 0 || b.to_u64() == i { out.push(j.str(j.host.export_of(f, i))) } }
+            return j.array(out)
+        }
+        "defaultValue" => {
+            let v = j.host.values(f, "DV")
+            return j.str(if v.len() > 0 { v[0] } else { "" })
+        }
+        "type" => return j.str(match k { .Text => "text", .Checkbox => "checkbox", .Radio => "radiobutton", .Button => "button", .Combo => "combobox", .List => "listbox", .Signature => "signature", _ => "unknown" })
+        "userName" => return j.str(j.host.doc.get_text(j.host.dict_of(f), "TU") ?? "")
+        _ => {}
+    }
+    let w = j.host.box_of(f, j.box_at(id, f)?)
+    let mk = j.host.inner(w, "MK")
+    let fit = j.host.inner(mk, "IF")
+    match want {
+        "alignment" => {
+            let q = j.host.doc.field_attr(w, "Q").as_int() ?? j.host.doc.get_int(j.host.doc.acro(), "Q", 0)
+            j.str(match q { 0 => "left", 1 => "center", 2 => "right", _ => "" })
+        }
+        "buttonAlignX" | "buttonAlignY" => {
+            let v = j.host.doc.get_nums(fit, "A")
+            let i: u64 = if want == "buttonAlignX" { 0 } else { 1 }
+            .Num(if i < v.len() { v[i].trunc() + 0.0 } else { 0.0 })
+        }
+        "buttonFitBounds" => .Bool(j.host.doc.get(fit, "FB") is .Bool(true))
+        "buttonPosition" => .Num(j.host.doc.get_int(mk, "TP", 0).to_f64())
+        "buttonScaleHow" => .Bool(j.host.doc.get_name(fit, "S") == "A")
+        "buttonScaleWhen" => .Num(match j.host.doc.get_name(fit, "SW") { "B" => 1.0, "S" => 2.0, "N" => 3.0, _ => 0.0 })
+        "highlight" => j.str(match j.host.doc.get_name(w, "H") { "N" => "none", "O" => "outline", "P" => "push", "T" => "toggle", _ => "invert" })
+        _ => {
+            let c = j.host.doc.get_text(mk, "CA") ?? ""
+            j.str(match if c != "" { c[..1] } else if k is .Radio { "l" } else { "4" } { "l" => "circle", "8" => "cross", "u" => "diamond", "n" => "square", "H" => "star", _ => "check" })
+        }
+    }
+}
+
+// Set without effect.
+// pdf set-by field_keep Field: alignment buttonAlignX buttonAlignY buttonFitBounds buttonScaleHow buttonScaleWhen calcOrderIndex charLimit comb commitOnSelChange defaultValue doNotScroll doNotSpellCheck editable highlight multiline multipleSelection password radiosInUnison required richText rotation style textSize userName
+fn field_keep(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    .Undef
+}
+
+// pdf set Field.buttonPosition
+fn field_keep_position(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if !j.host.allowed { fail j.oops(GONE) }
+    .Undef
+}
+
+// pdf set-by field_keep_array Field: exportValues fillColor strokeColor textColor
+fn field_keep_array(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if j.host.asked == "exportValues" {
+        let f = j.first_of(id)?
+        if !(j.host.form[f].kind is .Checkbox | .Radio) { fail j.oops(WRONG_OBJ) }
+    }
+    j.may_change()?
+    if !j.is_array(j.arg(a, 0))? { fail j.oops(GONE) }
+    .Undef
+}
+
+// pdf set Field.fileSelect
+fn field_keep_file(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    if !(j.host.form[f].kind is .Text) { fail j.oops(WRONG_OBJ) }
+    j.may_change()?
+    .Undef
+}
+
+// pdf set Field.textFont
+fn field_keep_font(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    if j.to_text(j.arg(a, 0))? == "" { fail j.oops(BAD_VALUE) }
+    .Undef
+}
+
+// pdf all-by host_refuse Field: defaultStyle
+// pdf set-by host_refuse Field: doc name numItems type valueAsString
+// pdf set-by host_fixed Field: page
+// pdf all-by host_blank Field: richValue source submitName
+// pdf calls-by host_blank Field: buttonImportIcon clearItems deleteItemAt insertItemAt setAction setItems
+// pdf calls-by host_refuse Field: buttonSetCaption buttonSetIcon getLock setLock signatureGetModifications signatureGetSeedValue signatureInfo signatureSetSeedValue signatureSign signatureValidate
+
+// pdf get Field.doc
+fn field_doc(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Obj(j.global) }
+
+// pdf get Field.name
+fn field_name(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let _ = j.first_of(id)?
+    j.str(j.host.refs[id.to_u64()].name.clone())
+}
+
+// pdf get Field.delay
+fn field_delay(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.refs[id.to_u64()].delay) }
+
+// pdf set Field.delay
+fn field_set_delay(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    let on = j.truthy(j.arg(a, 0))
+    j.host.refs[id.to_u64()].delay = on
+    if on { return .Undef }
+    let (full, box) = (j.host.refs[id.to_u64()].name.clone(), j.host.refs[id.to_u64()].box)
+    let rest: Vec<LateChange> = []
+    let mine: Vec<LateChange> = []
+    for c in std.mem.replace(mut j.host.late, []) { if c.name == full && c.box == box { mine.push(c.clone()) } else { rest.push(c.clone()) } }
+    j.host.late = rest
+    for c in mine { j.change_now(c.name, c.box, c.what)? }
+    .Undef
+}
+
+/// Makes a change now, or keeps it for when `delay` is cleared.
+fn Js.change(mut j: Js, id: u32, move what: Late) fails { Stop } {
+    let r = j.host.refs[id.to_u64()].clone()
+    if r.delay {
+        if j.host.late.len() >= 100_000 { fail j.range_error("Too many delayed changes") }
+        j.host.late.push(LateChange { name: r.name, box: r.box, what })
+    } else { j.change_now(r.name, r.box, what)? }
+}
+
+fn Js.change_now(mut j: Js, full: str, box: i32, what: Late) fails { Stop } {
+    match what {
+        .Value(v) => return j.set_value(full, v)?
+        .Picks(p) => {
+            for f in j.host.under(full) {
+                if !(j.host.form[f].kind is .Combo | .List) { continue }
+                let many = j.host.flags(f) & bloodpdf.FIELD_MULTI_SELECT != 0
+                let n = j.host.options(f).len()
+                let keep: Vec<i32> = []
+                for i in 0..p.len() { if (i == 0 || many) && p[i] >= 0 && p[i].to_u64() < n && !has_int(keep, p[i]) { keep.push(p[i]) } }
+                j.host.store_picks(f, keep)
+                j.show_field(f, true)?
+            }
+            return
+        }
+        _ => {}
+    }
+    let redraw: Vec<u64> = []
+    for hit in j.host.reach(full, box) {
+        let (f, w) = hit
+        let m = j.host.dict(w)
+        match what {
+            .Border(s) => {
+                let letter: str = match s { "solid" => "S", "beveled" => "B", "dashed" => "D", "inset" => "I", "underline" => "U", _ => return }
+                if j.host.border_letter(m) == letter { continue }
+                let bs = j.host.doc.own_dict(w, "BS", "")
+                j.host.doc.set_at(bs, "S", bloodpdf.name(letter))
+                if letter == "D" { j.host.doc.set_at(bs, "D", .Arr([.Int(3), .Int(3)])) }
+            }
+            .Width(n) => {
+                if j.host.doc.border_of(m).0.trunc() == n.to_f64() { continue }
+                let bs = j.host.doc.own_dict(w, "BS", "")
+                j.host.doc.set_at(bs, "W", .Int(n.to_i64()))
+            }
+            .Display(n) => {
+                let old = j.host.annot_flags(w)
+                let new = match n {
+                    0 => old & ~(ANNOT_INVISIBLE | ANNOT_HIDDEN | ANNOT_NO_VIEW) | ANNOT_PRINT
+                    1 => old & ~(ANNOT_INVISIBLE | ANNOT_NO_VIEW) | ANNOT_HIDDEN | ANNOT_PRINT
+                    2 => old & ~(ANNOT_INVISIBLE | ANNOT_HIDDEN | ANNOT_NO_VIEW | ANNOT_PRINT)
+                    3 => old & ~ANNOT_HIDDEN | ANNOT_NO_VIEW | ANNOT_PRINT
+                    _ => old
+                }
+                if new != old {
+                    j.host.doc.set_at(w, "F", .Int(new))
+                    j.host.dirty = true
+                }
+                continue
+            }
+            .Rect(r) => {
+                let page = j.host.page_of.get(w.num) ?? 0
+                let all = j.host.doc.crop_box(j.host.doc.pages()[page])
+                let x0 = std.num.max(std.num.min(r[0], r[2]), all.x0)
+                let y0 = std.num.max(std.num.min(r[1], r[3]), all.y0)
+                let x1 = std.num.min(std.num.max(r[0], r[2]), all.x1)
+                let y1 = std.num.min(std.num.max(r[1], r[3]), all.y1)
+                if x0 >= x1 || y0 >= y1 { continue }
+                j.host.doc.set_at(w, "Rect", bloodpdf.Rect.new(x0, y0, x1, y1).obj())
+            }
+            _ => continue
+        }
+        j.host.dirty = true
+        if !has_place(redraw, f) { redraw.push(f) }
+    }
+    for f in redraw { j.show_field(f, true)? }
+}
+
+fn Host.border_letter(h: Host, m: bloodpdf.Dict) -> str {
+    if h.doc.get_dict(m, "BS") is .Some(b) {
+        let s = h.doc.get_name(b, "S")
+        if s != "" { return s }
+    }
+    if h.doc.get_arr(m, "Border") is .Some(b) { if b.len() > 3 { return "D" } }
+    "S"
+}
+
+// pdf get Field.borderStyle
+fn field_border(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let w = j.host.box_of(f, j.widget_at(id, f)?)
+    j.str(match j.host.border_letter(w) { "S" => "solid", "D" => "dashed", "B" => "beveled", "I" => "inset", "U" => "underline", _ => "solid" })
+}
+
+// pdf set Field.borderStyle
+fn field_set_border(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    let s = j.to_text(j.arg(a, 0))?
+    j.change(id, .Border(s))?
+    .Undef
+}
+
+// pdf set Field.currentValueIndices
+fn field_set_indices(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    let p: Vec<i32> = []
+    if j.arg(a, 0) is .Num(_) { p.push(j.to_i32(j.arg(a, 0))?) } else if j.is_array(j.arg(a, 0))? { for v in j.collect_list(j.arg(a, 0))? { p.push(j.to_i32(v)?) } }
+    j.change(id, .Picks(p))?
+    .Undef
+}
+
+// pdf get Field.display
+fn field_display(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let b = j.widget_at(id, f)?
+    let n = j.host.annot_flags(j.host.form[f].widgets[b])
+    .Num(if n & (ANNOT_INVISIBLE | ANNOT_HIDDEN) != 0 { 1.0 } else if n & ANNOT_PRINT == 0 { 2.0 } else if n & ANNOT_NO_VIEW != 0 { 3.0 } else { 0.0 })
+}
+
+// pdf set Field.display
+fn field_set_display(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    let n = j.to_i32(j.arg(a, 0))?
+    j.change(id, .Display(n))?
+    .Undef
+}
+
+// pdf get Field.hidden
+fn field_hidden(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let b = j.widget_at(id, f)?
+    .Bool(j.host.annot_flags(j.host.form[f].widgets[b]) & (ANNOT_INVISIBLE | ANNOT_HIDDEN) != 0)
+}
+
+// pdf set Field.hidden
+fn field_set_hidden(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    let on = j.truthy(j.arg(a, 0))
+    j.change(id, .Display(if on { 1 } else { 0 }))?
+    .Undef
+}
+
+// pdf get Field.print
+fn field_print(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let b = j.widget_at(id, f)?
+    .Bool(j.host.annot_flags(j.host.form[f].widgets[b]) & ANNOT_PRINT != 0)
+}
+
+// pdf set Field.print
+fn field_set_print(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let _ = j.first_of(id)?
+    j.may_change()?
+    let on = j.truthy(j.arg(a, 0))
+    let r = j.host.refs[id.to_u64()].clone()
+    for hit in j.host.reach(r.name, r.box) {
+        let old = j.host.annot_flags(hit.1)
+        j.host.doc.set_at(hit.1, "F", .Int(if on { old | ANNOT_PRINT } else { old & ~ANNOT_PRINT }))
+        j.host.dirty = true
+    }
+    .Undef
+}
+
+// pdf set Field.readonly
+fn field_set_readonly(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    j.may_change()?
+    let old = j.host.flags(f)
+    let new = if j.truthy(j.arg(a, 0)) { old | 1 } else { old & ~1 }
+    if new != old {
+        j.host.doc.set_at(j.host.form[f].id, "Ff", .Int(new))
+        j.host.dirty = true
+    }
+    .Undef
+}
+
+// pdf get Field.lineWidth
+fn field_width(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let _ = j.box_at(id, f)?
+    if !j.host.placed(j.host.form[f].widgets[0]) { fail j.oops(GONE) }
+    .Num(j.host.doc.border_of(j.host.box_of(f, 0)).0.trunc())
+}
+
+// pdf set Field.lineWidth
+fn field_set_width(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    let n = j.to_i32(j.arg(a, 0))?
+    j.change(id, .Width(n))?
+    .Undef
+}
+
+// pdf get Field.page
+fn field_page(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let out: Vec<Val> = []
+    for w in j.host.form[f].widgets { if j.host.placed(w) {
+        let n = j.host.page_of.get(w.num) ?? 0
+        out.push(.Num(n.to_f64()))
+    } }
+    if out.len() == 0 { .Num(-1.0) } else { j.array(out) }
+}
+
+// pdf get Field.rect
+fn field_rect(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let w = j.host.box_of(f, j.widget_at(id, f)?)
+    let r = bloodpdf.Rect.from_nums(j.host.doc.get_nums(w, "Rect")) ?? bloodpdf.Rect.new(0.0, 0.0, 0.0, 0.0)
+    j.array([.Num(r.x0.trunc()), .Num(r.y1.trunc()), .Num(r.x1.trunc()), .Num(r.y0.trunc())])
+}
+
+// pdf set Field.rect
+fn field_set_rect(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    if !j.is_array(j.arg(a, 0))? { fail j.oops(BAD_VALUE) }
+    let v = j.collect_list(j.arg(a, 0))?
+    if v.len() < 4 { fail j.oops(BAD_VALUE) }
+    let r: Vec<f64> = []
+    for i in 0u64..4 { r.push(j.to_i32(v[i])?.to_f64()) }
+    j.change(id, .Rect(r))?
+    .Undef
+}
+
+// pdf get Field.rotation
+fn field_rotation(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let w = j.host.box_of(f, j.box_at(id, f)?)
+    .Num(if j.host.doc.get_dict(w, "MK") is .Some(m) { j.host.doc.get_int(m, "R", 0).to_f64() } else { 0.0 })
+}
+
+// pdf get-by field_mk_color Field: fillColor strokeColor
+fn field_mk_color(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let w = j.host.box_of(f, j.box_at(id, f)?)
+    let c: Vec<f64> = []
+    if j.host.doc.get_dict(w, "MK") is .Some(m) { c = j.host.doc.get_nums(m, if j.host.asked == "fillColor" { "BG" } else { "BC" }) }
+    if c.len() is 2 | 0 || c.len() > 4 { return j.color_val([]) }
+    j.color_val(c)
+}
+
+fn Host.look_text(h: Host, w: bloodpdf.Dict) -> Vec<u8> {
+    if h.doc.field_attr(w, "DA") is .Str(s) { return s.clone() }
+    if h.doc.get(h.doc.acro(), "DA") is .Str(s) { return s.clone() }
+    []
+}
+
+// pdf get Field.textColor
+fn field_text_color(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let w = j.host.box_of(f, j.box_at(id, f)?)
+    let c: Vec<f64> = []
+    for op in bloodpdf.parse_content(j.host.look_text(w)) {
+        let v: Vec<f64> = []
+        for x in op.args { v.push(x.as_f64() ?? 0.0) }
+        if op.name == "g" && v.len() == 1 { c = [v[0], v[0], v[0]] }
+        if op.name == "rg" && v.len() == 3 { c = v.clone() }
+        if op.name == "k" && v.len() == 4 { c = [1.0 - std.num.min(1.0, v[0] + v[3]), 1.0 - std.num.min(1.0, v[1] + v[3]), 1.0 - std.num.min(1.0, v[2] + v[3])] }
+    }
+    // PDFium keeps eight bits of each.
+    for i in 0..c.len() { c[i] = (std.f64.round(c[i] * 255.0) / 255.0).to_f32().to_f64() }
+    j.color_val(c)
+}
+
+// pdf get Field.textSize
+fn field_text_size(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let w = j.host.box_of(f, j.box_at(id, f)?)
+    .Num(bloodpdf.parse_look(j.host.look_text(w)).size.trunc())
+}
+
+// pdf get Field.textFont
+fn field_text_font(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let w = j.host.box_of(f, j.box_at(id, f)?)
+    if !(j.host.form[f].kind is .Button | .Combo | .List | .Text) { fail j.oops(WRONG_OBJ) }
+    let da = j.host.look_text(w)
+    if da.len() > 0 {
+        let n = bloodpdf.parse_look(da).font
+        for place in [j.host.doc.field_attr(w, "DR"), j.host.doc.acro().take_copy("DR")] {
+            let s: str = ""
+            if j.host.doc.resolve(place) is .Dict(dr) { if j.host.doc.get_dict(dr, "Font") is .Some(fs) { if j.host.doc.get_dict(fs, n) is .Some(m) { s = j.host.doc.get_name(m, "BaseFont") } } }
+            if s != "" { return j.str(s) }
+        }
+    }
+    fail j.oops(GONE)
+}
+
+// pdf get Field.value
+fn field_value(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let k = j.host.form[f].kind
+    if k is .Button { fail j.oops(WRONG_OBJ) }
+    if k is .List {
+        let p = j.host.picks(f)
+        if p.len() > 1 {
+            let o = j.host.options(f)
+            let out: Vec<Val> = []
+            for i in p {
+                let s: str = ""
+                if i >= 0 && i.to_u64() < o.len() { s = if o[i.to_u64()].0 != "" { o[i.to_u64()].0.clone() } else { o[i.to_u64()].1.clone() } }
+                out.push(j.str(s))
+            }
+            return j.array(out)
+        }
+    }
+    j.coerce(j.host.value(f))
+}
+
+// pdf set Field.value
+fn field_set_value(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.may_change()?
+    let vs: Vec<str> = []
+    if j.is_array(j.arg(a, 0))? { for v in j.collect_list(j.arg(a, 0))? { vs.push(j.to_text(v)?) } } else { vs.push(j.to_text(j.arg(a, 0))?) }
+    j.change(id, .Value(vs))?
+    .Undef
+}
+
+// pdf get Field.valueAsString
+fn field_value_text(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    match j.host.form[f].kind {
+        .Button => fail j.oops(WRONG_OBJ)
+        .Checkbox => {
+            if j.host.form[f].widgets.len() == 0 { fail j.oops(GONE) }
+            j.str(if j.host.is_on(f, 0) { "Yes" } else { "Off" })
+        }
+        .List => j.str(if j.host.picks(f).len() > 1 { "" } else { j.host.value(f) })
+        _ => j.str(j.host.value(f))
+    }
+}
+
+// pdf Field.browseForFileToSubmit
+fn field_browse(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    if !(j.host.form[f].kind is .Text) || j.host.flags(f) & 0x10_0000 == 0 { fail j.oops(WRONG_OBJ) }
+    if j.host.answers.len() > 0 {
+        let s = j.host.answers.remove(0) ?? ""
+        j.host.store(f, s)
+        j.show_field(f, true)?
+    }
+    .Undef
+}
+
+fn Js.button_of(mut j: Js, id: u32, a: Args) -> (bloodpdf.Dict, i32) fails { Stop } {
+    let n = if a.n > 0 { j.to_i32(j.arg(a, 0))? } else { 0 }
+    let f = j.first_of(id)?
+    if !(j.host.form[f].kind is .Button) { fail j.oops(WRONG_OBJ) }
+    let w = j.host.box_of(f, j.box_at(id, f)?)
+    if n < 0 || n > 2 { fail j.oops(BAD_VALUE) }
+    (w, n)
+}
+
+// pdf Field.buttonGetCaption
+fn field_caption(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let (w, n) = j.button_of(id, a)?
+    let s: str = ""
+    if j.host.doc.get_dict(w, "MK") is .Some(m) { s = j.host.doc.get_text(m, match n { 0 => "CA", 1 => "AC", _ => "RC" }) ?? "" }
+    j.str(s)
+}
+
+// pdf Field.buttonGetIcon
+fn field_icon(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let _ = j.button_of(id, a)?
+    j.icon_obj("")
+}
+
+// pdf Field.checkThisBox
+fn field_check(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n == 0 { fail j.oops(PARAMS) }
+    j.may_change()?
+    let n = j.to_i32(j.arg(a, 0))?
+    let on = a.n < 2 || j.truthy(j.arg(a, 1))
+    let f = j.first_of(id)?
+    if !(j.host.form[f].kind is .Checkbox | .Radio) { fail j.oops(WRONG_OBJ) }
+    if n < 0 || n.to_u64() >= j.host.form[f].widgets.len() { fail j.oops(BAD_VALUE) }
+    if j.host.is_on(f, n.to_u64()) != on { j.change_check(f, n.to_u64(), on)? }
+    .Undef
+}
+
+// pdf calls-by field_checked Field: defaultIsChecked isBoxChecked isDefaultChecked
+fn field_checked(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let what = j.host.asked.clone()
+    if what == "defaultIsChecked" {
+        j.may_change()?
+        if a.n == 0 { fail j.oops(PARAMS) }
+    }
+    let n = if a.n > 0 { j.to_i32(j.arg(a, 0))? } else { -1 }
+    let f = j.first_of(id)?
+    if n < 0 || n.to_u64() >= j.host.form[f].widgets.len() { fail j.oops(BAD_VALUE) }
+    if !(j.host.form[f].kind is .Checkbox | .Radio) { return .Bool(false) }
+    if what == "defaultIsChecked" { return .Bool(true) }
+    if what == "isBoxChecked" { return .Bool(j.host.is_on(f, n.to_u64())) }
+    let d = j.host.values(f, "DV")
+    .Bool(d.len() > 0 && d[0] == j.host.doc.on_state(j.host.box_of(f, n.to_u64())))
+}
+
+// pdf Field.getArray
+fn field_get_array(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let _ = j.first_of(id)?
+    let names: Vec<str> = []
+    for f in j.host.under(j.host.refs[id.to_u64()].name) { names.push(j.host.form[f].name.clone()) }
+    names.sort()
+    let out: Vec<Val> = []
+    for n in names { out.push(j.field_obj(n)) }
+    j.array(out)
+}
+
+// pdf Field.getItemAt
+fn field_get_item(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let n = if a.n > 0 { j.to_i32(j.arg(a, 0))? } else { -1 }
+    let export = a.n < 2 || j.truthy(j.arg(a, 1))
+    let f = j.first_of(id)?
+    if !(j.host.form[f].kind is .Combo | .List) { fail j.oops(WRONG_OBJ) }
+    let o = j.host.options(f)
+    let count = o.len().to_i32()
+    if n == -1 || n > count { n = count - 1 }
+    if n < 0 || n >= count { return j.str("") }
+    let (e, t) = o[n.to_u64()].clone()
+    j.str(if export && e != "" { e } else { t })
+}
+
+// pdf Field.setFocus
+fn field_set_focus(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let f = j.first_of(id)?
+    let ws = j.host.form[f].widgets.clone()
+    if ws.len() == 0 { fail j.oops(GONE) }
+    if ws.len() > 1 && j.host.page is .None { fail j.oops(GONE) }
+    for b in 0..ws.len() {
+        if !j.host.placed(ws[b]) { continue }
+        let p: Option<u64> = .Some(j.host.page_of.get(ws[b].num) ?? 0)
+        if ws.len() > 1 && p != j.host.page { continue }
+        j.focus_box(f, b)?
+        break
+    }
+    .Undef
+}

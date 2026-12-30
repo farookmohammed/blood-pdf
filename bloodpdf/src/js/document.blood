@@ -1,0 +1,369 @@
+/// JavaScript: the document itself, which is the global object, and its annotations and icons.
+namespace bloodpdf.js
+
+// pdf all-by host_blank Document: ADBE bookmarkRoot Collab layout media mouseX mouseY pageWindowRect zoom zoomType
+// pdf set-by host_blank Document: author creationDate creator keywords modDate producer subject title external
+// pdf set-by host_fixed Document: documentFileName filesize icons info numFields numPages path URL
+// pdf calls-by host_blank Document: addAnnot addField addLink closeDoc createDataObject deletePages exportAsText exportAsFDF exportAsXFDF extractPages getAnnot3D getAnnots3D getLinks getOCGs getPageBox getURL importAnFDF importAnXFDF importTextData insertPages removeIcon replacePages saveAs syncAnnotScan
+// pdf calls-by host_refuse Document: getPageNthWordQuads getPrintParams
+
+fn Host.info(h: Host) -> Option<bloodpdf.Dict> {
+    if h.doc.get_dict(h.doc.trailer, "Info") is .Some(m) { return .Some(m.to_owned()) }
+    .None
+}
+
+// pdf get-by doc_info_text Document: author creationDate creator keywords modDate producer subject title
+fn doc_info_text(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let .Some(m) = j.host.info() else { fail j.oops(GONE) }
+    let k = j.host.asked.clone()
+    j.str(j.host.doc.get_text(m, "${std.text.upper(k[..1])}${k[1..]}") ?? "")
+}
+
+// pdf get Document.info
+fn doc_info(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let .Some(m) = j.host.info() else { fail j.oops(GONE) }
+    let o = j.plain()
+    for k in ["Author", "Title", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate", "Trapped"] {
+        let v = j.str(j.host.doc.get_text(m, k) ?? "")
+        j.put(o, k, v)
+    }
+    for k in m.keys.clone() {
+        let v: Val = match j.host.doc.get(m, k) {
+            .Str(s) => j.str(bloodpdf.decode_text(s))
+            .Name(n) => j.str(n.clone())
+            .Int(n) => .Num(n.to_f64())
+            .Real(x) => .Num(x)
+            .Bool(b) => .Bool(b)
+            _ => continue
+        }
+        j.put(o, k, v)
+    }
+    .Obj(o)
+}
+
+// pdf get Document.external
+fn doc_external(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(true) }
+
+// pdf get Document.filesize
+fn doc_filesize(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Num(0.0) }
+
+// pdf get Document.numFields
+fn doc_num_fields(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Num(j.host.form.len().to_f64()) }
+
+// pdf get Document.numPages
+fn doc_num_pages(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Num(j.host.doc.page_count().to_f64()) }
+
+// pdf get Document.URL
+fn doc_url(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(j.host.path.clone()) }
+
+// pdf get Document.path
+fn doc_path(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str("/${j.host.path.replace(":", "").replace("\\", "/")}") }
+
+// pdf get Document.documentFileName
+fn doc_file_name(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let p = j.host.path.replace("\\", "/")
+    j.str(p[after_last(p, "/")..].clone())
+}
+
+// pdf get Document.baseURL
+fn doc_base_url(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(j.host.base_url.clone()) }
+
+// pdf set Document.baseURL
+fn doc_set_base_url(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.host.base_url = j.to_text(j.arg(a, 0))?
+    .Undef
+}
+
+// pdf get Document.dirty
+fn doc_dirty(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.dirty) }
+
+// pdf set Document.dirty
+fn doc_set_dirty(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    j.host.dirty = j.truthy(j.arg(a, 0))
+    .Undef
+}
+
+// pdf get Document.delay
+fn doc_delay(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.delay) }
+
+// pdf set Document.delay
+fn doc_set_delay(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if !j.host.allowed { fail j.oops(NO_LEAVE) }
+    j.host.delay = j.truthy(j.arg(a, 0))
+    let late = std.mem.replace(mut j.host.late, [])
+    if !j.host.delay { for c in late { j.change_now(c.name, c.box, c.what)? } }
+    .Undef
+}
+
+// pdf get Document.pageNum
+fn doc_page_num(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { if j.host.page is .Some(p) { .Num(p.to_f64()) } else { .Undef } }
+
+// pdf set Document.pageNum
+fn doc_set_page_num(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let n = j.to_i32(j.arg(a, 0))?.to_i64()
+    let last = j.host.doc.page_count().to_i64() - 1
+    j.host.log.push(.GoTo { page: std.num.max(std.num.min(n, last), 0), fit: "", args: [] })
+    .Undef
+}
+
+// pdf Document.calculateNow
+fn doc_calculate_now(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if !j.host.allowed { fail j.oops(NO_LEAVE) }
+    j.calculate("")?
+    .Undef
+}
+
+// pdf Document.getField
+fn doc_get_field(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n == 0 { fail j.oops(PARAMS) }
+    let s = j.to_text(j.arg(a, 0))?
+    if j.host.under(s).len() > 0 { return j.field_obj(s) }
+    // One box of a field, as in `name.0`.
+    let v = j.field_obj(s)
+    if v is .Obj(o) { if j.objs[o.to_u64()].kind is .Host { id: n, .. } {
+        let r = j.host.refs[n.to_u64()].clone()
+        let fs = j.host.under(r.name)
+        if r.box >= 0 && fs.len() == 1 { if j.host.form[fs[0]].name == r.name && r.box.to_u64() < j.host.form[fs[0]].widgets.len() { return v } }
+    } }
+    .Undef
+}
+
+// pdf Document.getNthFieldName
+fn doc_nth_field(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let n = j.to_i32(j.arg(a, 0))?
+    if n < 0 { fail j.oops(BAD_VALUE) }
+    if n.to_u64() >= j.host.form.len() { fail j.oops(GONE) }
+    j.str(j.host.form[n.to_u64()].name.clone())
+}
+
+// pdf Document.removeField
+fn doc_remove_field(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    if !j.host.allowed { fail j.oops(NO_LEAVE) }
+    let s = j.to_text(j.arg(a, 0))?
+    if j.host.under(s).len() > 0 { j.host.dirty = true }
+    .Undef
+}
+
+// pdf Document.resetForm
+fn doc_reset_form(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if !j.host.allowed { fail j.oops(NO_LEAVE) }
+    let which: Vec<u64> = []
+    if a.n == 0 { which = j.host.under("") } else {
+        let names: Vec<str> = []
+        if j.arg(a, 0) is .Str(s) { names.push(j.text(s)) } else if j.is_array(j.arg(a, 0))? { for v in j.collect_list(j.arg(a, 0))? { names.push(j.to_text(v)?) } }
+        for n in names { for f in j.host.under(n) { if !has_place(which, f) { which.push(f) } } }
+        if which.len() == 0 { return .Undef }
+    }
+    j.reset_fields(which)?
+    j.host.dirty = true
+    .Undef
+}
+
+fn Js.need_user(mut j: Js) fails { Stop } { if !(j.host.ev.cause is .MouseDown | .MouseUp | .Keystroke) { fail j.oops(NEED_USER) } }
+
+// pdf Document.submitForm
+fn doc_submit_form(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n < 1 { fail j.oops(PARAMS) }
+    j.need_user()?
+    let url: str = ""
+    let fdf = true
+    let empty = false
+    let list: Val = .Undef
+    if j.arg(a, 0) is .Obj(o) {
+        url = j.to_text(j.at(o, "cURL")?)?
+        fdf = j.truthy(j.at(o, "bFDF")?)
+        empty = j.truthy(j.at(o, "bEmpty")?)
+        list = j.at(o, "aFields")?
+    } else {
+        url = j.to_text(j.arg(a, 0))?
+        if a.n > 1 { fdf = j.truthy(j.arg(a, 1)) }
+        if a.n > 2 { empty = j.truthy(j.arg(a, 2)) }
+        if a.n > 3 { list = j.arg(a, 3) }
+    }
+    let names: Vec<Val> = if j.is_array(list)? { j.collect_list(list)? } else { [] }
+    let which: Vec<u64> = []
+    if names.len() == 0 && empty { which = j.host.under("") } else {
+        for v in names {
+            let n = j.to_text(v)?
+            for f in j.host.under(n) { if empty || j.host.value(f) != "" { which.push(f) } }
+        }
+    }
+    j.submit(url, which, !fdf)
+    .Undef
+}
+
+// pdf Document.mailForm
+fn doc_mail_form(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let p = j.named_args(a, MAIL_ARGS)?
+    let data = j.host.doc.export_fdf()
+    j.mail(p, data)?
+}
+
+// pdf Document.mailDoc
+fn doc_mail_doc(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let p = j.named_args(a, MAIL_ARGS)?
+    j.mail(p, [])?
+}
+
+// pdf Document.print
+fn doc_print(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let p = j.named_args(a, ["bUI", "nStart", "nEnd", "bSilent", "bShrinkToFit", "bPrintAsImage", "bReverse", "bAnnotations"])?
+    let ui = p[0] is .Hole || j.truthy(p[0])
+    let first = if p[1] is .Hole { 0 } else { j.to_i32(p[1])? }
+    let last = if p[2] is .Hole { 0 } else { j.to_i32(p[2])? }
+    let b: Vec<bool> = []
+    for i in 3u64..8 { b.push(!(p[i] is .Hole) && j.truthy(p[i])) }
+    j.need_user()?
+    j.host.log.push(.Print { ui, first, last, silent: b[0], shrink: b[1], image: b[2], reverse: b[3], notes: b[4] })
+    .Undef
+}
+
+// pdf Document.gotoNamedDest
+fn doc_goto_named(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let s = j.to_text(j.arg(a, 0))?
+    let .Some(t) = j.host.doc.destination(.Str(bloodpdf.encode_text(s))) else { fail j.oops(GONE) }
+    j.host.log.push(.GoTo { page: t.page.to_i64(), fit: t.fit.clone(), args: t.args.clone() })
+    .Undef
+}
+
+/// The words of a page: runs of letters and digits, and any other mark by itself.
+fn Js.page_words(mut j: Js, n: i32) -> Vec<str> fails { Stop } {
+    if n < 0 || n.to_u64() >= j.host.doc.page_count() { fail j.oops(BAD_VALUE) }
+    let s = j.host.doc.page_text(j.host.doc.pages()[n.to_u64()], bloodpdf.TextOptions {})
+    let out: Vec<str> = []
+    let open = false
+    for c in s.chars() {
+        let v: u32 = c
+        let latin = v == 0x2D || v == 0x27 || (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0xC0 && v <= 0x2AF)
+        if latin && open { out[out.len() - 1].push_char(c) } else if v > 0x20 && v != 0xA0 {
+            let w: str = ""
+            w.push_char(c)
+            out.push(w)
+        }
+        open = latin
+    }
+    out
+}
+
+// pdf Document.getPageNumWords
+fn doc_num_words(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let n = if a.n > 0 { j.to_i32(j.arg(a, 0))? } else { 0 }
+    .Num(j.page_words(n)?.len().to_f64())
+}
+
+// pdf Document.getPageNthWord
+fn doc_nth_word(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let n = if a.n > 0 { j.to_i32(j.arg(a, 0))? } else { 0 }
+    let k = if a.n > 1 { j.to_i32(j.arg(a, 1))? } else { 0 }
+    let w = j.page_words(n)?
+    j.str(if k >= 0 && k.to_u64() < w.len() { w[k.to_u64()].clone() } else { "" })
+}
+
+// Annotations.
+
+fn Js.annot_obj(mut j: Js, a: bloodpdf.Id) -> Val {
+    let n = NO
+    for i in 0..j.host.annots.len() { if j.host.annots[i] == a { n = i } }
+    if n == NO {
+        n = j.host.annots.len()
+        j.host.annots.push(a)
+    }
+    j.host_obj(W_Annot, n.to_u32())
+}
+
+// pdf Document.getAnnot
+fn doc_get_annot(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 2 { fail j.oops(PARAMS) }
+    let n = j.to_i32(j.arg(a, 0))?
+    let s = j.to_text(j.arg(a, 1))?
+    if n >= 0 && n.to_u64() < j.host.doc.page_count() {
+        for x in j.host.doc.annotations(j.host.doc.pages()[n.to_u64()]) { if j.host.annot_name(x.id) == s { return j.annot_obj(x.id) } }
+    }
+    fail j.oops(GONE)
+}
+
+// pdf Document.getAnnots
+fn doc_get_annots(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let out: Vec<Val> = []
+    for p in j.host.doc.pages() { for x in j.host.doc.annotations(p) { if x.kind != "Popup" && x.kind != "Widget" { out.push(j.annot_obj(x.id)) } } }
+    j.array(out)
+}
+
+fn Host.annot_name(h: Host, a: bloodpdf.Id) -> str { if h.doc.dict_at(a) is .Some(m) { h.doc.get_text(m, "NM") ?? "" } else { "" } }
+
+// pdf get Annot.hidden
+fn annot_hidden(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { .Bool(j.host.annot_flags(j.host.annots[id.to_u64()]) & ANNOT_HIDDEN != 0) }
+
+// pdf set Annot.hidden
+fn annot_set_hidden(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let x = j.host.annots[id.to_u64()]
+    let off = ANNOT_HIDDEN | ANNOT_INVISIBLE | ANNOT_NO_VIEW
+    let old = j.host.annot_flags(x)
+    j.host.doc.set_at(x, "F", .Int(if j.truthy(j.arg(a, 0)) { (old | off) & ~ANNOT_PRINT } else { old & ~off | ANNOT_PRINT }))
+    .Undef
+}
+
+// pdf get Annot.name
+fn annot_name(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(j.host.annot_name(j.host.annots[id.to_u64()])) }
+
+// pdf set Annot.name
+fn annot_set_name(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let s = j.to_text(j.arg(a, 0))?
+    j.host.doc.set_at(j.host.annots[id.to_u64()], "NM", bloodpdf.text(s))
+    .Undef
+}
+
+// pdf get Annot.type
+fn annot_type(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    let s: str = ""
+    if j.host.doc.dict_at(j.host.annots[id.to_u64()]) is .Some(m) { s = j.host.doc.get_name(m, "Subtype") }
+    j.str(s)
+}
+
+// pdf set-by host_fixed Annot: type
+// pdf set-by host_fixed Icon: name
+
+// Icons are only names.
+
+fn Js.icon_obj(mut j: Js, s: str) -> Val {
+    let n = NO
+    for i in 0..j.host.icon_names.len() { if j.host.icon_names[i] == s { n = i } }
+    if n == NO {
+        n = j.host.icon_names.len()
+        j.host.icon_names.push(s.clone())
+    }
+    j.host_obj(W_Icon, n.to_u32())
+}
+
+// pdf get Icon.name
+fn icon_name(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { j.str(if id.to_u64() < j.host.icon_names.len() { j.host.icon_names[id.to_u64()].clone() } else { "" }) }
+
+// pdf Document.addIcon
+fn doc_add_icon(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 2 { fail j.oops(PARAMS) }
+    let good = false
+    if j.arg(a, 1) is .Obj(o) { if j.objs[o.to_u64()].kind is .Host { what, .. } { good = what == W_Icon } }
+    if !good { fail j.oops(BAD_TYPE) }
+    let s = j.to_text(j.arg(a, 0))?
+    j.host.icons.push(s)
+    .Undef
+}
+
+// pdf get Document.icons
+fn doc_icons(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if j.host.icons.len() == 0 { return .Undef }
+    let out: Vec<Val> = []
+    for s in j.host.icons.clone() { out.push(j.icon_obj(s)) }
+    j.array(out)
+}
+
+// pdf Document.getIcon
+fn doc_get_icon(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
+    if a.n != 1 { fail j.oops(PARAMS) }
+    let s = j.to_text(j.arg(a, 0))?
+    if !has_name(j.host.icons, s) { fail j.oops(GONE) }
+    j.icon_obj(s)
+}
