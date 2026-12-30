@@ -162,7 +162,7 @@ priv fn white_of(d: Doc, m: Dict) -> Vec<f64> {
 }
 
 /// Reads a profile; nothing when it is damaged or not for `n` components.
-priv fn parse_icc(d: [u8], n: u64) -> Option<ColorSpace> {
+fn parse_icc(d: [u8], n: u64) -> Option<ColorSpace> {
     if parse_icc_table(d, n) is .Some(t) { return .Some(.IccLut(t.clone())) }
     if d.len() < 132 || n == 4 || n == 2 { return .None }
     let curves: Vec<Vec<f64>> = []

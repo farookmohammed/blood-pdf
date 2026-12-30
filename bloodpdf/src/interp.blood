@@ -773,16 +773,6 @@ priv fn Interp.next_line(mut it: Interp, x: f64, y: f64) {
     it.tm = it.tlm
 }
 
-/// Reads the built-in outline of a character that the font's substitute lacks.
-priv fn Interp.fetch(mut it: Interp, mut f: Font, cp: u32) {
-    if f.extra.contains(cp) { return }
-    let k = it.outlines.len()
-    for i in 0..it.outlines.len() { if it.outlines[i].serif == f.serif { k = i } }
-    if k == it.outlines.len() { it.outlines.push(Outlines.load(f.serif)) }
-    it.outlines[k].want(cp)
-    if it.outlines[k].glyphs.get_view(cp) is .Some(g) { f.extra.insert(cp, g.to_owned()) }
-}
-
 /// Shows strings, with `TJ` adjustments between them.
 priv fn Interp.show(mut it: Interp, d: Doc, parts: [Obj], res: Dict, depth: u64) {
     let .Some(fi) = it.st.font else { return }
@@ -796,7 +786,7 @@ priv fn Interp.show(mut it: Interp, d: Doc, parts: [Obj], res: Dict, depth: u64)
     for p in parts {
         if p is .Str(s) {
             for c in f.decode(s) {
-                if c.gid >= BUILT_IN && it.draws { it.fetch(mut f, c.gid - BUILT_IN) }
+                if c.gid >= BUILT_IN && it.draws { f.fetch(mut it.outlines, c.gid - BUILT_IN) }
                 let trm = Matrix.new(size * th, 0.0, 0.0, size, 0.0, it.st.rise).then(it.tm).then(it.st.ctm)
                 if f.vertical { trm = Matrix.translate(-c.origin.0 / 1000.0, -c.origin.1 / 1000.0).then(trm) }
                 let extra = it.st.tc + (if c.bytes == 1 && c.code == 32 { it.st.tw } else { 0.0 })

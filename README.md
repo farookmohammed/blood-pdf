@@ -39,6 +39,10 @@ let updated = d.save_incremental()?                 // or d.save(bloodpdf.SaveOp
 let report = bloodpdf.check_pdfa(bytes, .Some(.A2b))?  // .None takes the level the file names
 if !report.conforms() { for p in report.problems { log(p.rule, p.place, p.message) } }
 
+// Convert to PDF/A
+let pdfa = d.to_pdfa(bloodpdf.PdfaOptions { level: .A2b })?
+if pdfa.report.conforms() { write(pdfa.data) }      // pdfa.changes says what is different
+
 // Create
 let n = bloodpdf.Doc.new()
 let p = n.add_page(595.0, 842.0)
@@ -106,6 +110,7 @@ blood build --release -o bpdf
 ./bpdf encryptto in.pdf out.pdf ann.pem bob.pem
 ./bpdf text out.pdf key=bob-key.pem key=bob.pem
 ./bpdf validate in.pdf 2b               # PDF/A; the level is optional
+./bpdf topdfa in.pdf out.pdf 2b         # fonts for text without one may follow
 ./bpdf print in.pdf out.ps nup=2x2 paper=a4
 ./bpdf print in.pdf ipp://printer.local/ipp/print pages=1-4 sides=long
 ./bpdf printer ipp://printer.local/ipp/print
@@ -140,7 +145,7 @@ release, and creates the release first if there is none.
 | `obj` `lexer` `open` `mend` `save` `filters` `textstring` | Objects, parsing, repair, writing |
 | `cipher` `cipher_old` `crypt` `pubsec` `der` `sign` | Encryption, certificates, signatures |
 | `page` `merge` | Page tree, import, split, overlay, merge |
-| `encoding` `cmap` `ttf` `cff` `cff_write` `font` `outfont` `outtype1` `outlines` | Fonts, for reading and for writing, and built-in outlines |
+| `encoding` `cmap` `ttf` `cff` `cff_subset` `cff_write` `font` `outfont` `outtype1` `outlines` | Fonts, for reading and for writing, and built-in outlines |
 | `unidata` `uax9` `linebreak` `otl` `shape` `shape_indic` `layout` | Laying out new text: character properties, direction, line breaks, shaping |
 | `text` `bidi` | Text extraction and search |
 | `jpeg` `jpeg_arith` `jpx` `jpx_ht` `jpx_enc` `jbig2` `jbig2_enc` `mq` `ccitt` `png` `raster` `image` | Images |
@@ -149,6 +154,7 @@ release, and creates the release first if there is none.
 | `canvas` `annot` `annot_draw` `forms` `nav` `docinfo` `xml` | Drawing, annotations, forms, bookmarks, metadata |
 | `print` `postscript` `pwg` `ipp` | Printing |
 | `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |
+| `to_pdfa` `to_pdfa_doc` `to_pdfa_page` `to_pdfa_font` `to_pdfa_xmp` `cff_write` `icc_make` | PDF/A conversion |
 | `*_tests` | Tests |
 
 `tools/gen_data.py`, `tools/gen_codec_data.py`, `tools/gen_fixtures.py`, `tools/gen_codec_fixtures.py`, `tools/gen_cert_fixtures.py`,

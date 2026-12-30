@@ -141,3 +141,13 @@ fn lies_down(cp: u32) -> bool {
         _ => false
     }
 }
+
+/// Reads the built-in outline of a character that the font's substitute lacks. `loaded` keeps the tables for the next one.
+fn Font.fetch(mut f: Font, mut loaded: Vec<Outlines>, cp: u32) {
+    if f.extra.contains(cp) { return }
+    let k = loaded.len()
+    for i in 0..loaded.len() { if loaded[i].serif == f.serif { k = i } }
+    if k == loaded.len() { loaded.push(Outlines.load(f.serif)) }
+    loaded[k].want(cp)
+    if loaded[k].glyphs.get_view(cp) is .Some(g) { f.extra.insert(cp, g.to_owned()) }
+}

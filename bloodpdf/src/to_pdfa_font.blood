@@ -1,0 +1,643 @@
+/// Conversion to PDF/A: fonts. Small faults are mended in the font's dictionary. Otherwise the
+/// font gets a new program with just the glyphs that the document's text uses, drawn as this
+/// library draws them, so a missing or unusable font looks as it did.
+namespace bloodpdf
+
+/// Six capitals that mark a subset, from what the subset holds.
+priv fn subset_tag(seed: [u8]) -> str {
+    let h = std.crypto.md5(seed)
+    let s: str = ""
+    for i in 0..6u64 { s.push_byte('A' + h[i] % 26) }
+    s.push("+")
+    s
+}
+
+/// Text that says what a code means, unless it's only a guess.
+priv fn Font.sure_text(f: Font, c: Char, names: GlyphNames) -> Option<str> {
+    let t: Option<str> = .None
+    if f.to_unicode is .Some(u) { t = u.text(c.code, c.bytes) }
+    if t is .None {
+        if f.kind is .Type0 {
+            // `decode` falls back on the code only for fonts it knows nothing else about.
+            let known = f.cid_unicode is .Some(_) || (!f.substitute && f.gid_unicode.contains(c.gid))
+            if known && c.text != "" { t = .Some(c.text.clone()) } else { t = f.shifted(c.code) }
+        } else {
+            let n: view str = f.encoding[(c.code & 255).to_u64()]
+            if n != "" { if names.text(n) is .Some(s) { t = .Some(s.clone()) } }
+            else if f.program is .TrueType(_) && f.kind is .TrueType && c.text != "" && c.gid != 0 { t = .Some(c.text.clone()) }
+        }
+    }
+    let .Some(s) = t else { return .None }
+    if good_text(s) { .Some(s) } else { .None }
+}
+
+/// PDF/A doesn't allow a code to mean U+0000, U+FFFE or U+FEFF.
+priv fn good_text(s: str) -> bool {
+    for ch in s.chars() {
+        let u: u32 = ch
+        if u == 0 || u == 0xFFFE || u == 0xFEFF { return false }
+    }
+    s != ""
+}
+
+priv fn push_hex_code(mut out: Vec<u8>, code: u32, n: u64) {
+    out.push('<')
+    for i in 0..n {
+        let b = (code >> (8 * (n - 1 - i)).to_u32()).to_u8()
+        out.push(hex_digit(b >> 4))
+        out.push(hex_digit(b & 15))
+    }
+    out.push('>')
+}
+
+/// A ToUnicode CMap. `codes` hold a code, its length in bytes and its text.
+priv fn pdfa_unicode_map(codes: [(u32, u64, str)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
+    code_spaces(mut out, codes)
+    let at: u64 = 0
+    while at < codes.len() {
+        let n = std.num.min(codes.len() - at, 100)
+        out.push_str("$n beginbfchar\n")
+        for i in at..at + n {
+            push_hex_code(mut out, codes[i].0, codes[i].1)
+            out.push_str(" <")
+            let u: Vec<u8> = []
+            push_utf16(mut u, codes[i].2)
+            for b in u {
+                out.push(hex_digit(b >> 4))
+                out.push(hex_digit(b & 15))
+            }
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        at += n
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out
+}
+
+priv fn code_spaces(mut out: Vec<u8>, codes: [(u32, u64, str)]) {
+    let sizes: Vec<u64> = []
+    for c in codes { if !sizes.contains(c.1) { sizes.push(c.1) } }
+    if sizes.len() == 0 { sizes.push(1) }
+    sizes.sort()
+    if sizes.len() == 1 {
+        out.push_str("1 begincodespacerange\n")
+        push_hex_code(mut out, 0, sizes[0])
+        out.push(' ')
+        push_hex_code(mut out, 0xFFFF_FFFF, sizes[0])
+        out.push_str("\nendcodespacerange\n")
+        return
+    }
+    // Codes of different lengths: the first byte tells them apart.
+    let rows: Vec<Vec<u8>> = []
+    for n in sizes {
+        let firsts: Vec<u32> = []
+        for c in codes {
+            if c.1 != n { continue }
+            let b = c.0 >> (8 * (n - 1)).to_u32()
+            if !firsts.contains(b) { firsts.push(b) }
+        }
+        for b in firsts {
+            let row: Vec<u8> = []
+            let low = b << (8 * (n - 1)).to_u32()
+            let rest: u32 = if n == 1 { 0 } else { 0xFFFF_FFFFu32 >> (8 * (5 - n)).to_u32() }
+            push_hex_code(mut row, low, n)
+            row.push(' ')
+            push_hex_code(mut row, low | rest, n)
+            row.push(10)
+            rows.push(row)
+        }
+    }
+    let at: u64 = 0
+    while at < rows.len() {
+        let n = std.num.min(rows.len() - at, 100)
+        out.push_str("$n begincodespacerange\n")
+        for i in at..at + n { out.push_bytes(rows[i]) }
+        out.push_str("endcodespacerange\n")
+        at += n
+    }
+}
+
+/// The CMap from the document's codes to the CIDs of a new font: 1, 2, 3 and so on.
+priv fn code_map(codes: [(u32, u64, str)], vertical: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("%!PS-Adobe-3.0 Resource-CMap\n/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo 3 dict dup begin /Registry (Adobe) def /Ordering (Identity) def /Supplement 0 def end def\n/CMapName /Bloodpdf-Subset def\n/CMapType 1 def\n/WMode ${if vertical { 1u64 } else { 0 }} def\n")
+    code_spaces(mut out, codes)
+    let at: u64 = 0
+    while at < codes.len() {
+        let n = std.num.min(codes.len() - at, 100)
+        out.push_str("$n begincidchar\n")
+        for i in at..at + n {
+            push_hex_code(mut out, codes[i].0, codes[i].1)
+            out.push_str(" ${i + 1}\n")
+        }
+        out.push_str("endcidchar\n")
+        at += n
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out
+}
+
+/// Adds a map to Unicode for the codes in use. With `all`, codes whose meaning the file doesn't
+/// tell are taken as readers take them, or get a private-use character. Returns how many those are.
+priv fn Doc.add_unicode(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names: GlyphNames, all: bool) -> u64 {
+    let guessed: u64 = 0
+    let rows: Vec<(u32, u64, str)> = []
+    for k in codes {
+        let raw: Vec<u8> = []
+        for i in 0..k.1 { raw.push((k.0 >> (8 * (k.1 - 1 - i)).to_u32()).to_u8()) }
+        let t: Option<str> = .None
+        let guess: str = ""
+        for c in f.decode(raw) {
+            if c.code == k.0 && t is .None {
+                t = f.sure_text(c, names)
+                guess = c.text.clone()
+            }
+        }
+        if t is .None && all {
+            guessed += 1
+            if !good_text(guess) || !(f.kind is .TrueType | .Type1 | .Type3) {
+                guess = ""
+                push_cp(mut guess, 0xE000 + k.0 % 0x1900)
+            }
+            t = .Some(guess)
+        }
+        if t is .Some(s) { rows.push((k.0, k.1, s.clone())) }
+    }
+    if rows.len() == 0 {
+        d.remove_at(id, "ToUnicode")
+        return guessed
+    }
+    let map = d.add(.Stream(Stream { dict: Dict.new(), data: pdfa_unicode_map(rows) }))
+    d.set_at(id, "ToUnicode", map.obj())
+    guessed
+}
+
+/// What the new font's descriptor keeps of the old one.
+priv fn new_descriptor(old: Dict, fname: str, f: Font, program: Id) -> Dict {
+    let m = Dict.typed("FontDescriptor")
+    m.set("FontName", name(fname))
+    let box = f.program_box()
+    for k in ["Flags", "FontBBox", "ItalicAngle", "Ascent", "Descent", "CapHeight", "XHeight", "StemV", "AvgWidth", "MaxWidth", "Leading"] {
+        if old.has(k) { m.set(k, old.take_copy(k)) }
+    }
+    if !m.has("Flags") { m.set("Flags", .Int(if f.flags != 0 { f.flags.to_i64() } else { 4 })) }
+    if !m.has("FontBBox") { m.set("FontBBox", box.obj()) }
+    if !m.has("ItalicAngle") { m.set("ItalicAngle", .Int(0)) }
+    if !m.has("Ascent") { m.set("Ascent", .Real(f.ascent)) }
+    if !m.has("Descent") { m.set("Descent", .Real(f.descent)) }
+    if !m.has("CapHeight") { m.set("CapHeight", .Real(f.ascent)) }
+    if !m.has("StemV") { m.set("StemV", .Int(80)) }
+    m.set("FontFile3", program.obj())
+    m
+}
+
+priv fn Font.program_box(f: Font) -> Rect {
+    if f.program is .Cff(c) { if c.bbox.width() > 0.0 { return c.bbox.transform(c.matrix).transform(Matrix.scale(1000.0, 1000.0)) } }
+    if f.program is .TrueType(t) { return t.bbox.transform(Matrix.scale(1000.0 / t.units, 1000.0 / t.units)) }
+    Rect.new(-200.0, -250.0, 1200.0, 1000.0)
+}
+
+/// Whether text is only space, so that having no glyph for it loses nothing.
+priv fn is_blank(s: str) -> bool {
+    for ch in s.chars() {
+        let u: u32 = ch
+        if !(u <= 32 || (u >= 0x7F && u <= 0xA0) || u == 0xAD || (u >= 0x2000 && u <= 0x200F) || u == 0x2028 || u == 0x2029 || u == 0x202F || u == 0x205F || u == 0x2060 || u == 0x3000 || u == 0xFEFF || u == 0xFFFD) { return false }
+    }
+    true
+}
+
+/// The glyph that a program has for a character, in 1/1000 em and no wider than `width`.
+priv fn spare_outline(p: Program, s: str, width: f64, names: GlyphNames) -> Option<Path> {
+    if chars_count(s) != 1 { return .None }
+    let cp: u32 = 0
+    for ch in s.chars() {
+        let u: u32 = ch
+        cp = u
+    }
+    if cp == 0 { return .None }
+    let path = Path.new()
+    let own: f64 = 0.0
+    match p {
+        .TrueType(t) => {
+            let g = t.glyph_for(cp)
+            if g == 0 { return .None }
+            path = t.outline(g).transform(Matrix.scale(1000.0 / t.units, 1000.0 / t.units))
+        }
+        .Cff(c) => {
+            let g: u32 = 0
+            for i in 1..c.names.len() { if g == 0 && c.names[i] != "" && names.code_point(c.names[i]) == cp { g = i.to_u32() } }
+            if g == 0 { return .None }
+            let (q, w) = c.outline(g)
+            path = q.transform(c.matrix).transform(Matrix.scale(1000.0, 1000.0))
+            own = w ?? 0.0
+        }
+        .None => return .None
+    }
+    if own <= 0.0 { if path.bounds() is .Some(b) { own = b.x1 } }
+    if width > 0.0 && own > width { path = path.transform(Matrix.scale(width / own, 1.0)) }
+    .Some(path)
+}
+
+/// Says that a font's codes can't be told apart without the font itself.
+const LOST_CODES: str = "\n"
+
+/// Gives the font at `id` a new program with the glyphs for `codes`. Fails, with the characters
+/// that are missing, when the font isn't embedded and no substitute has them. The first `given`
+/// spares are the caller's own, which come before the built-in outlines.
+priv fn Doc.rebuild_font(mut d: Doc, id: Id, mut f: Font, codes: [(u32, u64)], names: GlyphNames, spares: [Program], given: u64, part: u64) -> str {
+    let missing: str = ""
+    let old = d.dict_copy(id)
+    let rows: Vec<(u32, u64, str)> = []
+    let glyphs: Vec<NewGlyph> = [NewGlyph { name: ".notdef", cid: 0, width: 0.0, path: Path.new() }]
+    let chars: Vec<Char> = []
+    let paths: Vec<Path> = []
+    let seed: Vec<u8> = []
+    seed.push_str(f.name)
+    let big = Matrix.scale(1000.0, 1000.0)
+    let outlines: Vec<Outlines> = []
+    for k in codes {
+        let raw: Vec<u8> = []
+        for i in 0..k.1 { raw.push((k.0 >> (8 * (k.1 - 1 - i)).to_u32()).to_u8()) }
+        seed.push_bytes(raw)
+        let got = f.decode(raw)
+        if got.len() == 0 { continue }
+        let c = got[0].clone()
+        c.code = k.0
+        c.bytes = k.1
+        let sure = f.sure_text(c, names) ?? ""
+        let bare = c.gid == 0
+        if c.gid >= BUILT_IN {
+            f.fetch(mut outlines, c.gid - BUILT_IN)
+            bare = !f.extra.contains(c.gid - BUILT_IN)
+        }
+        let path = f.outline(c).transform(big)
+        if c.gid >= BUILT_IN && !bare && sure != "" {
+            for i in 0..given { if spare_outline(spares[i], sure, c.width, names) is .Some(q) {
+                path = q.clone()
+                break
+            } }
+        }
+        // A code that the encoding leaves out shows nothing.
+        let unset = !(f.kind is .Type0) && f.encoding[(c.code & 255).to_u64()] is "" | ".notdef" && f.to_unicode is .None
+        // The code of such a font may be anything, whatever the substitute shows for it.
+        let lost = f.kind is .Type0 && f.substitute && !f.own_gids && sure == ""
+        if lost || (f.substitute && bare && !unset && !is_blank(c.text)) {
+            let found: Option<Path> = .None
+            if sure != "" { for s in spares { if found is .None { found = spare_outline(s, sure, c.width, names) } } }
+            if found is .Some(q) { path = q.clone() } else if lost {
+                if !missing.contains(LOST_CODES) { missing = LOST_CODES.clone() }
+            } else if missing == "" || (chars_count(missing) < 20 && !missing.contains(c.text) && missing != LOST_CODES) { missing.push(c.text) }
+        }
+        rows.push((k.0, k.1, sure))
+        paths.push(path)
+        chars.push(c)
+    }
+    if missing != "" { return missing }
+    // A program that draws nothing at all is damaged; other readers take a substitute too.
+    let blank = !f.substitute
+    for i in 0..rows.len() { if !(paths[i].bounds() is .None) { blank = false } }
+    if blank {
+        for i in 0..rows.len() {
+            if rows[i].2 == "" || is_blank(rows[i].2) { continue }
+            for s in spares {
+                if spare_outline(s, rows[i].2, chars[i].width, names) is .Some(q) {
+                    paths[i] = q.clone()
+                    break
+                }
+            }
+        }
+    }
+    let base = old.dict_or_empty(d, "FontDescriptor")
+    let fname = "${subset_tag(seed)}${if f.name == "" { "Unnamed" } else { ascii_name(f.name) }}"
+    let m = Dict.typed("Font")
+    let uni: Vec<(u32, u64, str)> = []
+    for r in rows { if r.2 != "" { uni.push((r.0, r.1, r.2.clone())) } }
+    if f.kind is .Type0 {
+        let vertical = f.vertical
+        let widths: Vec<Obj> = []
+        let up: Vec<Obj> = []
+        for i in 0..chars.len() {
+            let c = chars[i].clone()
+            let w = if vertical { f.cid_widths.lookup(c.cid) ?? f.default_width } else { c.width }
+            glyphs.push(NewGlyph { name: "", cid: i.to_u32() + 1, width: w, path: paths[i].clone() })
+            widths.push(.Real(w))
+            for x in [c.width, c.origin.0, c.origin.1] { up.push(.Real(x)) }
+        }
+        let desc: Dict = Dict.new()
+        if d.get_arr(old, "DescendantFonts") is .Some(xs) {
+            if xs.len() > 0 { if d.resolve(xs[0]).dict() is .Some(b) {
+                if d.get_dict(b, "FontDescriptor") is .Some(x) { desc = x.to_owned() } } }
+        }
+        let pd = Dict.new()
+        pd.set("Subtype", name("CIDFontType0C"))
+        let program = d.add(.Stream(Stream { dict: pd, data: write_cff(fname, glyphs, true) }))
+        let fd = new_descriptor(desc, fname, f, program)
+        // Every CID up to the last one is there.
+        let bits: Vec<u8> = Vec.filled(glyphs.len() / 8 + 1, 0)
+        for i in 0..glyphs.len() { bits[i / 8] = bits[i / 8] | (128u8 >> (i % 8).to_u8()) }
+        if part == 1 { fd.set("CIDSet", d.add(.Stream(Stream { dict: Dict.new(), data: bits })).obj()) }
+        let si = Dict.new()
+        si.set("Registry", text("Adobe"))
+        si.set("Ordering", text("Identity"))
+        si.set("Supplement", .Int(0))
+        let b = Dict.typed("Font")
+        b.set("Subtype", name("CIDFontType0"))
+        b.set("BaseFont", name(fname))
+        b.set("CIDSystemInfo", .Dict(si.clone()))
+        b.set("FontDescriptor", d.add(.Dict(move fd)).obj())
+        b.set("DW", .Int(0))
+        b.set("W", .Arr([.Int(1), .Arr(widths)]))
+        if vertical { b.set("W2", .Arr([.Int(1), .Arr(up)])) }
+        let cm = Dict.typed("CMap")
+        cm.set("CMapName", name("Bloodpdf-Subset"))
+        cm.set("CIDSystemInfo", .Dict(move si))
+        if vertical { cm.set("WMode", .Int(1)) }
+        m.set("Subtype", name("Type0"))
+        m.set("BaseFont", name(fname))
+        m.set("Encoding", d.add(.Stream(Stream { dict: cm, data: code_map(rows, vertical) })).obj())
+        m.set("DescendantFonts", .Arr([d.add(.Dict(move b)).obj()]))
+    } else {
+        let first: u32 = 255
+        let last: u32 = 0
+        let taken: Map<str, (u32, f64)> = Map.new()
+        let by_code: Map<u32, str> = Map.new()
+        for i in 0..chars.len() {
+            let c = chars[i].clone()
+            if c.code < first { first = c.code }
+            if c.code > last { last = c.code }
+            let n = f.encoding[(c.code & 255).to_u64()].clone()
+            if n == "" || n == ".notdef" || !plain_name(n) {
+                n = ""
+                if rows[i].2 != "" && chars_count(rows[i].2) == 1 { for ch in rows[i].2.chars() { n = names.name_of(ch).clone() } }
+                if n == "" { n = "g${c.code}" }
+            }
+            // One name is one glyph with one width.
+            let base_name = n.clone()
+            let k: u64 = 1
+            while true {
+                if taken.lookup(n) is .Some(t) {
+                    if t.0 == c.gid && fabs(t.1 - c.width) < 0.01 { break }
+                    n = "$base_name.$k"
+                    k += 1
+                    continue
+                }
+                taken.insert(n.clone(), (c.gid, c.width))
+                glyphs.push(NewGlyph { name: n.clone(), cid: 0, width: c.width, path: paths[i].clone() })
+                break
+            }
+            by_code.insert(c.code, n)
+        }
+        if first > last { last = first }
+        let widths: Vec<Obj> = []
+        let diffs: Vec<Obj> = []
+        let next: u32 = 999
+        for code in first..last + 1 {
+            widths.push(.Real(f.widths[code.to_u64()]))
+            let .Some(n) = by_code.lookup(code) else { continue }
+            if code != next { diffs.push(.Int(code.to_i64())) }
+            diffs.push(name(n))
+            next = code + 1
+        }
+        let pd = Dict.new()
+        pd.set("Subtype", name("Type1C"))
+        let program = d.add(.Stream(Stream { dict: pd, data: write_cff(fname, glyphs, false) }))
+        let fd = new_descriptor(base, fname, f, program)
+        let cs: str = ""
+        for i in 1..glyphs.len() { cs.push("/${glyphs[i].name}") }
+        if part == 1 { fd.set("CharSet", .Str(std.bytes.of_str(cs))) }
+        let enc = Dict.typed("Encoding")
+        enc.set("Differences", .Arr(diffs))
+        m.set("Subtype", name("Type1"))
+        m.set("BaseFont", name(fname))
+        m.set("FirstChar", .Int(first.to_i64()))
+        m.set("LastChar", .Int(last.to_i64()))
+        m.set("Widths", .Arr(widths))
+        m.set("Encoding", .Dict(move enc))
+        m.set("FontDescriptor", d.add(.Dict(move fd)).obj())
+    }
+    if uni.len() > 0 { m.set("ToUnicode", d.add(.Stream(Stream { dict: Dict.new(), data: pdfa_unicode_map(uni) })).obj()) }
+    d.put(id, .Dict(move m))
+    ""
+}
+
+/// A glyph name that is safe in a CharSet and in a CFF string.
+priv fn plain_name(n: str) -> bool {
+    for c in std.bytes.of_str(n) { if c == '#' || c == '/' || c <= 32 || c > 126 { return false } }
+    n.len() < 64
+}
+
+/// Puts what a Type 3 font lacks in place.
+priv fn Doc.mend_type3(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)]) {
+    let m = d.dict_copy(id)
+    m.set("Type", name("Font"))
+    let procs = m.dict_or_empty(d, "CharProcs")
+    let enc = f.encoding.clone()
+    let widths = f.widths.clone()
+    for k in codes {
+        let c = (k.0 & 255).to_u64()
+        let have = false
+        if enc[c] != "" && enc[c] != ".notdef" {
+            if d.get(procs, enc[c]) is .Stream(s0) {
+                let s = s0.clone()
+                have = true
+                let data: Vec<u8> = d.decode(s) catch { _ => [] }
+                let ops = parse_content(data)
+                if ops.len() == 0 || !(ops[0].name is "d0" | "d1") || ops[0].args.len() < 2 {
+                    let all: Vec<Op> = [Op { name: "d0", args: [.Real(widths[c]), .Int(0)] }]
+                    for x in ops { if !(x.name is "d0" | "d1") { all.push(x.clone()) } }
+                    let dict = s.dict.clone()
+                    for x in ["Filter", "DecodeParms", "Length"] { dict.remove(x) }
+                    procs.set(enc[c], d.add(.Stream(Stream { dict, data: write_content(all) })).obj())
+                }
+                if ops.len() > 0 && ops[0].name is "d0" | "d1" && ops[0].args.len() > 0 {
+                    let w = ops[0].args[0].as_f64() ?? 0.0
+                    if fabs(w - widths[c]) > 0.0001 {
+                        if fabs(widths[c]) < 0.0001 { widths[c] = w } else {
+                            ops[0].args[0] = .Real(widths[c])
+                            let dict = s.dict.clone()
+                            for x in ["Filter", "DecodeParms", "Length"] { dict.remove(x) }
+                            let fresh = d.add(.Stream(Stream { dict, data: write_content(ops) }))
+                            // Another code may show the same glyph with its old width.
+                            let n = "${enc[c]}.w$c"
+                            enc[c] = n.clone()
+                            procs.set(n, fresh.obj())
+                        }
+                    }
+                }
+            }
+        }
+        if !have {
+            // Nothing is drawn for such a code; say so with an empty glyph.
+            let n = "empty$c"
+            let b: Vec<u8> = []
+            write_num(mut b, widths[c])
+            b.push_str(" 0 d0\n")
+            procs.set(n, d.add(.Stream(Stream { dict: Dict.new(), data: b })).obj())
+            enc[c] = n
+        }
+    }
+    let diffs: Vec<Obj> = [.Int(0)]
+    for n in enc { diffs.push(name(if n == "" { ".notdef" } else { n })) }
+    let e = Dict.typed("Encoding")
+    e.set("Differences", .Arr(diffs))
+    m.set("Encoding", .Dict(move e))
+    m.set("CharProcs", .Dict(move procs))
+    m.set("FirstChar", .Int(0))
+    m.set("LastChar", .Int(255))
+    m.set("Widths", reals(widths))
+    d.put(id, .Dict(move m))
+}
+
+/// Mends the fonts that broke rules. Returns whether anything changed.
+fn Kit.fix_fonts(mut k: Kit, mut d: Doc, v: Pdfa, w: PdfaWalk) -> bool {
+    let any = false
+    for i in 0..w.fonts.len() {
+        let rules: Vec<str> = []
+        let mark = "$i "
+        for x in v.faults.items() { if x.starts_with(mark) {
+            let r = x[mark.len()..].clone()
+            if r.starts_with("6.2.11") || r.starts_with("6.3") { rules.push(r) }
+        } }
+        if rules.len() == 0 && k.wants_unicode() && w.fonts[i].key.starts_with("R") && !k.spoken.contains(w.fonts[i].key) {
+            // Not every checker knows the characters of standard encodings and CMaps, so say them all.
+            let _ = k.spoken.insert(w.fonts[i].key.clone())
+            let u: Option<CMap> = .None
+            if d.get(w.fonts[i].m, "ToUnicode") is .Stream(s) {
+                let data: Vec<u8> = d.decode(s) catch { _ => [] }
+                u = .Some(CMap.parse(data))
+            }
+            let full = false
+            if u is .Some(c) {
+                full = true
+                for x in w.fonts[i].codes { if !good_text(c.text(x.0, x.1) ?? "") { full = false } }
+            }
+            if !full && w.fonts[i].codes.len() > 0 { rules.push("6.2.11.7.2-1") }
+        }
+        if rules.len() == 0 { continue }
+        let key = w.fonts[i].key.clone()
+        if !key.starts_with("R") { continue }
+        let num = (std.num.parse_u64(key[1..]) catch { _ => 0u64 }).to_u32()
+        if num == 0 || k.stuck.contains(num) { continue }
+        let id = Id { num, gen: d.gens[num.to_u64()] }
+        let m = d.dict_copy(id)
+        let codes = w.fonts[i].codes.clone()
+        codes.sort_by { a, b => if a.1 != b.1 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        let r = try d.load_font(m, w.names, k.o.fallbacks)
+        let shown = w.fonts[i].name.clone()
+        let .Ok(f) = move r else {
+            let _ = k.stuck.insert(num)
+            continue
+        }
+        any = true
+        let t = k.tried.lookup(num) ?? 0
+        k.tried.insert(num, t + 1)
+        if w.fonts[i].kind is .Type3 {
+            let only_text = true
+            for x in rules { if !x.starts_with("6.2.11.7") { only_text = false } }
+            if !only_text { d.mend_type3(id, f, codes) }
+            let g = try d.load_font(d.dict_copy(id), w.names, [])
+            if move g is .Ok(h) { if k.wants_unicode() { k.note_guess(shown, d.add_unicode(id, h, codes, w.names, true)) } }
+            if t > 2 { let _ = k.stuck.insert(num) }
+            continue
+        }
+        let small = t < 2
+        for x in rules {
+            small = small && x is "6.2.11.2-1" | "6.2.11.2-3" | "6.2.11.2-4" | "6.2.11.2-5" | "6.2.11.2-6" | "6.2.11.3.2-1" | "6.2.11.3.3-2" | "6.2.11.4.2-1" | "6.2.11.4.2-2" | "6.2.11.7.2-1" | "6.2.11.7.2-2" | "6.2.11.7.3-1" | "6.3.5-2" | "6.3.5-3"
+        }
+        if small && w.fonts[i].embedded {
+            k.mend_font(mut d, id, f, w.fonts[i], codes, rules, w.names)
+            continue
+        }
+        if t > 4 {
+            let _ = k.stuck.insert(num)
+            continue
+        }
+        let spares: Vec<Program> = []
+        for s in k.spares { spares.push(s.clone()) }
+        for n in [guess_core(f), "Symbol", "ZapfDingbats"] {
+            let c = try Cff.parse(core_font_program(n))
+            if move c is .Ok(x) { spares.push(.Cff(x)) }
+        }
+        let lost = d.rebuild_font(id, mut f, codes, w.names, spares, k.spares.len(), k.part)
+        if lost != "" {
+            let _ = k.stuck.insert(num)
+            if lost == LOST_CODES { k.note("the font $shown isn't embedded, and only that font itself can tell what its text says; pass it as a fallback under its name") }
+            else { k.note("the font $shown isn't embedded and no substitute has the characters \"$lost\"; pass a font that has them as a fallback") }
+            continue
+        }
+        if !f.embedded { k.note("the font $shown wasn't embedded; a substitute with the same widths is embedded in its place") }
+        else { k.note("the font $shown was written anew from its outlines, with the glyphs in use") }
+        if k.wants_unicode() {
+            let g = try d.load_font(d.dict_copy(id), w.names, [])
+            if move g is .Ok(h) { k.note_guess(shown, d.add_unicode(id, h, codes, w.names, true)) }
+        }
+    }
+    any
+}
+
+fn Kit.wants_unicode(k: Kit) -> bool { k.level is .A1a | .A2a | .A3a | .A2u | .A3u }
+
+priv fn Kit.note_guess(mut k: Kit, fname: str, n: u64) {
+    if n > 0 { k.note("the file doesn't say which characters $n codes of the font $fname stand for; they were taken as readers take them") }
+}
+
+priv fn Kit.mend_font(mut k: Kit, mut d: Doc, id: Id, f: Font, p: PdfaFont, codes: [(u32, u64)], rules: [str], names: GlyphNames) {
+    let base = id
+    if d.get_arr(p.m, "DescendantFonts") is .Some(xs) { if xs.len() > 0 { if xs[0].as_ref() is .Some(x) { base = x } } }
+    let desc: Option<Id> = .None
+    if p.base.get("FontDescriptor") is .Some(x) { desc = x.as_ref() }
+    for r in rules {
+        match r {
+            "6.2.11.2-1" => {
+                d.set_at(id, "Type", name("Font"))
+                d.set_at(base, "Type", name("Font"))
+            }
+            "6.2.11.2-3" => {
+                let n = d.get_name(p.desc, "FontName")
+                if n == "" { n = "Unnamed" }
+                if !(d.get(p.m, "BaseFont") is .Name(_)) { d.set_at(id, "BaseFont", name(n)) }
+                if !(d.get(p.base, "BaseFont") is .Name(_)) { d.set_at(base, "BaseFont", name(n)) }
+            }
+            "6.2.11.2-4" | "6.2.11.2-5" | "6.2.11.2-6" => {
+                d.set_at(id, "FirstChar", .Int(0))
+                d.set_at(id, "LastChar", .Int(255))
+                d.set_at(id, "Widths", reals(f.widths))
+            }
+            "6.2.11.3.2-1" => d.set_at(base, "CIDToGIDMap", name("Identity"))
+            "6.2.11.3.3-2" => {
+                if p.m.get("Encoding") is .Some(e) { if e.as_ref() is .Some(x) { if d.resolve(e) is .Stream(s) {
+                    let data: Vec<u8> = d.decode(s) catch { _ => [] }
+                    let c = CMap.parse(data)
+                    d.set_at(x, "WMode", .Int(if c.vertical { 1 } else { 0 }))
+                } } }
+            }
+            "6.2.11.4.2-1" => { if desc is .Some(x) { d.remove_at(x, "CharSet") } }
+            "6.2.11.4.2-2" => { if desc is .Some(x) { d.remove_at(x, "CIDSet") } }
+            "6.3.5-2" => {
+                if desc is .Some(x) {
+                    let s: str = ""
+                    if p.program is .Cff(c) { for n in c.names { if n != "" && n != ".notdef" { s.push("/$n") } } }
+                    d.set_at(x, "CharSet", .Str(std.bytes.of_str(s)))
+                }
+            }
+            "6.3.5-3" => {
+                if desc is .Some(x) {
+                    let bits: Vec<u8> = [128]
+                    for c in p.used.items() {
+                        let at = c.to_u64()
+                        while bits.len() <= at / 8 { bits.push(0) }
+                        bits[at / 8] = bits[at / 8] | (128u8 >> (at % 8).to_u8())
+                    }
+                    d.set_at(x, "CIDSet", d.add(.Stream(Stream { dict: Dict.new(), data: bits })).obj())
+                }
+            }
+            _ => {}
+        }
+    }
+    let speak = false
+    for r in rules { if r.starts_with("6.2.11.7") { speak = true } }
+    if speak { k.note_guess(p.name, d.add_unicode(id, f, codes, names, k.wants_unicode())) }
+}
