@@ -53,6 +53,20 @@ n.draw(p, c, false)
 let file = n.save(bloodpdf.SaveOptions {})?
 ```
 
+An embedded font writes any script it has glyphs for: Arabic is joined, Indic syllables are
+formed, and mixed directions are put in order. The direction, language and font features can be set:
+
+```blood
+let u = n.embed_font(urdu_ttf)?
+u.direction = .RightToLeft                          // .Auto goes by the text
+u.set_language("ur")
+u.set_features("-liga +ss01")
+let rest = c.text_box(mut u, 14.0, area, text, .Right, 1.6)   // returns what didn't fit
+n.finish_font(u)?                                   // once all text is drawn
+```
+
+`embed_font` takes TrueType, OpenType and Type 1 fonts; `embed_type1` also takes the AFM file.
+
 Rendering can be done in steps, so that a program can show what is there so far, do other work
 or give up:
 
@@ -156,7 +170,8 @@ release, and creates the release first if there is none.
 | `der` `secretnum` `keyfile` `cms` `sign` | Certificates, private keys, signatures |
 | `trust` `revocation` `proof` | Certificate chains, CRLs and OCSP, time stamps, stored validation data |
 | `page` `merge` | Page tree, import, split, overlay, merge |
-| `encoding` `cmap` `ttf` `cff` `font` `outfont` | Fonts, for reading and for writing |
+| `encoding` `cmap` `ttf` `cff` `cff_subset` `cff_write` `font` `outfont` `outtype1` `outlines` | Fonts, for reading and for writing, and built-in outlines |
+| `unidata` `uax9` `linebreak` `otl` `shape` `shape_indic` `layout` | Laying out new text: character properties, direction, line breaks, shaping |
 | `text` `bidi` | Text extraction and search |
 | `jpeg` `jpeg_arith` `jpx` `jpx_ht` `jpx_enc` `jbig2` `jbig2_enc` `mq` `ccitt` `png` `raster` `image` | Images |
 | `brotli` | The Brotli filter |

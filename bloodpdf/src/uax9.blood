@@ -1,0 +1,353 @@
+/// The Unicode Bidirectional Algorithm (UAX #9): which way each character of a paragraph runs.
+namespace bloodpdf
+
+/// Bidirectional classes, as numbered in the packed table.
+const BD_L: u8 = 0
+const BD_R: u8 = 1
+const BD_AL: u8 = 2
+const BD_EN: u8 = 3
+priv const BD_ES: u8 = 4
+priv const BD_ET: u8 = 5
+const BD_AN: u8 = 6
+priv const BD_CS: u8 = 7
+priv const BD_NSM: u8 = 8
+const BD_BN: u8 = 9
+priv const BD_B: u8 = 10
+priv const BD_S: u8 = 11
+priv const BD_WS: u8 = 12
+priv const BD_ON: u8 = 13
+priv const BD_LRE: u8 = 14
+priv const BD_LRO: u8 = 15
+priv const BD_RLE: u8 = 16
+priv const BD_RLO: u8 = 17
+priv const BD_PDF: u8 = 18
+priv const BD_LRI: u8 = 19
+priv const BD_RLI: u8 = 20
+priv const BD_FSI: u8 = 21
+priv const BD_PDI: u8 = 22
+
+/// Too deep for the algorithm to follow.
+priv const MAX_LEVEL: u8 = 125
+
+@derive(Copy)
+priv struct Embedding { level: u8, force: u8, isolate: bool }
+
+priv fn opens_isolate(c: u8) -> bool { c == BD_LRI || c == BD_RLI || c == BD_FSI }
+/// Embedding controls and boundary neutrals, which the later rules look through.
+priv fn is_removed(c: u8) -> bool { c == BD_BN || (c >= BD_LRE && c <= BD_PDF) }
+priv fn is_neutral(c: u8) -> bool { (c >= BD_B && c <= BD_ON) || (c >= BD_LRI && c <= BD_PDI) }
+
+/// For each character that opens an isolate the place of its end, and the length of the text otherwise.
+priv fn isolate_ends(cls: [u8]) -> Vec<u64> {
+    let n = cls.len()
+    let out: Vec<u64> = Vec.filled(n, n)
+    let open: Vec<u64> = []
+    for i in 0..n {
+        if opens_isolate(cls[i]) { open.push(i) }
+        else if cls[i] == BD_PDI && open.len() > 0 {
+            out[open[open.len() - 1]] = i
+            open.truncate(open.len() - 1)
+        }
+    }
+    out
+}
+
+/// Rules P2 and P3: the level the first strong character asks for, or `none`.
+priv fn first_strong(cls: [u8], ends: [u64], from: u64, to: u64, none: u8) -> u8 {
+    let i = from
+    while i < to {
+        let c = cls[i]
+        if c == BD_L { return 0 }
+        if c == BD_R || c == BD_AL { return 1 }
+        if opens_isolate(c) {
+            i = ends[i]
+            if i >= to { return none }
+        }
+        i += 1
+    }
+    none
+}
+
+/// The level of each character of one paragraph, and the paragraph's own level. `base` is 0 for left to
+/// right, 1 for right to left, and 2 to go by the first letter.
+fn Unicode.levels(u: Unicode, text: [u32], base: u8) -> (Vec<u8>, u8) {
+    let n = text.len()
+    let cls: Vec<u8> = []
+    let plain = base != 1
+    for cp in text {
+        let c = u.bidi(cp)
+        if c == BD_R || c == BD_AL || c == BD_AN || c >= BD_LRE { plain = false }
+        cls.push(c)
+    }
+    if plain { return (Vec.filled(n, 0), 0) }
+    let orig = cls.clone()
+    let ends = isolate_ends(cls)
+    let para = if base < 2 { base } else { first_strong(cls, ends, 0, n, 0) }
+    // Explicit levels, X1 to X8.
+    let lv: Vec<u8> = Vec.filled(n, para)
+    let stack: Vec<Embedding> = [Embedding { level: para, force: 255, isolate: false }]
+    let over_isolates: u64 = 0
+    let over: u64 = 0
+    let isolates: u64 = 0
+    for i in 0..n {
+        let c = orig[i]
+        let top = stack[stack.len() - 1]
+        if c >= BD_LRE && c <= BD_RLO {
+            lv[i] = top.level
+            let right = c == BD_RLE || c == BD_RLO
+            let next = if right { (top.level + 1) | 1 } else { (top.level + 2) & 254 }
+            if next <= MAX_LEVEL && over_isolates == 0 && over == 0 {
+                stack.push(Embedding { level: next, force: if c == BD_LRO { BD_L } else if c == BD_RLO { BD_R } else { 255 }, isolate: false })
+            } else if over_isolates == 0 { over += 1 }
+        } else if opens_isolate(c) {
+            lv[i] = top.level
+            if top.force != 255 { cls[i] = top.force }
+            let right = if c == BD_FSI { first_strong(orig, ends, i + 1, ends[i], 0) == 1 } else { c == BD_RLI }
+            let next = if right { (top.level + 1) | 1 } else { (top.level + 2) & 254 }
+            if next <= MAX_LEVEL && over_isolates == 0 && over == 0 {
+                isolates += 1
+                stack.push(Embedding { level: next, force: 255, isolate: true })
+            } else { over_isolates += 1 }
+        } else if c == BD_PDI {
+            if over_isolates > 0 { over_isolates -= 1 } else if isolates > 0 {
+                over = 0
+                while !stack[stack.len() - 1].isolate { stack.truncate(stack.len() - 1) }
+                stack.truncate(stack.len() - 1)
+                isolates -= 1
+            }
+            let now = stack[stack.len() - 1]
+            lv[i] = now.level
+            if now.force != 255 { cls[i] = now.force }
+        } else if c == BD_PDF {
+            if over_isolates > 0 {} else if over > 0 { over -= 1 } else if !top.isolate && stack.len() >= 2 { stack.truncate(stack.len() - 1) }
+            lv[i] = stack[stack.len() - 1].level
+        } else if c == BD_B { lv[i] = para } else {
+            lv[i] = top.level
+            if c != BD_BN && top.force != 255 { cls[i] = top.force }
+        }
+    }
+    // Level runs, linked across isolates (X10).
+    let runs: Vec<(u64, u64)> = []
+    let run_of: Map<u64, u64> = Map.new()
+    let kept: Vec<u64> = []
+    for i in 0..n { if !is_removed(orig[i]) { kept.push(i) } }
+    let k: u64 = 0
+    while k < kept.len() {
+        let e = k + 1
+        while e < kept.len() && lv[kept[e]] == lv[kept[k]] { e += 1 }
+        run_of.insert(kept[k], runs.len())
+        runs.push((k, e))
+        k = e
+    }
+    let closes: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n { if opens_isolate(orig[i]) && ends[i] < n { closes[ends[i]] = true } }
+    let given = lv.clone()
+    for r in runs {
+        if closes[kept[r.0]] { continue }
+        let seq: Vec<u64> = []
+        let at = r
+        loop {
+            for j in at.0..at.1 { seq.push(kept[j]) }
+            let last = kept[at.1 - 1]
+            if !opens_isolate(orig[last]) || ends[last] >= n { break }
+            let .Some(next) = run_of.lookup(ends[last]) else { break }
+            at = runs[next]
+        }
+        let level = lv[seq[0]]
+        let before = if r.0 == 0 { para } else { given[kept[r.0 - 1]] }
+        let last = seq[seq.len() - 1]
+        let after = para
+        if !opens_isolate(orig[last]) && at.1 < kept.len() { after = given[kept[at.1]] }
+        let sos = std.num.max(level, before) & 1
+        let eos = std.num.max(level, after) & 1
+        u.resolve(text, mut cls, seq, level, sos, eos)
+        for i in seq {
+            let c = cls[i]
+            if level % 2 == 0 {
+                if c == BD_R { lv[i] = level + 1 } else if c == BD_AN || c == BD_EN { lv[i] = level + 2 }
+            } else if c == BD_L || c == BD_AN || c == BD_EN { lv[i] = level + 1 }
+        }
+    }
+    // Controls go along with what precedes them.
+    for i in 0..n { if is_removed(orig[i]) { lv[i] = if i == 0 { para } else { lv[i - 1] } } }
+    // L1, for the ends of the paragraph; `line_levels` does it for lines.
+    u.trailing(text, mut lv, para)
+    (lv, para)
+}
+
+/// Rule L1: blanks at the end of a line, and before tabs, take the paragraph's level.
+fn Unicode.trailing(u: Unicode, text: [u32], mut lv: Vec<u8>, para: u8) {
+    let tail = true
+    for r in 0..text.len() {
+        let i = text.len() - 1 - r
+        let c = u.bidi(text[i])
+        if c == BD_B || c == BD_S { tail = true }
+        else if !(c == BD_WS || opens_isolate(c) || c == BD_PDI || is_removed(c)) { tail = false }
+        if tail { lv[i] = para }
+    }
+}
+
+priv fn side(v: u8) -> u8 { if v == 1 { BD_R } else { BD_L } }
+
+/// Rules W1 to N2 for one isolating run sequence.
+priv fn Unicode.resolve(u: Unicode, text: [u32], mut cls: Vec<u8>, seq: [u64], level: u8, sos: u8, eos: u8) {
+    let n = seq.len()
+    let start = side(sos)
+    let finish = side(eos)
+    let c: Vec<u8> = []
+    for i in seq { c.push(cls[i]) }
+    let marks: Vec<bool> = []
+    for v in c { marks.push(v == BD_NSM) }
+    // W1 to W3.
+    let strong = start
+    for i in 0..n {
+        if c[i] == BD_NSM {
+            let p = if i == 0 { start } else { c[i - 1] }
+            c[i] = if p >= BD_LRI && p <= BD_PDI { BD_ON } else { p }
+        }
+        // Letters stay as they are until numbers have looked back at them.
+        if c[i] == BD_L || c[i] == BD_R || c[i] == BD_AL { strong = c[i] }
+        else if c[i] == BD_EN && strong == BD_AL { c[i] = BD_AN }
+    }
+    for i in 0..n { if c[i] == BD_AL { c[i] = BD_R } }
+    // W4: one separator between two numbers.
+    if n > 2 {
+        for i in 1..n - 1 {
+            if c[i] == BD_ES && c[i - 1] == BD_EN && c[i + 1] == BD_EN { c[i] = BD_EN }
+            if c[i] == BD_CS && c[i - 1] == c[i + 1] && (c[i - 1] == BD_EN || c[i - 1] == BD_AN) { c[i] = c[i - 1] }
+        }
+    }
+    // W5 and W6.
+    let i: u64 = 0
+    while i < n {
+        if c[i] != BD_ET {
+            i += 1
+            continue
+        }
+        let e = i
+        while e < n && c[e] == BD_ET { e += 1 }
+        let number = (i > 0 && c[i - 1] == BD_EN) || (e < n && c[e] == BD_EN)
+        for j in i..e { c[j] = if number { BD_EN } else { BD_ON } }
+        i = e
+    }
+    strong = start
+    for i in 0..n {
+        if c[i] == BD_ES || c[i] == BD_CS { c[i] = BD_ON }
+        if c[i] == BD_L || c[i] == BD_R { strong = c[i] }
+        // W7.
+        if c[i] == BD_EN && strong == BD_L { c[i] = BD_L }
+    }
+    u.brackets(text, mut c, marks, seq, level, start)
+    // N1 and N2.
+    i = 0
+    while i < n {
+        if !is_neutral(c[i]) {
+            i += 1
+            continue
+        }
+        let e = i
+        while e < n && is_neutral(c[e]) { e += 1 }
+        let a = if i == 0 { start } else if c[i - 1] == BD_L { BD_L } else { BD_R }
+        let b = if e == n { finish } else if c[e] == BD_L { BD_L } else { BD_R }
+        for j in i..e { c[j] = if a == b { a } else { side(level & 1) } }
+        i = e
+    }
+    for i in 0..n { cls[seq[i]] = c[i] }
+}
+
+/// Brackets that are the same character but for their code.
+priv fn same_bracket(cp: u32) -> u32 { if cp == 0x2329 { 0x3008 } else if cp == 0x232A { 0x3009 } else { cp } }
+
+/// Rule N0: pairs of brackets go one way together.
+priv fn Unicode.brackets(u: Unicode, text: [u32], mut c: Vec<u8>, marks: [bool], seq: [u64], level: u8, start: u8) {
+    let n = seq.len()
+    let pairs: Vec<(u64, u64)> = []
+    let open: Vec<(u32, u64)> = []
+    for i in 0..n {
+        if c[i] != BD_ON { continue }
+        let cp = text[seq[i]]
+        if u.opens.lookup(cp) is .Some(close) {
+            if open.len() == 63 { break }
+            open.push((same_bracket(close), i))
+        } else if u.closes.contains(cp) {
+            let k = open.len()
+            while k > 0 {
+                k -= 1
+                if open[k].0 == same_bracket(cp) {
+                    pairs.push((open[k].1, i))
+                    open.truncate(k)
+                    break
+                }
+            }
+        }
+    }
+    pairs.sort()
+    let own = if level % 2 == 1 { BD_R } else { BD_L }
+    for p in pairs {
+        let same = false
+        let other = false
+        for i in p.0 + 1..p.1 {
+            let s = if c[i] == BD_L { BD_L } else if c[i] == BD_R || c[i] == BD_EN || c[i] == BD_AN { BD_R } else { continue }
+            if s == own {
+                same = true
+                break
+            }
+            other = true
+        }
+        if !same && !other { continue }
+        let to = own
+        if !same {
+            let before = start
+            let k = p.0
+            while k > 0 {
+                k -= 1
+                if c[k] == BD_L || c[k] == BD_R || c[k] == BD_EN || c[k] == BD_AN {
+                    before = if c[k] == BD_L { BD_L } else { BD_R }
+                    break
+                }
+            }
+            if before != own { to = before }
+        }
+        for at in [p.0, p.1] {
+            c[at] = to
+            let k = at + 1
+            while k < n && marks[k] {
+                c[k] = to
+                k += 1
+            }
+        }
+    }
+}
+
+/// Rule L2: the places of a line's pieces from left to right, given the level of each.
+fn visual_order(lv: [u8]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let high: u8 = 0
+    for i in 0..lv.len() {
+        order.push(i)
+        high = std.num.max(high, lv[i])
+    }
+    let level = high
+    while level > 0 {
+        let i: u64 = 0
+        while i < order.len() {
+            if lv[order[i]] < level {
+                i += 1
+                continue
+            }
+            let e = i
+            while e < order.len() && lv[order[e]] >= level { e += 1 }
+            let (a, b) = (i, e - 1)
+            while a < b {
+                let t = order[a]
+                order[a] = order[b]
+                order[b] = t
+                a += 1
+                b -= 1
+            }
+            i = e
+        }
+        level -= 1
+    }
+    order
+}

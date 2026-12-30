@@ -114,16 +114,25 @@ test "to pdf/a: fonts that aren't embedded get a substitute with the same widths
 }
 
 test "to pdf/a: text without a font that has it stays unconverted, unless a fallback has it" {
-    // U+0416 isn't in the standard fonts.
-    let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <0041> endbfchar 1 beginbfchar <0002> <0416> endbfchar"
+    // Old Italic isn't in the standard fonts or the built-in outlines.
+    let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <0041> endbfchar 1 beginbfchar <0002> <D800DF00> endbfchar 1 beginbfchar <0003> <0416> endbfchar"
     let more = "5 0 obj <</Type/Font/Subtype/Type0/BaseFont/Lost/Encoding/Identity-H/DescendantFonts[6 0 R]/ToUnicode 7 0 R>> endobj\n6 0 obj <</Type/Font/Subtype/CIDFontType2/BaseFont/Lost/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 600>> endobj\n${stream_obj(7, "", map)}"
     let c = converted(one_page("BT /F 20 Tf 10 50 Td <00010002> Tj ET", "/Font<</F 5 0 R>>", "", more), .A2b)?
-    assert !c.report.conforms() && c.report.claimed.is_none() && mentions(c, "Ж")
+    assert !c.report.conforms() && c.report.claimed.is_none() && mentions(c, "𐌀")
     assert check_pdfa(c.data, .None)?.claimed.is_none()
     // With text that the standard fonts have, no fallback is needed.
     let good = converted(one_page("BT /F 20 Tf 10 50 Td <0001> Tj ET", "/Font<</F 5 0 R>>", "", more), .A2b)?
     assert good.report.conforms()
     assert open(good.data)?.text(TextOptions {}).contains("A")
+    // The built-in outlines have Cyrillic, which must end up in the file and not as a blank.
+    let more_good = converted(one_page("BT /F 20 Tf 10 50 Td <0003> Tj ET", "/Font<</F 5 0 R>>", "", more), .A2b)?
+    assert more_good.report.conforms()
+    let d = open(more_good.data)?
+    assert d.text(TextOptions {}).contains("Ж")
+    let r = d.render(d.page(0)?, RenderOptions {})?
+    let dark: u64 = 0
+    for i in 0..r.w * r.h { if r.data[i * r.n] < 100 { dark += 1 } }
+    assert dark > 20
 }
 
 test "to pdf/a: a font whose codes mean nothing without it isn't guessed at" {

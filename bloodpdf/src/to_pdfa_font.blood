@@ -51,7 +51,7 @@ priv fn push_hex_code(mut out: Vec<u8>, code: u32, n: u64) {
 }
 
 /// A ToUnicode CMap. `codes` hold a code, its length in bytes and its text.
-priv fn unicode_map(codes: [(u32, u64, str)]) -> Vec<u8> {
+priv fn pdfa_unicode_map(codes: [(u32, u64, str)]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
     code_spaces(mut out, codes)
@@ -170,7 +170,7 @@ priv fn Doc.add_unicode(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names:
         d.remove_at(id, "ToUnicode")
         return guessed
     }
-    let map = d.add(.Stream(Stream { dict: Dict.new(), data: unicode_map(rows) }))
+    let map = d.add(.Stream(Stream { dict: Dict.new(), data: pdfa_unicode_map(rows) }))
     d.set_at(id, "ToUnicode", map.obj())
     guessed
 }
@@ -245,8 +245,9 @@ priv fn spare_outline(p: Program, s: str, width: f64, names: GlyphNames) -> Opti
 const LOST_CODES: str = "\n"
 
 /// Gives the font at `id` a new program with the glyphs for `codes`. Fails, with the characters
-/// that are missing, when the font isn't embedded and no substitute has them.
-priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names: GlyphNames, spares: [Program], part: u64) -> str {
+/// that are missing, when the font isn't embedded and no substitute has them. The first `given`
+/// spares are the caller's own, which come before the built-in outlines.
+priv fn Doc.rebuild_font(mut d: Doc, id: Id, mut f: Font, codes: [(u32, u64)], names: GlyphNames, spares: [Program], given: u64, part: u64) -> str {
     let missing: str = ""
     let old = d.dict_copy(id)
     let rows: Vec<(u32, u64, str)> = []
@@ -256,6 +257,7 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
     let seed: Vec<u8> = []
     seed.push_str(f.name)
     let big = Matrix.scale(1000.0, 1000.0)
+    let outlines: Vec<Outlines> = []
     for k in codes {
         let raw: Vec<u8> = []
         for i in 0..k.1 { raw.push((k.0 >> (8 * (k.1 - 1 - i)).to_u32()).to_u8()) }
@@ -266,12 +268,23 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
         c.code = k.0
         c.bytes = k.1
         let sure = f.sure_text(c, names) ?? ""
+        let bare = c.gid == 0
+        if c.gid >= BUILT_IN {
+            f.fetch(mut outlines, c.gid - BUILT_IN)
+            bare = !f.extra.contains(c.gid - BUILT_IN)
+        }
         let path = f.outline(c).transform(big)
+        if c.gid >= BUILT_IN && !bare && sure != "" {
+            for i in 0..given { if spare_outline(spares[i], sure, c.width, names) is .Some(q) {
+                path = q.clone()
+                break
+            } }
+        }
         // A code that the encoding leaves out shows nothing.
         let unset = !(f.kind is .Type0) && f.encoding[(c.code & 255).to_u64()] is "" | ".notdef" && f.to_unicode is .None
         // The code of such a font may be anything, whatever the substitute shows for it.
         let lost = f.kind is .Type0 && f.substitute && !f.own_gids && sure == ""
-        if lost || (f.substitute && c.gid == 0 && !unset && !is_blank(c.text)) {
+        if lost || (f.substitute && bare && !unset && !is_blank(c.text)) {
             let found: Option<Path> = .None
             if sure != "" { for s in spares { if found is .None { found = spare_outline(s, sure, c.width, names) } } }
             if found is .Some(q) { path = q.clone() } else if lost {
@@ -405,7 +418,7 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
         m.set("Encoding", .Dict(move enc))
         m.set("FontDescriptor", d.add(.Dict(move fd)).obj())
     }
-    if uni.len() > 0 { m.set("ToUnicode", d.add(.Stream(Stream { dict: Dict.new(), data: unicode_map(uni) })).obj()) }
+    if uni.len() > 0 { m.set("ToUnicode", d.add(.Stream(Stream { dict: Dict.new(), data: pdfa_unicode_map(uni) })).obj()) }
     d.put(id, .Dict(move m))
     ""
 }
@@ -548,7 +561,7 @@ fn Kit.fix_fonts(mut k: Kit, mut d: Doc, v: Pdfa, w: PdfaWalk) -> bool {
             let c = try Cff.parse(core_font_program(n))
             if move c is .Ok(x) { spares.push(.Cff(x)) }
         }
-        let lost = d.rebuild_font(id, f, codes, w.names, spares, k.part)
+        let lost = d.rebuild_font(id, mut f, codes, w.names, spares, k.spares.len(), k.part)
         if lost != "" {
             let _ = k.stuck.insert(num)
             if lost == LOST_CODES { k.note("the font $shown isn't embedded, and only that font itself can tell what its text says; pass it as a fallback under its name") }

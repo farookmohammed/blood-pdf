@@ -1,0 +1,838 @@
+/// Shaping rules of the scripts of South and Southeast Asia, and the universal shaping engine.
+///
+/// These follow HarfBuzz (see THIRD-PARTY.md): text is cut into syllables, parts of a syllable are put
+/// in the order they are drawn, and each part is told which features may act on it.
+namespace bloodpdf
+
+/// Character categories; the numbers are those of the syllable tables.
+priv const C_H: u8 = 4
+priv const C_ZWNJ: u8 = 5
+priv const C_ZWJ: u8 = 6
+priv const C_M: u8 = 7
+priv const C_SM: u8 = 8
+priv const C_A: u8 = 9
+priv const C_DOTTED: u8 = 11
+priv const C_MPST: u8 = 13
+priv const C_REPHA: u8 = 14
+priv const C_RA: u8 = 15
+priv const C_VBLW: u8 = 21
+priv const C_VPRE: u8 = 22
+priv const C_ASAT: u8 = 32
+priv const C_MR: u8 = 36
+priv const C_VS: u8 = 40
+
+/// Positions in a syllable, in the order they are drawn.
+priv const P_START: u8 = 0
+priv const P_REPH: u8 = 1
+priv const P_PRE_M: u8 = 2
+priv const P_PRE_C: u8 = 3
+priv const P_BASE_C: u8 = 4
+priv const P_AFTER_MAIN: u8 = 5
+priv const P_BEFORE_SUB: u8 = 7
+priv const P_BELOW_C: u8 = 8
+priv const P_AFTER_SUB: u8 = 9
+priv const P_BEFORE_POST: u8 = 10
+priv const P_POST_C: u8 = 11
+priv const P_AFTER_POST: u8 = 12
+priv const P_SMVD: u8 = 13
+priv const P_END: u8 = 14
+
+/// Indexes into `Plan.masks`, in the order of `INDIC_FEATURES`.
+priv const M_RPHF: u64 = 0
+priv const M_PREF: u64 = 1
+priv const M_BLWF: u64 = 2
+priv const M_ABVF: u64 = 3
+priv const M_HALF: u64 = 4
+priv const M_PSTF: u64 = 5
+priv const M_INIT: u64 = 6
+
+/// Categories of the universal engine.
+priv const U_B: u8 = 1
+priv const U_GB: u8 = 5
+priv const U_CGJ: u8 = 6
+priv const U_H: u8 = 12
+priv const U_ZWNJ: u8 = 14
+priv const U_R: u8 = 18
+priv const U_VPRE: u8 = 22
+priv const U_VMPRE: u8 = 23
+priv const U_CS: u8 = 43
+priv const U_IS: u8 = 44
+priv const U_HVM: u8 = 53
+
+fn indic_style(script: str) -> IndicStyle {
+    let s = IndicStyle { virama: 0, reph_at: P_BEFORE_POST, reph_mode: 0, below_after_only: false }
+    match script {
+        "Deva" => { s.virama = 0x94D }
+        "Beng" => {
+            s.virama = 0x9CD
+            s.reph_at = P_AFTER_SUB
+        }
+        "Guru" => {
+            s.virama = 0xA4D
+            s.reph_at = P_BEFORE_SUB
+        }
+        "Gujr" => { s.virama = 0xACD }
+        "Orya" => {
+            s.virama = 0xB4D
+            s.reph_at = P_AFTER_MAIN
+        }
+        "Taml" => {
+            s.virama = 0xBCD
+            s.reph_at = P_AFTER_POST
+        }
+        "Telu" => {
+            s.virama = 0xC4D
+            s.reph_at = P_AFTER_POST
+            s.reph_mode = 1
+            s.below_after_only = true
+        }
+        "Knda" => {
+            s.virama = 0xCCD
+            s.reph_at = P_AFTER_POST
+            s.below_after_only = true
+        }
+        "Mlym" => {
+            s.virama = 0xD4D
+            s.reph_at = P_AFTER_MAIN
+            s.reph_mode = 2
+        }
+        _ => {}
+    }
+    s
+}
+
+fn ShapeFont.pause(f: ShapeFont, p: Plan, mut b: Buf, what: Pause, around: Around) {
+    if b.g.len() == 0 { return }
+    match what {
+        .None => {}
+        .Stretched => b.note_tiles()
+        .ArabicForms => f.apply_forms(p, mut b)
+        .IndicSyllables => b.find_syllables(f.indic)
+        .IndicFirst => {
+            f.consonant_positions(p, mut b)
+            f.dotted_circles(mut b, 4, C_DOTTED, C_REPHA, P_END, true)
+            let i: u64 = 0
+            while i < b.g.len() {
+                let e = b.syllable_end(i)
+                if b.g[i].syllable & 15 != 3 && b.g[i].syllable & 15 != 5 { f.indic_first(p, mut b, i, e) }
+                i = e
+            }
+        }
+        .IndicLast => {
+            let i: u64 = 0
+            while i < b.g.len() {
+                let e = b.syllable_end(i)
+                f.indic_last(p, mut b, i, e, around)
+                i = e
+            }
+        }
+        .KhmerSyllables => b.find_syllables(f.khmer)
+        .KhmerOrder => {
+            f.dotted_circles(mut b, 1, C_DOTTED, 255, 0, false)
+            let i: u64 = 0
+            while i < b.g.len() {
+                let e = b.syllable_end(i)
+                if b.g[i].syllable & 15 != 2 { p.khmer_order(mut b, i, e) }
+                i = e
+            }
+        }
+        .MyanmarSyllables => b.find_syllables(f.myanmar)
+        .MyanmarOrder => {
+            f.dotted_circles(mut b, 1, C_DOTTED, 255, 0, false)
+            let i: u64 = 0
+            while i < b.g.len() {
+                let e = b.syllable_end(i)
+                if b.g[i].syllable & 15 != 2 { b.myanmar_order(i, e) }
+                i = e
+            }
+        }
+        .UseSyllables => {
+            b.find_universal(f.use)
+            p.repha_masks(mut b)
+            p.word_masks(mut b)
+        }
+        .UseClear => for i in 0..b.g.len() { b.g[i].props = b.g[i].props & ~P_SUBSTITUTED }
+        .UseRepha => {
+            let i: u64 = 0
+            while i < b.g.len() {
+                let e = b.syllable_end(i)
+                for k in i..e {
+                    if b.g[k].mask & p.masks[0] == 0 { break }
+                    if b.g[k].props & P_SUBSTITUTED != 0 {
+                        b.g[k].cat = U_R
+                        break
+                    }
+                }
+                i = e
+            }
+        }
+        .UsePrebase => {
+            let i: u64 = 0
+            while i < b.g.len() {
+                let e = b.syllable_end(i)
+                for k in i..e {
+                    if b.g[k].props & P_SUBSTITUTED != 0 {
+                        b.g[k].cat = U_VPRE
+                        break
+                    }
+                }
+                i = e
+            }
+        }
+        .UseOrder => {
+            f.dotted_circles(mut b, 7, U_B, U_R, 0, false)
+            let i: u64 = 0
+            while i < b.g.len() {
+                let e = b.syllable_end(i)
+                b.use_order(i, e)
+                i = e
+            }
+        }
+    }
+}
+
+// ---- Syllables
+
+/// End of the syllable that starts at `i`.
+fn Buf.syllable_end(b: Buf, i: u64) -> u64 {
+    let e = i + 1
+    while e < b.g.len() && b.g[e].syllable == b.g[i].syllable { e += 1 }
+    e
+}
+
+/// Runs a syllable table over categories: pairs of a length and a kind.
+priv fn cut_syllables(table: [u8], cats: [u8]) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    let i: u64 = 0
+    while i < cats.len() {
+        let state: u64 = 0
+        let len: u64 = 1
+        let kind: u32 = 0
+        let k = i
+        while k < cats.len() {
+            let next = table[state * 65 + 1 + (cats[k] & 63).to_u64()].to_u64()
+            if next == 0 { break }
+            state = next - 1
+            k += 1
+            let done = table[state * 65]
+            if done != 0 {
+                len = k - i
+                kind = done.to_u32() - 1
+            }
+        }
+        out.push((len, kind))
+        i += len
+    }
+    out
+}
+
+priv fn Buf.find_syllables(mut b: Buf, table: [u8]) {
+    let cats: Vec<u8> = []
+    for g in b.g { cats.push(g.cat) }
+    let i: u64 = 0
+    let serial: u32 = 0
+    for (len, kind) in cut_syllables(table, cats) {
+        serial += 1
+        for k in i..i + len { b.g[k].syllable = serial << 4 | kind }
+        i += len
+    }
+}
+
+/// The universal engine looks past grapheme joiners, and non-joiners before marks.
+priv fn Buf.find_universal(mut b: Buf, table: [u8]) {
+    let cats: Vec<u8> = []
+    let from: Vec<u64> = []
+    let n = b.g.len()
+    for i in 0..n {
+        let c = b.g[i].cat
+        if c == U_CGJ { continue }
+        if c == U_ZWNJ {
+            let k = i + 1
+            while k < n && b.g[k].cat == U_CGJ { k += 1 }
+            if k < n && is_mark_category(b.g[k].gc) { continue }
+        }
+        cats.push(c)
+        from.push(i)
+    }
+    for i in 0..n { b.g[i].syllable = 0 }
+    let at: u64 = 0
+    let serial: u32 = 0
+    for (len, kind) in cut_syllables(table, cats) {
+        serial += 1
+        let end = if at + len < from.len() { from[at + len] } else { n }
+        for k in from[at]..end { b.g[k].syllable = serial << 4 | kind }
+        at += len
+    }
+}
+
+/// Gives a syllable without a base a dotted circle.
+priv fn ShapeFont.dotted_circles(f: ShapeFont, mut b: Buf, broken: u32, cat: u8, repha: u8, pos: u8, indic: bool) {
+    if !f.has(0x25CC) { return }
+    let last: u32 = 0
+    let i: u64 = 0
+    while i < b.g.len() {
+        let s = b.g[i].syllable
+        if s != last && s & 15 == broken && s != 0 {
+            let x = f.char_glyph(0x25CC, b.g[i].cluster, b.g[i].mask)
+            // As HarfBuzz does, the inserted glyph has no character properties.
+            x.gc = 0
+            x.syllable = s
+            x.cat = cat
+            x.pos = pos
+            if f.layout.has_classes { x.props = 0 }
+            while i < b.g.len() && b.g[i].syllable == s && b.g[i].cat == repha { i += 1 }
+            if indic && i + 1 < b.g.len() && b.g[i].cat == C_RA && b.g[i + 1].syllable == s && b.g[i + 1].cat == C_H { i += 2 }
+            b.put(i, x)
+        }
+        last = s
+        i += 1
+    }
+}
+
+// ---- The nine Indic scripts
+
+/// Whether the glyph is still a single character of one of these categories.
+priv fn G.one_of(g: G, cats: [u8]) -> bool {
+    if g.is_ligated() { return false }
+    for c in cats { if c == g.cat { return true } }
+    false
+}
+priv fn G.is_consonant(g: G) -> bool { !g.is_ligated() && (g.cat == 1 || g.cat == 18 || g.cat == C_RA || g.cat == 16 || g.cat == 2 || g.cat == 10 || g.cat == C_DOTTED) }
+priv fn G.is_joiner(g: G) -> bool { !g.is_ligated() && (g.cat == C_ZWJ || g.cat == C_ZWNJ) }
+priv fn G.is_halant(g: G) -> bool { !g.is_ligated() && g.cat == C_H }
+priv fn G.is_matra(g: G) -> bool { g.cat == C_M || g.cat == C_MPST }
+priv fn G.is_whole_ligature(g: G) -> bool { g.is_ligated() && !g.is_multiplied() }
+
+priv fn ShapeFont.would(f: ShapeFont, p: Plan, lookups: [u64], gids: [u32]) -> bool {
+    let alone = !p.old_spec && p.script != "Mlym"
+    for i in lookups { if f.layout.would_apply(i, gids, alone) { return true } }
+    false
+}
+
+/// Asks the font which consonants have a form below or after the base.
+priv fn ShapeFont.consonant_positions(f: ShapeFont, p: Plan, mut b: Buf) {
+    if p.virama == 0 { return }
+    let known: Map<u32, u32> = Map.new()
+    for i in 0..b.g.len() {
+        if b.g[i].pos != P_BASE_C { continue }
+        let c = b.g[i].gid
+        let at = known.lookup(c) ?? 0
+        if at == 0 {
+            let a: [u32] = [p.virama, c]
+            let z: [u32] = [c, p.virama]
+            at = P_BASE_C.to_u32()
+            if f.would(p, p.would_blwf, a) || f.would(p, p.would_blwf, z) || f.would(p, p.would_vatu, a) || f.would(p, p.would_vatu, z) { at = P_BELOW_C.to_u32() }
+            else if f.would(p, p.would_pstf, a) || f.would(p, p.would_pstf, z) || f.would(p, p.would_pref, a) || f.would(p, p.would_pref, z) { at = P_POST_C.to_u32() }
+            known.insert(c, at)
+        }
+        b.g[i].pos = at.to_u8()
+    }
+}
+
+priv fn ShapeFont.indic_first(f: ShapeFont, p: Plan, mut b: Buf, start: u64, end: u64) {
+    let style = p.indic
+    let kannada = p.script == "Knda"
+    if kannada && start + 3 <= end && b.g[start].one_of([C_RA]) && b.g[start + 1].one_of([C_H]) && b.g[start + 2].one_of([C_ZWJ]) {
+        b.merge(start + 1, start + 3)
+        b.move_glyph(start + 2, start + 1)
+    }
+    // Find the base: the last consonant without a form below or after another one.
+    let base = end
+    let reph = false
+    let limit = start
+    if p.masks[M_RPHF] != 0 && start + 3 <= end && ((style.reph_mode == 0 && !b.g[start + 2].is_joiner()) || (style.reph_mode == 1 && b.g[start + 2].cat == C_ZWJ)) {
+        let two: [u32] = [b.g[start].gid, b.g[start + 1].gid]
+        let three: [u32] = [b.g[start].gid, b.g[start + 1].gid, b.g[start + 2].gid]
+        if f.would(p, p.would_rphf, two) || (style.reph_mode == 1 && f.would(p, p.would_rphf, three)) {
+            limit += 2
+            while limit < end && b.g[limit].is_joiner() { limit += 1 }
+            base = start
+            reph = true
+        }
+    } else if style.reph_mode == 2 && b.g[start].cat == C_REPHA {
+        limit += 1
+        while limit < end && b.g[limit].is_joiner() { limit += 1 }
+        base = start
+        reph = true
+    }
+    let i = end
+    let below = false
+    loop {
+        i -= 1
+        let g = b.g[i]
+        if g.is_consonant() {
+            base = i
+            if g.pos != P_BELOW_C && (g.pos != P_POST_C || below) { break }
+            if g.pos == P_BELOW_C { below = true }
+        } else if start < i && g.cat == C_ZWJ && b.g[i - 1].cat == C_H { break }
+        if i <= limit { break }
+    }
+    if reph && base == start && limit <= base + 2 { reph = false }
+    for k in start..base { b.g[k].pos = std.num.min(P_PRE_C, b.g[k].pos) }
+    if base < end { b.g[base].pos = P_BASE_C }
+    if reph { b.g[start].pos = P_REPH }
+    // Fonts for the old rules expect the first halant after the base behind the last consonant.
+    if p.old_spec {
+        for k in base + 1..std.num.max(end, base + 1) {
+            if b.g[k].cat != C_H { continue }
+            let j = end - 1
+            while j > k && !b.g[j].is_consonant() && !(kannada && b.g[j].cat == C_H) { j -= 1 }
+            if j > k && b.g[j].cat != C_H { b.move_glyph(k, j) }
+            break
+        }
+    }
+    // Small marks move along with what they follow.
+    let last = P_START
+    for k in start..end {
+        let c = b.g[k].cat
+        if c == C_ZWJ || c == C_ZWNJ || c == 3 || c == 12 || c == 16 || c == C_H {
+            b.g[k].pos = last
+            if c == C_H && last == P_PRE_M {
+                let j = k
+                while j > start {
+                    if b.g[j - 1].pos != P_PRE_M {
+                        b.g[k].pos = b.g[j - 1].pos
+                        break
+                    }
+                    j -= 1
+                }
+            }
+        } else if b.g[k].pos != P_SMVD {
+            if c == C_MPST && k > start && b.g[k - 1].cat == C_SM { b.g[k - 1].pos = b.g[k].pos }
+            last = b.g[k].pos
+        }
+    }
+    let from = base
+    for k in base + 1..std.num.max(end, base + 1) {
+        if b.g[k].is_consonant() {
+            for j in from + 1..k { if b.g[j].pos < P_SMVD { b.g[j].pos = b.g[k].pos } }
+            from = k
+        } else if b.g[k].is_matra() { from = k }
+    }
+    base = b.sort_syllable(start, end, p.old_spec)
+    // Which features may act where.
+    for k in start..end {
+        if b.g[k].pos != P_REPH { break }
+        b.g[k].mask = b.g[k].mask | p.masks[M_RPHF]
+    }
+    let before = p.masks[M_HALF]
+    if !p.old_spec && !style.below_after_only { before = before | p.masks[M_BLWF] }
+    for k in start..base { b.g[k].mask = b.g[k].mask | before }
+    let after = p.masks[M_BLWF] | p.masks[M_ABVF] | p.masks[M_PSTF]
+    for k in base + 1..std.num.max(end, base + 1) { b.g[k].mask = b.g[k].mask | after }
+    if p.old_spec && p.script == "Deva" {
+        let k = start
+        while k + 1 < base {
+            if b.g[k].cat == C_RA && b.g[k + 1].cat == C_H && (k + 2 == base || b.g[k + 2].cat != C_ZWJ) {
+                b.g[k].mask = b.g[k].mask | p.masks[M_BLWF]
+                b.g[k + 1].mask = b.g[k + 1].mask | p.masks[M_BLWF]
+            }
+            k += 1
+        }
+    }
+    if p.masks[M_PREF] != 0 && base + 2 < end {
+        for k in base + 1..end - 1 {
+            let two: [u32] = [b.g[k].gid, b.g[k + 1].gid]
+            if f.would(p, p.would_pref, two) {
+                b.g[k].mask = b.g[k].mask | p.masks[M_PREF]
+                b.g[k + 1].mask = b.g[k + 1].mask | p.masks[M_PREF]
+                break
+            }
+        }
+    }
+    for k in start + 1..end {
+        if !b.g[k].is_joiner() || b.g[k].cat != C_ZWNJ { continue }
+        let j = k
+        loop {
+            j -= 1
+            b.g[j].mask = b.g[j].mask & ~p.masks[M_HALF]
+            if j <= start || b.g[j].is_consonant() { break }
+        }
+    }
+}
+
+/// Sorts a syllable by position, and gives back where its base went.
+priv fn Buf.sort_syllable(mut b: Buf, start: u64, end: u64, merge_all: bool) -> u64 {
+    let n = end - start
+    let order: Vec<u64> = []
+    for want in 0..16u8 { for i in 0..n { if b.g[start + i].pos == want { order.push(i) } } }
+    let old: Vec<G> = []
+    for i in start..end { old.push(b.g[i]) }
+    let base = end
+    let first = end
+    let last = end
+    for i in 0..n {
+        let g = old[order[i]]
+        b.g[start + i] = g
+        if base == end {
+            if g.pos == P_BASE_C { base = start + i }
+            else if g.pos == P_PRE_M {
+                if first == end { first = start + i }
+                last = start + i
+            }
+        }
+    }
+    if first < last {
+        b.turn_matras(first, last, false)
+        // Keep track of where things came from.
+        let part: Vec<u64> = []
+        for i in first..last + 1 { part.push(order[i - start]) }
+        part.reverse()
+        let from: u64 = 0
+        for j in 0..part.len() {
+            if old[part[j]].is_matra() {
+                let k: u64 = 0
+                while from + k < j - k {
+                    let t = part[from + k]
+                    part[from + k] = part[j - k]
+                    part[j - k] = t
+                    k += 1
+                }
+                from = j + 1
+            }
+        }
+        for i in 0..part.len() { order[first - start + i] = part[i] }
+    }
+    if merge_all || n > 127 {
+        b.merge(base, end)
+        return base
+    }
+    // Whatever changed places after the base becomes one cluster.
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in base..end {
+        if seen[i - start] { continue }
+        let lo = i
+        let hi = i
+        let j = start + order[i - start]
+        while j != i && !seen[j - start] {
+            lo = std.num.min(lo, j)
+            hi = std.num.max(hi, j)
+            seen[j - start] = true
+            j = start + order[j - start]
+        }
+        b.merge(std.num.max(base, lo), hi + 1)
+    }
+    base
+}
+
+priv fn Buf.flip(mut b: Buf, from: u64, last: u64) {
+    let i = from
+    let j = last
+    while i < j {
+        let t = b.g[i]
+        b.g[i] = b.g[j]
+        b.g[j] = t
+        i += 1
+        j -= 1
+    }
+}
+
+/// Puts vowel signs before the base in the opposite order, each still followed by its marks.
+priv fn Buf.turn_matras(mut b: Buf, first: u64, last: u64, myanmar: bool) {
+    b.flip(first, last)
+    let i = first
+    for j in first..last + 1 {
+        if if myanmar { b.g[j].cat == C_VPRE } else { b.g[j].is_matra() } {
+            b.flip(i, j)
+            i = j + 1
+        }
+    }
+}
+
+priv fn ShapeFont.indic_last(f: ShapeFont, p: Plan, mut b: Buf, start: u64, end: u64, around: Around) {
+    if p.virama != 0 {
+        for i in start..end {
+            if b.g[i].gid == p.virama && b.g[i].is_ligated() && b.g[i].is_multiplied() {
+                b.g[i].cat = C_H
+                b.g[i].props = b.g[i].props & ~(P_LIGATED | P_MULTIPLIED)
+            }
+        }
+    }
+    let malayalam = p.script == "Mlym"
+    let no_halves = malayalam || p.script == "Taml"
+    let try_pref = p.masks[M_PREF] != 0
+    let base = start
+    while base < end && b.g[base].pos < P_BASE_C { base += 1 }
+    if base < end {
+        if try_pref && base + 1 < end {
+            for i in base + 1..end {
+                if b.g[i].mask & p.masks[M_PREF] == 0 { continue }
+                if !(b.g[i].props & P_SUBSTITUTED != 0 && b.g[i].is_whole_ligature()) {
+                    base = i
+                    while base < end && b.g[base].is_halant() { base += 1 }
+                    if base < end { b.g[base].pos = P_BASE_C }
+                    try_pref = false
+                }
+                break
+            }
+        }
+        if base < end {
+            if malayalam {
+                let i = base + 1
+                while i < end {
+                    while i < end && b.g[i].is_joiner() { i += 1 }
+                    if i == end || !b.g[i].is_halant() { break }
+                    i += 1
+                    while i < end && b.g[i].is_joiner() { i += 1 }
+                    if i < end && b.g[i].is_consonant() && b.g[i].pos == P_BELOW_C {
+                        base = i
+                        b.g[base].pos = P_BASE_C
+                    }
+                    i += 1
+                }
+            }
+            if start < base && b.g[base].pos > P_BASE_C { base -= 1 }
+        }
+    }
+    if base == end && start < base && b.g[base - 1].one_of([C_ZWJ]) { base -= 1 }
+    if base < end { while start < base && b.g[base].one_of([3, C_H]) { base -= 1 } }
+    // Vowel signs before the base move closer to it, past half forms.
+    if start + 1 < end && start < base {
+        let to = if base == end { std.num.max(base, start + 2) - 2 } else { base - 1 }
+        if !no_halves {
+            loop {
+                while to > start && !b.g[to].one_of([C_M, C_MPST, C_H]) { to -= 1 }
+                if b.g[to].is_halant() && b.g[to].pos != P_PRE_M {
+                    if to + 1 < end && b.g[to + 1].cat == C_ZWJ && to > start {
+                        to -= 1
+                        continue
+                    }
+                } else { to = start }
+                break
+            }
+        }
+        if start < to && b.g[to].pos != P_PRE_M {
+            let i = to
+            while i > start {
+                if b.g[i - 1].pos == P_PRE_M {
+                    if i - 1 < base && base <= to { base -= 1 }
+                    b.move_glyph(i - 1, to)
+                    b.merge(to, std.num.min(end, base + 1))
+                    to -= 1
+                }
+                i -= 1
+            }
+        } else {
+            for i in start..base {
+                if b.g[i].pos == P_PRE_M {
+                    b.merge(i, std.num.min(end, base + 1))
+                    break
+                }
+            }
+        }
+    }
+    // The reph, if one formed, goes to where the script wants it.
+    if start + 1 < end && b.g[start].pos == P_REPH && (b.g[start].cat == C_REPHA) != b.g[start].is_whole_ligature() {
+        let to = b.reph_target(p, start, base, end)
+        b.merge(start, to + 1)
+        b.move_glyph(start, to)
+        if start < base && base <= to { base -= 1 }
+    }
+    if try_pref && base + 1 < end {
+        for i in base + 1..end {
+            if b.g[i].mask & p.masks[M_PREF] == 0 { continue }
+            if b.g[i].is_whole_ligature() {
+                let to = base
+                if !no_halves { while to > start && !b.g[to - 1].one_of([C_M, C_MPST, C_H]) { to -= 1 } }
+                if to > start && b.g[to - 1].is_halant() && to < end && b.g[to].is_joiner() { to += 1 }
+                b.merge(to, i + 1)
+                b.move_glyph(i, to)
+                if to <= base && base < i { base += 1 }
+            }
+            break
+        }
+    }
+    if b.g[start].pos == P_PRE_M {
+        let gc: u8 = if start > 0 { b.g[start - 1].gc } else if around.before.len() > 0 { f.uni.category(around.before[0]) } else { GC_ZS }
+        if gc < GC_CF || gc > GC_MN { b.g[start].mask = b.g[start].mask | p.masks[M_INIT] }
+    }
+}
+
+priv fn Buf.reph_target(b: Buf, p: Plan, start: u64, base: u64, end: u64) -> u64 {
+    let at = p.indic.reph_at
+    let to = start + 1
+    while to < base && !b.g[to].is_halant() { to += 1 }
+    if to < base && b.g[to].is_halant() { return if to + 1 < base && b.g[to + 1].is_joiner() { to + 1 } else { to } }
+    if at == P_AFTER_MAIN {
+        to = base
+        while to + 1 < end && b.g[to + 1].pos <= P_AFTER_MAIN { to += 1 }
+        if to < end { return to }
+    }
+    if at == P_AFTER_SUB {
+        to = base
+        while to + 1 < end && !(b.g[to + 1].pos == P_POST_C || b.g[to + 1].pos == P_AFTER_POST || b.g[to + 1].pos == P_SMVD) { to += 1 }
+        if to < end { return to }
+    }
+    to = end - 1
+    while to > start && b.g[to].pos == P_SMVD { to -= 1 }
+    if b.g[to].is_halant() {
+        for i in base + 1..std.num.max(to, base + 1) { if b.g[i].is_matra() { return to - 1 } }
+    }
+    to
+}
+
+// ---- Khmer
+
+priv fn Plan.khmer_order(p: Plan, mut b: Buf, start: u64, end: u64) {
+    // Masks: pref, blwf, abvf, pstf, cfar.
+    let after = p.masks[1] | p.masks[2] | p.masks[3]
+    for i in start + 1..end { b.g[i].mask = b.g[i].mask | after }
+    let coengs: u64 = 0
+    for i in start + 1..end {
+        if b.g[i].cat == C_H && coengs < 2 && i + 1 < end {
+            coengs += 1
+            if b.g[i + 1].cat != C_RA { continue }
+            b.g[i].mask = b.g[i].mask | p.masks[0]
+            b.g[i + 1].mask = b.g[i + 1].mask | p.masks[0]
+            b.merge(start, i + 2)
+            b.move_glyph(i, start)
+            b.move_glyph(i + 1, start + 1)
+            for k in i + 2..end { b.g[k].mask = b.g[k].mask | p.masks[4] }
+            coengs = 2
+        } else if b.g[i].cat == C_VPRE {
+            b.merge(start, i + 1)
+            b.move_glyph(i, start)
+        }
+    }
+}
+
+// ---- Myanmar
+
+priv fn Buf.myanmar_order(mut b: Buf, start: u64, end: u64) {
+    let limit = start
+    let kinzi = start + 3 <= end && b.g[start].cat == C_RA && b.g[start + 1].cat == C_ASAT && b.g[start + 2].cat == C_H
+    if kinzi { limit += 3 }
+    let base = if kinzi { start } else { limit }
+    for i in limit..end {
+        if b.g[i].is_consonant() && b.g[i].cat != 16 {
+            base = i
+            break
+        }
+    }
+    let i = start
+    if kinzi {
+        for _ in 0..3u64 {
+            b.g[i].pos = P_AFTER_MAIN
+            i += 1
+        }
+    }
+    while i < base {
+        b.g[i].pos = P_PRE_C
+        i += 1
+    }
+    if i < end {
+        b.g[i].pos = P_BASE_C
+        i += 1
+    }
+    let pos = P_AFTER_MAIN
+    while i < end {
+        let c = b.g[i].cat
+        if c == C_MR { b.g[i].pos = P_PRE_C }
+        else if c == C_VPRE { b.g[i].pos = P_PRE_M }
+        else if c == C_VS { b.g[i].pos = b.g[i - 1].pos }
+        else if pos == P_AFTER_MAIN && c == C_VBLW {
+            pos = P_BELOW_C
+            b.g[i].pos = pos
+        } else if pos == P_BELOW_C && c == C_A { b.g[i].pos = P_BEFORE_SUB }
+        else {
+            if pos == P_BELOW_C && c != C_VBLW { pos = P_AFTER_SUB }
+            b.g[i].pos = pos
+        }
+        i += 1
+    }
+    for k in start + 1..end {
+        let j = k
+        while j > start && b.g[j - 1].pos > b.g[k].pos { j -= 1 }
+        if j == k { continue }
+        b.merge(j, k + 1)
+        b.move_glyph(k, j)
+    }
+    let first = end
+    let last = end
+    for k in start..end {
+        if b.g[k].pos == P_PRE_M {
+            if first == end { first = k }
+            last = k
+        }
+    }
+    if first < last { b.turn_matras(first, last, true) }
+}
+
+// ---- Universal engine
+
+priv fn Plan.repha_masks(p: Plan, mut b: Buf) {
+    if p.masks[0] == 0 { return }
+    let i: u64 = 0
+    while i < b.g.len() {
+        let e = b.syllable_end(i)
+        let n: u64 = if b.g[i].cat == U_R { 1 } else { std.num.min(3, e - i) }
+        for k in i..i + n { b.g[k].mask = b.g[k].mask | p.masks[0] }
+        i = e
+    }
+}
+
+/// Forms by the place in a word, for scripts without joining letters.
+priv fn Plan.word_masks(p: Plan, mut b: Buf) {
+    if p.arabic.len() > 0 { return }
+    let masks: Vec<u32> = []
+    let all: u32 = 0
+    for t in "isol init medi fina".split(" ") {
+        let m = p.one_of(t)
+        if m == MASK_GLOBAL { m = 0 }
+        masks.push(m)
+        all = all | m
+    }
+    if all == 0 { return }
+    // 0 alone, 1 first, 2 middle, 3 last, 4 none.
+    let form: u64 = 4
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.g.len() {
+        let e = b.syllable_end(i)
+        let kind = b.g[i].syllable & 15
+        let k = i
+        if b.g[k].cat == U_R || b.g[k].cat == U_CS { k += 1 }
+        if (k < e && b.g[k].cat == U_GB) || kind == 5 || kind == 6 || kind == 8 { form = 4 }
+        else {
+            let joins = form == 3 || form == 0
+            if joins {
+                form = if form == 3 { 2 } else { 1 }
+                for j in from..i { b.g[j].mask = b.g[j].mask & ~all | masks[form] }
+            }
+            form = if joins { 3 } else { 0 }
+            for j in i..e { b.g[j].mask = b.g[j].mask & ~all | masks[form] }
+        }
+        from = i
+        for j in i..e { if b.g[j].cat == U_ZWNJ { form = 4 } }
+        i = e
+    }
+}
+
+priv fn G.is_use_halant(g: G) -> bool { (g.cat == U_H || g.cat == U_HVM || g.cat == U_IS) && !g.is_ligated() }
+
+priv fn is_use_post(c: u8) -> bool { (c >= 24 && c <= 30) || (c >= 33 && c <= 35) || c == U_VPRE || c == U_VMPRE || (c >= 37 && c <= 39) || (c >= 45 && c <= 47) }
+
+priv fn Buf.use_order(mut b: Buf, start: u64, end: u64) {
+    let kind = b.g[start].syllable & 15
+    if kind == 3 || kind == 4 || kind == 6 || kind == 8 { return }
+    if b.g[start].cat == U_R && end > start + 1 {
+        for i in start + 1..end {
+            let post = is_use_post(b.g[i].cat) || b.g[i].is_use_halant()
+            if post || i == end - 1 {
+                let to = if post { i - 1 } else { i }
+                b.merge(start, to + 1)
+                b.move_glyph(start, to)
+                break
+            }
+        }
+    }
+    let to = start
+    for i in start..end {
+        let g = b.g[i]
+        if g.is_use_halant() { to = i + 1 }
+        else if (g.cat == U_VPRE || g.cat == U_VMPRE) && g.component() == 0 && to < i {
+            b.merge(to, i + 1)
+            b.move_glyph(i, to)
+        }
+    }
+}

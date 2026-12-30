@@ -277,7 +277,7 @@ priv fn PsWriter.stroke(mut w: PsWriter, p: Path, ctm: Matrix, line: LineStyle, 
 
 /// Fills a glyph, defining its outline the first time.
 priv fn PsWriter.glyph(mut w: PsWriter, font: u64, g: Glyph, p: Path) {
-    let key = (font << 40) | (g.char.gid.to_u64() << 16) | (g.char.code.to_u64() & 0xFFFF)
+    let key = (font << 48) | (g.char.gid.to_u64() << 16) | (g.char.code.to_u64() & 0xFFFF)
     if w.glyphs.insert(key) {
         // In thousandths of the em, where four decimals are plenty.
         w.out.push_str("/g$key {\n")

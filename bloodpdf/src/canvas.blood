@@ -178,55 +178,45 @@ pub fn Canvas.text_at(mut c: Canvas, mut f: OutFont, size: f64, m: Matrix, s: st
     c.font(n, size)
     if mode != 0 { c.op([mode.to_f64()], "Tr") }
     c.op(m.nums(), "Tm")
-    write_obj(mut c.out, .Arr(f.show(s)))
-    c.op([], " TJ")
+    c.shown(f.parts(code_points(s), f.base(), 0.0), size)
     if mode != 0 { c.op([], "0 Tr") }
     c.op([], "ET")
 }
 
-/// Breaks text into lines no wider than `width`. Line feeds start a new line; a word that is
+priv fn Canvas.shown(mut c: Canvas, parts: Vec<Part>, size: f64) {
+    for p in parts {
+        match p {
+            .Array(xs) => {
+                write_obj(mut c.out, .Arr(xs.clone()))
+                c.op([], " TJ")
+            }
+            .Rise(v) => c.op([v * size / 1000.0], "Ts")
+            .Open(s) => {
+                // What the glyphs say, for text extraction and screen readers.
+                let m = Dict.new()
+                m.set("ActualText", utf16_obj(s))
+                c.op([], "/Span")
+                write_obj(mut c.out, .Dict(m))
+                c.op([], " BDC")
+            }
+            .Close => c.op([], "EMC")
+        }
+    }
+}
+
+/// Text as a UTF-16 string object.
+priv fn utf16_obj(s: str) -> Obj {
+    let u: Vec<u8> = [0xFE, 0xFF]
+    push_utf16(mut u, s)
+    .Str(u)
+}
+
+/// Breaks text into lines no wider than `width`. Line feeds start a new line. Lines break at spaces and,
+/// in Chinese, Japanese and the like, between characters where the script allows it; a word that is
 /// too long by itself is broken between characters.
 pub fn wrap_text(f: OutFont, size: f64, width: f64, s: str) -> Vec<str> {
     let out: Vec<str> = []
-    let gap = f.width(" ", size)
-    for para in s.split("\n") {
-        let line: str = ""
-        let used: f64 = 0.0
-        let first = true
-        for word in para.split(" ") {
-            let w = f.width(word, size)
-            if !first && used + gap + w <= width {
-                line.push(" ")
-                line.push(word)
-                used += gap + w
-                continue
-            }
-            if !first {
-                out.push(line.clone())
-                line = ""
-                used = 0.0
-            }
-            first = false
-            if w <= width {
-                line.push(word)
-                used = w
-                continue
-            }
-            for ch in word.chars() {
-                let one: str = ""
-                push_cp(mut one, ch)
-                let cw = f.width(one, size)
-                if used + cw > width && line != "" {
-                    out.push(line.clone())
-                    line = ""
-                    used = 0.0
-                }
-                line.push(one)
-                used += cw
-            }
-        }
-        out.push(line)
-    }
+    for para in s.split("\n") { for l in f.wrap(size, width, para) { out.push(l.text.clone()) } }
     out
 }
 
@@ -235,60 +225,54 @@ pub fn wrap_text(f: OutFont, size: f64, width: f64, s: str) -> Vec<str> {
 pub fn Canvas.text_box(mut c: Canvas, mut f: OutFont, size: f64, r: Rect, s: str, align: Align, leading: f64) -> str {
     let y = r.y1 - f.ascent * size / 1000.0
     let rest: str = ""
-    let lines: Vec<str> = []
-    // The last line of a paragraph is not justified.
-    let ends: Vec<bool> = []
+    let lines: Vec<WrappedLine> = []
+    // Text far below the box isn't laid out, so that a long text can fill page after page.
+    let fit = if leading > 0.0 { (fmax(r.height(), 0.0) / (size * leading)).to_u64() + 2 } else { 0xFFFFFFFFu64 }
+    let at: u64 = 0
     for para in s.split("\n") {
-        let ls = wrap_text(f, size, r.width(), para)
-        for i in 0..ls.len() {
-            lines.push(ls[i].clone())
-            ends.push(i + 1 == ls.len())
-        }
+        if lines.len() > fit { break }
+        f.prepare(code_points(para), f.base())
+        for l in f.wrap(size, r.width(), para) { lines.push(l.clone()) }
+        at += para.len() + 1
     }
     for i in 0..lines.len() {
         if y + f.descent * size / 1000.0 < r.y0 - 0.001 {
-            if rest != "" { rest.push(if ends[i - 1] { "\n" } else { " " }) }
-            rest.push(lines[i])
+            if rest != "" { rest.push(if lines[i - 1].last { "\n" } else if lines[i - 1].spaced { " " } else { "" }) }
+            rest.push(lines[i].text)
             continue
         }
-        let line = lines[i].clone()
-        let w = f.width(line, size)
-        let words = line.split(" ")
-        match align {
-            .Left => c.text(mut f, size, r.x0, y, line)
-            .Center => c.text(mut f, size, r.x0 + (r.width() - w) / 2.0, y, line)
-            .Right => c.text(mut f, size, r.x1 - w, y, line)
+        let line = code_points(lines[i].text)
+        let base = lines[i].base
+        let w: f64 = 0.0
+        for p in f.lay(line, base) { w += p.advance * size / 1000.0 }
+        let gaps: u64 = 0
+        for v in line { if v == 32 { gaps += 1 } }
+        let extra: f64 = 0.0
+        let x = match align {
+            .Left => r.x0
+            .Center => r.x0 + (r.width() - w) / 2.0
+            .Right => r.x1 - w
+            // The last line of a paragraph isn't stretched, and stands where the next would begin.
             .Justify => {
-                if ends[i] || words.len() < 2 { c.text(mut f, size, r.x0, y, line) } else {
-                    c.spread(mut f, size, r.x0, y, line, (r.width() - w) / (words.len() - 1).to_f64())
-                }
+                if !lines[i].last && gaps > 0 {
+                    extra = (r.width() - w) / gaps.to_f64()
+                    r.x0
+                } else if base == 1 { r.x1 - w } else { r.x0 }
             }
         }
+        let n = c.use_resource("Font", f.id)
+        c.op([], "BT")
+        c.font(n, size)
+        c.op([x, y], "Td")
+        c.shown(f.parts(line, base, extra * 1000.0 / size), size)
+        c.op([], "ET")
         y -= size * leading
     }
-    rest
-}
-
-/// A line whose spaces are each `extra` wider. Word spacing (`Tw`) doesn't work for composite
-/// fonts, so this moves by hand inside `TJ`.
-priv fn Canvas.spread(mut c: Canvas, mut f: OutFont, size: f64, x: f64, y: f64, line: str, extra: f64) {
-    let parts: Vec<Obj> = []
-    let first = true
-    for w in line.split(" ") {
-        if !first {
-            for o in f.show(" ") { parts.push(o.clone()) }
-            parts.push(.Real(-extra * 1000.0 / size))
-        }
-        first = false
-        for o in f.show(w) { parts.push(o.clone()) }
+    if at < s.len() || (at == s.len() && at > 0 && lines.len() > fit) {
+        rest.push("\n")
+        rest.push(s[at..])
     }
-    let n = c.use_resource("Font", f.id)
-    c.op([], "BT")
-    c.font(n, size)
-    c.op([x, y], "Td")
-    write_obj(mut c.out, .Arr(parts))
-    c.op([], " TJ")
-    c.op([], "ET")
+    rest
 }
 
 /// Draws an image or form so that it fills the given box. An image is one unit square; use

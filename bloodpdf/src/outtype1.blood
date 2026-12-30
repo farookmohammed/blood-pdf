@@ -1,0 +1,261 @@
+/// Type 1 fonts for new text.
+namespace bloodpdf
+
+/// What a Type 1 font brings along. Its glyphs get codes as text uses them.
+struct Type1 {
+    /// The program without the segment headers of `.pfb` files, and the lengths of its three parts.
+    data: Vec<u8>
+    parts: (u64, u64, u64)
+    names: Vec<str>
+    bbox: Rect
+    italic: f64
+    fixed: bool
+    bold: bool
+    x_height: f64
+    /// `left << 32 | right` to 1/1000 em, and to the ligature of the two.
+    kern: Map<u64, f64>
+    ligatures: Map<u64, u32>
+}
+
+fn is_type1(d: [u8]) -> bool { d.len() > 16 && (d[0] == 128 && d[1] == 1 || d[0] == '%' && d[1] == '!') }
+
+/// Finds the last place of `what`.
+priv fn find_last(d: [u8], what: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    while true {
+        let k = find_bytes(d, at, what)
+        if k >= d.len() { return found }
+        found = .Some(k)
+        at = k + 1
+    }
+    found
+}
+
+/// Cuts a program into clear text, encrypted part in binary, and trailer.
+priv fn type1_parts(src: [u8]) -> (Vec<u8>, (u64, u64, u64)) fails { Error } {
+    let out: Vec<u8> = []
+    let d = strip_pfb(src)
+    let e = find_bytes(d, 0, "eexec")
+    if e >= d.len() { fail .Invalid("Type 1 font without eexec") }
+    let start = e + 5
+    if start < d.len() && d[start] == 13 && start + 1 < d.len() && d[start + 1] == 10 { start += 2 }
+    else if start < d.len() && is_space(d[start]) { start += 1 }
+    // The trailer is 512 zeros and `cleartomark`.
+    let end = d.len()
+    if find_last(d.view_of()[start..], "cleartomark") is .Some(k) {
+        end = start + k
+        let zeros: u64 = 0
+        while end > start && zeros < 512 && (d[end - 1] == '0' || is_space(d[end - 1])) {
+            end -= 1
+            if d[end] == '0' { zeros += 1 }
+        }
+    }
+    let hex = true
+    for i in start..std.num.min(start + 4, end) { if !is_hex(d[i]) && !is_space(d[i]) { hex = false } }
+    let bin: Vec<u8> = if hex { ascii_hex_decode(d.view_of()[start..end]) } else { d.view_of()[start..end].to_vec() }
+    out.push_bytes(d.view_of()[0..start])
+    out.push_bytes(bin)
+    let tail: Vec<u8> = if end < d.len() { d.view_of()[end..].to_vec() } else { [] }
+    if tail.len() == 0 {
+        for _ in 0..8 { tail.push_str("0000000000000000000000000000000000000000000000000000000000000000\n") }
+        tail.push_str("cleartomark\n")
+    }
+    out.push_bytes(tail)
+    (out, (start, bin.len(), tail.len()))
+}
+
+/// The value after a key in the clear part, such as `/FontName`.
+priv fn clear_value(d: [u8], key: str) -> Obj {
+    let at = find_bytes(d, 0, key)
+    if at >= d.len() { return .Null }
+    at += key.len()
+    if next_token(d, mut at) is .Value(v) { return v.clone() }
+    .Null
+}
+
+/// Embeds a Type 1 font: a `.pfb` or `.pfa` file, and the `.afm` file that goes with it for kerning and
+/// ligatures, or nothing. The font is embedded whole, and text can use up to 255 of its glyphs.
+pub fn Doc.embed_type1(mut d: Doc, font: [u8], afm: [u8]) -> OutFont fails { Error } {
+    let c = Cff.parse_type1(font)?
+    let (data, parts) = type1_parts(font)?
+    let clear: Vec<u8> = data.view_of()[0..parts.0].to_vec()
+    let given_name = clear_value(clear, "/FontName")
+    let base: str = "${given_name.name_str()}"
+    if base == "" { fail .Invalid("a Type 1 font without a name") }
+    if (clear_value(clear, "/FSType").as_int() ?? 0) & 15 == 2 { fail .Invalid("$base does not allow embedding") }
+    let names = GlyphNames.load()
+    let k = c.matrix.a * 1000.0
+    let codes: Map<u32, u32> = Map.new()
+    let widths: Vec<f64> = []
+    let by_name: Map<str, u32> = Map.new()
+    let caps: f64 = 0.0
+    let small: f64 = 0.0
+    let box = c.bbox
+    let seen: Option<Rect> = .None
+    for g in 0..c.names.len() {
+        let (path, w) = c.outline(g.to_u32())
+        widths.push(std.f64.round((w ?? 0.0) * k * 100.0) / 100.0)
+        by_name.insert(c.names[g].clone(), g.to_u32())
+        if path.bounds() is .Some(b) {
+            seen = .Some(match seen { .Some(o) => o.join(b), .None => b })
+            if c.names[g] == "H" { caps = b.y1 * k }
+            if c.names[g] == "x" { small = b.y1 * k }
+        }
+        if g == 0 { continue }
+        let cp = names.code_point(c.names[g])
+        if cp != 0 && !codes.contains(cp) { codes.insert(cp, g.to_u32()) }
+    }
+    if box.width() <= 0.0 { box = seen ?? box }
+    if codes.lookup(32) is .Some(g) { if !codes.contains(0xA0) { codes.insert(0xA0, g) } }
+    if codes.lookup(45) is .Some(g) { if !codes.contains(0xAD) { codes.insert(0xAD, g) } }
+    let t = Type1 {
+        data, parts, names: c.names.clone(), bbox: Rect.new(box.x0 * k, box.y0 * k, box.x1 * k, box.y1 * k), italic: clear_value(clear, "/ItalicAngle").as_f64() ?? 0.0
+        fixed: find_bytes(clear, 0, "/isFixedPitch true") < clear.len(), bold: base.contains("Bold") || base.contains("Black") || base.contains("Heavy")
+        x_height: small, kern: Map.new(), ligatures: Map.new()
+    }
+    let up = t.bbox.y1
+    let down = t.bbox.y0
+    for line in std.text.from_utf8_lossy(afm).replace("\r", "\n").split("\n") {
+        let w = line.replace(";", " ; ").split(" ")
+        let f: Vec<str> = []
+        for x in w { if x != "" { f.push(x.clone()) } }
+        if f.len() < 2 { continue }
+        let num = std.num.parse_f64(f[1]) ?? 0.0
+        match f[0] {
+            "Ascender" => { if num != 0.0 { up = num } }
+            "Descender" => { if num != 0.0 { down = num } }
+            "CapHeight" => { if num != 0.0 { caps = num } }
+            "KPX" => {
+                if f.len() >= 4 {
+                    if by_name.lookup(f[1]) is .Some(a) { if by_name.lookup(f[2]) is .Some(b) { t.kern.insert(a.to_u64() << 32 | b.to_u64(), std.num.parse_f64(f[3]) ?? 0.0) } }
+                }
+            }
+            "C" => {
+                let own: str = ""
+                for i in 0..f.len() {
+                    if f[i] == "N" && i + 1 < f.len() { own = f[i + 1].clone() }
+                    if f[i] == "L" && i + 2 < f.len() {
+                        if by_name.lookup(own) is .Some(a) { if by_name.lookup(f[i + 1]) is .Some(b) { if by_name.lookup(f[i + 2]) is .Some(l) { t.ligatures.insert(a.to_u64() << 32 | b.to_u64(), l) } } }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let f = simple_out_font(d.add(.Null), base, up, down, if caps > 0.0 { caps } else { up }, codes, widths)
+    f.type1 = .Some(t)
+    f
+}
+
+/// The feature's setting, or on.
+priv fn OutFont.wants(f: OutFont, tag: str) -> bool {
+    for x in f.features { if x.tag == tag { return x.value != 0 } }
+    true
+}
+
+fn OutFont.lay_type1(f: OutFont, t: Type1, text: [u32], levels: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let order = visual_order(levels)
+    let (liga, kern) = (f.wants("liga"), f.wants("kern"))
+    let i: u64 = 0
+    while i < order.len() {
+        let at = order[i]
+        let cp = text[at]
+        let g = f.code(cp) ?? f.fallback()
+        let n: u64 = 1
+        if liga && levels[at] % 2 == 0 {
+            while i + n < order.len() && order[i + n] == at + n {
+                let .Some(b) = f.code(text[at + n]) else { break }
+                let .Some(l) = t.ligatures.lookup(g.to_u64() << 32 | b.to_u64()) else { break }
+                g = l
+                n += 1
+            }
+        }
+        let last = out.len()
+        if kern && last > 0 {
+            let k = t.kern.lookup(out[last - 1].glyphs[0].gid.to_u64() << 32 | g.to_u64()) ?? 0.0
+            out[last - 1].glyphs[0].xa += k
+            out[last - 1].advance += k
+        }
+        let w = f.code_width(g)
+        out.push(Piece { glyphs: [Put { gid: g, cp, xa: w, xo: 0.0, yo: 0.0 }], from: at, to: at + n, text: joined_points(text[at..at + n]), advance: w, rtl: levels[at] % 2 == 1 })
+        i += n
+    }
+    out
+}
+
+/// The code that shows a glyph of a Type 1 font. Once all are taken, others show as the one for `?`.
+fn OutFont.type1_code(mut f: OutFont, g: u32, text: str) -> Option<u32> {
+    if f.type1 is .None { return .None }
+    let other = f.fallback()
+    if f.given.lookup(g) is .Some(c) { return .Some(c) }
+    // Plain characters keep their usual codes; the rest take what is free, from the top.
+    let want: u32 = 0
+    if text.len() == 1 { want = std.bytes.of_str(text)[0].to_u32() }
+    if want < 32 || want > 126 || f.taken.contains(want) {
+        want = 255
+        while want > 0 && (f.taken.contains(want) || (want >= 32 && want <= 126 && f.taken.len() < 160)) { want -= 1 }
+    }
+    if want > 0 {
+        f.given.insert(g, want)
+        f.taken.insert(want, (g, text.clone()))
+        return .Some(want)
+    }
+    for c in text.chars() {
+        let v: u32 = c
+        let _ = f.missing.insert(v)
+    }
+    if g == other { return .Some(0) }
+    f.type1_code(other, "?")
+}
+
+fn Doc.type1_dict(mut d: Doc, f: OutFont, t: Type1) -> Dict {
+    let prog = Dict.new()
+    prog.set("Length1", .Int(t.parts.0.to_i64()))
+    prog.set("Length2", .Int(t.parts.1.to_i64()))
+    prog.set("Length3", .Int(t.parts.2.to_i64()))
+    let prog_id = d.add(.Stream(Stream { dict: prog, data: t.data.clone() }))
+    let fd = Dict.typed("FontDescriptor")
+    fd.set("FontName", name(f.name))
+    fd.set("Flags", .Int(4 + (if t.fixed { 1 } else { 0 }) + (if t.italic != 0.0 { 64 } else { 0 })))
+    fd.set("FontBBox", reals([t.bbox.x0, t.bbox.y0, t.bbox.x1, t.bbox.y1]))
+    fd.set("ItalicAngle", .Real(t.italic))
+    fd.set("Ascent", .Real(f.ascent))
+    fd.set("Descent", .Real(f.descent))
+    fd.set("CapHeight", .Real(f.cap_height))
+    fd.set("XHeight", .Real(t.x_height))
+    fd.set("StemV", .Int(if t.bold { 140 } else { 80 }))
+    fd.set("FontFile", prog_id.obj())
+    let fd_id = d.add(.Dict(move fd))
+    let codes: Vec<u32> = f.taken.keys().clone()
+    codes.sort()
+    let m = Dict.typed("Font")
+    m.set("Subtype", name("Type1"))
+    m.set("BaseFont", name(f.name))
+    m.set("FontDescriptor", fd_id.obj())
+    let diffs: Vec<Obj> = []
+    let widths: Vec<Obj> = []
+    let texts: Vec<(u32, str)> = []
+    let first = if codes.len() > 0 { codes[0] } else { 32 }
+    let next: u32 = 0xFFFF
+    for c in codes {
+        let (g, s) = (f.taken.lookup(c) ?? (0, "")).clone()
+        if c != next { diffs.push(.Int(c.to_i64())) }
+        diffs.push(name(t.names[g.to_u64()]))
+        while first + widths.len().to_u32() < c { widths.push(.Int(0)) }
+        widths.push(.Real(f.code_width(g)))
+        next = c + 1
+        if g != 0 { texts.push((c, s)) }
+    }
+    if codes.len() == 0 { widths.push(.Int(0)) }
+    m.set("FirstChar", .Int(first.to_i64()))
+    m.set("LastChar", .Int(first.to_i64() + widths.len().to_i64() - 1))
+    m.set("Widths", .Arr(widths))
+    let enc = Dict.typed("Encoding")
+    enc.set("Differences", .Arr(diffs))
+    m.set("Encoding", .Dict(enc))
+    let uni = d.add(.Stream(Stream { dict: Dict.new(), data: unicode_map(texts, 1) }))
+    m.set("ToUnicode", uni.obj())
+    m
+}

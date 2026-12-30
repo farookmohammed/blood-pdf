@@ -1,0 +1,431 @@
+/// Text in an XFA form: fonts, plain and rich text, and breaking it into lines.
+namespace bloodpdf.xfa
+
+/// How a piece of text looks.
+pub struct Look { pub face: str, pub bold: bool, pub slant: bool, pub size: f64, pub color: [f64; 3], pub under: bool, pub strike: bool, pub shift: f64 }
+
+pub struct Run { pub text: str, pub look: Look }
+
+pub struct Para {
+    pub runs: Vec<Run>
+    pub align: str
+    pub above: f64
+    pub below: f64
+    pub indent: f64
+    pub left: f64
+    pub right: f64
+    /// The distance of lines, or 0 for what the font asks.
+    pub step: f64
+}
+
+/// A word or more of one look, `x` from the left of the block.
+pub struct Bit { pub x: f64, pub w: f64, pub text: str, pub look: Look }
+
+/// `y` is the top of the line and `base` its baseline, both from the top of the block.
+pub struct Line { pub y: f64, pub h: f64, pub base: f64, pub bits: Vec<Bit> }
+
+pub struct Block { pub lines: Vec<Line>, pub w: f64, pub h: f64 }
+
+/// The fonts text is measured and drawn with, made in `doc` when first used.
+pub struct Faces {
+    pub doc: bloodpdf.Doc
+    at: Map<str, u64>
+    pub fonts: Vec<bloodpdf.OutFont>
+    /// Font files the form's PDF carries, by name.
+    files: Map<str, Vec<u8>>
+}
+
+pub fn Faces.new() -> Faces { Faces { doc: bloodpdf.Doc.new(), at: Map.new(), fonts: [], files: Map.new() } }
+
+fn plain_font_name(s: str) -> str {
+    let n = std.text.lower(s)
+    if n.len() > 7 { if n[6..7] == "+" { n = n[7..].clone() } }
+    n.replace(" ", "").replace(",", "").replace("-", "").replace("psmt", "").replace("mt", "").replace("oblique", "italic").replace("regular", "")
+}
+
+/// Takes note of the fonts that a PDF carries for its form.
+pub fn Faces.learn(mut f: Faces, d: bloodpdf.Doc) {
+    let root = d.root() ?? return
+    let .Some(c) = d.dict_at(root) else { return }
+    let .Some(form) = d.get_dict(c, "AcroForm") else { return }
+    let .Some(dr) = d.get_dict(form, "DR") else { return }
+    let .Some(fonts) = d.get_dict(dr, "Font") else { return }
+    for k in fonts.key_list() {
+        let .Some(m) = d.get_dict(fonts, k) else { continue }
+        let x = m.to_owned()
+        if d.get_arr(m, "DescendantFonts") is .Some(l) { if l.len() > 0 { if d.resolve(l[0]) is .Dict(i) { x = i.clone() } } }
+        let .Some(fd) = d.get_dict(x, "FontDescriptor") else { continue }
+        for key in ["FontFile2", "FontFile3", "FontFile"] {
+            if d.get(fd, key) is .Stream(s) {
+                let r = try d.decode(s)
+                if r is .Ok(b) { let _ = f.files.insert(plain_font_name(d.get_name(m, "BaseFont")), b.to_vec()) }
+                break
+            }
+        }
+    }
+}
+
+/// The standard font nearest to a name.
+fn near_font(face: str, bold: bool, slant: bool) -> str {
+    let n = std.text.lower(face)
+    let has = |w: str| -> bool { n.contains(w) }
+    if n is "symbol" { return "Symbol" }
+    if n.contains("dingbat") || n == "wingdings" { return "ZapfDingbats" }
+    let _ = has("")
+    let kind: u8 = 0
+    for w in ["times", "georgia", "garamond", "minion", "serif", "palatino", "cambria", "bookman", "century", "roman"] { if n.contains(w) && !n.contains("sans") { kind = 1 } }
+    for w in ["courier", "mono", "consol", "typewriter", "letter gothic", "ocr"] { if n.contains(w) { kind = 2 } }
+    match kind {
+        1 => if bold && slant { "Times-BoldItalic" } else if bold { "Times-Bold" } else if slant { "Times-Italic" } else { "Times-Roman" }
+        2 => if bold && slant { "Courier-BoldOblique" } else if bold { "Courier-Bold" } else if slant { "Courier-Oblique" } else { "Courier" }
+        _ => if bold && slant { "Helvetica-BoldOblique" } else if bold { "Helvetica-Bold" } else if slant { "Helvetica-Oblique" } else { "Helvetica" }
+    }
+}
+
+fn Faces.standard(mut f: Faces, n: str) -> u64 {
+    if f.at.get_view(n) is .Some(i) { return i.to_owned() }
+    let i = f.fonts.len()
+    let r = try f.doc.standard_font(n)
+    if r is .Ok(x) { f.fonts.push(x) } else { return 0 }
+    let _ = f.at.insert(n.clone(), i)
+    i
+}
+
+/// The font for a text: one that the file carries if it has all the letters.
+pub fn Faces.pick(mut f: Faces, l: Look, text: str) -> u64 {
+    if f.files.len() > 0 {
+        let key = plain_font_name("${l.face}${if l.bold { "bold" } else { "" }}${if l.slant { "italic" } else { "" }}")
+        let own = "file:$key"
+        let i: Option<u64> = .None
+        if f.at.get_view(own) is .Some(x) { i = .Some(x.to_owned()) } else if f.files.get(key) is .Ok(b) {
+            let r = try f.doc.embed_font(b)
+            if r is .Ok(x) {
+                i = .Some(f.fonts.len())
+                f.fonts.push(x)
+                let _ = f.at.insert(own, f.fonts.len() - 1)
+            } else { let _ = try f.files.remove(key) }
+        }
+        if i is .Some(k) { if f.fonts[k].covers(text) { return k } }
+    }
+    f.standard(near_font(l.face, l.bold, l.slant))
+}
+
+pub fn Faces.width(mut f: Faces, l: Look, s: str) -> f64 {
+    if s == "" { return 0.0 }
+    let i = f.pick(l, s)
+    f.fonts[i].width(s, l.size)
+}
+
+/// Writes the fonts that were embedded.
+pub fn Faces.finish(mut f: Faces) {
+    for x in f.fonts { let _ = try f.doc.finish_font(x) }
+}
+
+/// Pieces to break lines at: words with the blanks after them.
+fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let one: str = ""
+    let blank = false
+    for c in s.chars() {
+        let v: u32 = c
+        let sp = v == 32 || v == 9 || v == 0x3000
+        let alone = (v >= 0x2E80 && v < 0xA4D0) || (v >= 0xAC00 && v < 0xD7B0) || (v >= 0xF900 && v < 0xFB00) || (v >= 0xFF01 && v < 0xFFE0)
+        if (blank && !sp) || (alone && one != "") {
+            out.push(one)
+            one = ""
+        }
+        if v == 9 { one.push("    ") } else { one.push_char(c) }
+        blank = sp || v == 45 && one.len() > 1 || alone
+    }
+    if one != "" { out.push(one) }
+    out
+}
+
+/// Breaks paragraphs into lines. Without `wrap` only their own breaks count; `width` is still what
+/// text is aligned in when it's more than 0.
+pub fn Faces.block(mut f: Faces, paras: [Para], width: f64, wrap: bool) -> Block {
+    let b = Block { lines: [], w: 0.0, h: 0.0 }
+    // Aligned once the width is known.
+    let ends: Vec<(u64, bool)> = []
+    for i in 0..paras.len() {
+        let p = paras[i]
+        if b.lines.len() > 100_000 { break }
+        if i > 0 { b.h += p.above }
+        let room = if width > 0.0 { width - p.left - p.right } else { 0.0 }
+        let line: Vec<Bit> = []
+        let x = p.indent
+        let usual = if p.runs.len() > 0 { p.runs[0].look.clone() } else { Look { face: "Helvetica", bold: false, slant: false, size: 10.0, color: [0.0, 0.0, 0.0], under: false, strike: false, shift: 0.0 } }
+        for r in p.runs {
+            let parts: Vec<str> = []
+            for q in r.text.split("\n") { parts.push(q.clone()) }
+            for k in 0..parts.len() {
+                if k > 0 {
+                    b.end_line(line, usual, p, mut f)
+                    ends.push((i, true))
+                    line = []
+                    x = 0.0
+                }
+                for w in words_of(parts[k]) {
+                    let full = f.width(r.look, w)
+                    let bare = w.trim_end()
+                    let need = if bare == w { full } else { f.width(r.look, bare) }
+                    if wrap && room > 0.0 && x + need > room + 0.01 && line.len() > 0 && bare != "" {
+                        b.end_line(line, usual, p, mut f)
+                        ends.push((i, false))
+                        line = []
+                        x = 0.0
+                    }
+                    if wrap && room > 0.0 && need > room + 0.01 {
+                        // Too long for any line.
+                        let part: str = ""
+                        for c in w.chars() {
+                            let more = part.clone()
+                            more.push_char(c)
+                            if part != "" && x + f.width(r.look, more) > room {
+                                line.push(Bit { x, w: f.width(r.look, part), text: part, look: r.look.clone() })
+                                b.end_line(line, usual, p, mut f)
+                                ends.push((i, false))
+                                line = []
+                                x = 0.0
+                                part = ""
+                            }
+                            part.push_char(c)
+                        }
+                        full = f.width(r.look, part)
+                        line.push(Bit { x, w: full, text: part, look: r.look.clone() })
+                        x += full
+                        continue
+                    }
+                    line.push(Bit { x, w: full, text: w, look: r.look.clone() })
+                    x += full
+                }
+            }
+        }
+        b.end_line(line, usual, p, mut f)
+        ends.push((i, true))
+        b.h += p.below
+    }
+    for l in b.lines { b.w = std.num.max(b.w, line_end(l)) }
+    let across = if width > 0.0 { width } else { b.w }
+    for n in 0..b.lines.len() {
+        let p = paras[ends[n].0]
+        let free = across - p.left - p.right - line_end(b.lines[n])
+        let shift = p.left + match p.align { "center" => free / 2.0, "right" | "radix" => free, _ => 0.0 }
+        let gaps = b.lines[n].bits.len()
+        let each = if (p.align == "justify" && !ends[n].1 || p.align == "justifyAll") && gaps > 1 && free > 0.0 { free / (gaps - 1).to_f64() } else { 0.0 }
+        for i in 0..gaps { b.lines[n].bits[i].x += shift + each * i.to_f64() }
+        b.w = std.num.max(b.w, line_end(b.lines[n]) + p.right)
+    }
+    b
+}
+
+/// Where the last letter that isn't blank ends, near enough.
+fn line_end(l: Line) -> f64 { if l.bits.len() == 0 { 0.0 } else { l.bits[l.bits.len() - 1].x + l.bits[l.bits.len() - 1].w } }
+
+fn Block.end_line(mut b: Block, bits: Vec<Bit>, usual: Look, p: Para, mut f: Faces) {
+    let kept: Vec<Bit> = bits.clone()
+    if kept.len() > 0 {
+        let k = kept.len() - 1
+        let s = kept[k].text.trim_end()
+        if s != kept[k].text {
+            kept[k].w = f.width(kept[k].look, s)
+            kept[k].text = s
+        }
+    }
+    let size: f64 = 0.0
+    for x in kept { size = std.num.max(size, x.look.size) }
+    if kept.len() == 0 { size = usual.size }
+    let h = if p.step > 0.0 { p.step } else { size * 1.2 }
+    // Neighbours of one look are drawn as one, unless they are to be spread out.
+    let joined: Vec<Bit> = []
+    for x in kept {
+        if joined.len() > 0 && !p.align.starts_with("justify") {
+            let k = joined.len() - 1
+            if same_look(joined[k].look, x.look) {
+                joined[k].text.push(x.text)
+                joined[k].w += x.w
+                continue
+            }
+        }
+        joined.push(x.clone())
+    }
+    b.lines.push(Line { y: b.h, h, base: b.h + (h - size * 1.2) / 2.0 + size * 0.95, bits: joined })
+    b.h += h
+}
+
+fn same_look(a: Look, b: Look) -> bool {
+    a.face == b.face && a.bold == b.bold && a.slant == b.slant && a.size == b.size && a.color == b.color && a.under == b.under && a.strike == b.strike && a.shift == b.shift
+}
+
+// From the form's elements.
+
+pub fn rgb_of(s: str) -> [f64; 3] {
+    let v = plain_color(s)
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let i: u64 = 0
+    for p in v.split(",") {
+        let b: [u8] = p
+        if i < 3 { out[i] = number_at(b, 0).0 / 255.0 }
+        i += 1
+    }
+    out
+}
+
+/// The look a `font` element gives; without one, 10 point Courier as the schema has it is replaced by a sans face.
+pub fn Dom.look_of(d: Dom, font: u32) -> Look {
+    let l = Look { face: "Helvetica", bold: false, slant: false, size: 10.0, color: [0.0, 0.0, 0.0], under: false, strike: false, shift: 0.0 }
+    if font == NIL { return l }
+    l.face = d.own_attr(font, "typeface") ?? "Helvetica"
+    l.bold = d.attr(font, "weight") == "bold"
+    l.slant = d.attr(font, "posture") == "italic"
+    let s = d.size(font, "size")
+    if s >= 0.1 { l.size = s }
+    l.under = !(d.attr(font, "underline") is "0" | "")
+    l.strike = !(d.attr(font, "lineThrough") is "0" | "")
+    l.shift = -d.size(font, "baselineShift")
+    if d.path(font, "fill/color") is .Some(c) { l.color = rgb_of(d.attr(c, "value")) }
+    l
+}
+
+fn Dom.para_of(d: Dom, para: u32) -> Para {
+    let p = Para { runs: [], align: "left", above: 0.0, below: 0.0, indent: 0.0, left: 0.0, right: 0.0, step: 0.0 }
+    if para == NIL { return p }
+    p.align = d.attr(para, "hAlign")
+    p.above = d.size(para, "spaceAbove")
+    p.below = d.size(para, "spaceBelow")
+    p.indent = d.size(para, "textIndent")
+    p.left = d.size(para, "marginLeft")
+    p.right = d.size(para, "marginRight")
+    p.step = d.size(para, "lineHeight")
+    p
+}
+
+/// Plain text in the look of an element.
+pub fn Dom.plain_paras(d: Dom, s: str, font: u32, para: u32) -> Vec<Para> {
+    let out: Vec<Para> = []
+    let look = d.look_of(font)
+    for l in s.replace("\r\n", "\n").replace("\r", "\n").replace("\u{2029}", "\n").split("\n") {
+        let p = d.para_of(para)
+        p.runs.push(Run { text: l.clone(), look: look.clone() })
+        out.push(p)
+    }
+    out
+}
+
+/// What a `value` holds, as paragraphs.
+pub fn Dom.value_paras(d: Dom, value: u32, font: u32, para: u32) -> Vec<Para> {
+    if value == NIL { return [] }
+    let k = d.kids(value)
+    if k.len() == 0 { return [] }
+    if d.is(k[0], "exData") { for c in d.kids(k[0]) { if d.nodes[c.to_u64()].rich.clone() is .Some(m) {
+        let r = Rich { out: [], usual: d.para_of(para), open: false }
+        r.walk(m, d.look_of(font), 0)
+        if r.out.len() > 0 { return r.out }
+    } } }
+    d.plain_paras(d.content(k[0]) ?? "", font, para)
+}
+
+struct Rich { out: Vec<Para>, usual: Para, open: bool }
+
+fn Rich.add(mut r: Rich, s: str, l: Look) {
+    if !r.open || r.out.len() == 0 {
+        r.out.push(r.usual.clone())
+        r.open = true
+    }
+    let i = r.out.len() - 1
+    r.out[i].runs.push(Run { text: s.clone(), look: l.clone() })
+}
+
+fn styles(m: Markup) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in (m.attr("style") ?? "").split(";") {
+        let c = std.text.find(p, ":") ?? continue
+        out.push((std.text.lower(trimmed(p[..c])), trimmed(p[c + 1..])))
+    }
+    out
+}
+
+fn css_color(s: str, other: [f64; 3]) -> [f64; 3] {
+    let b: [u8] = s
+    if b.len() == 7 && b[0] == 35 {
+        let out: [f64; 3] = [0.0, 0.0, 0.0]
+        for i in 0..3 { out[i] = hex_of(s[1 + 2 * i..3 + 2 * i], 16).to_f64() / 255.0 }
+        return out
+    }
+    if s.starts_with("rgb(") { return rgb_of(s) }
+    match std.text.lower(s) {
+        "black" => [0.0, 0.0, 0.0]
+        "white" => [1.0, 1.0, 1.0]
+        "red" => [1.0, 0.0, 0.0]
+        "green" => [0.0, 0.5, 0.0]
+        "blue" => [0.0, 0.0, 1.0]
+        "gray" | "grey" => [0.5, 0.5, 0.5]
+        _ => other
+    }
+}
+
+fn Rich.walk(mut r: Rich, m: Markup, l: Look, depth: u64) {
+    if depth > 60 { return }
+    if m.name == "" {
+        // Line breaks in the file are blanks.
+        let s: str = ""
+        let was = false
+        for c in m.text.chars() {
+            let v: u32 = c
+            let sp = v == 32 || v == 10 || v == 13 || v == 9
+            if sp { if !was { s.push(" ") } } else { s.push_char(c) }
+            was = sp
+        }
+        if s == "" || (s == " " && !r.open) { return }
+        r.add(s, l)
+        return
+    }
+    let tag = std.text.lower(local_name(m.name))
+    let k = l.clone()
+    let p = r.usual.clone()
+    let block = tag is "p" | "div" | "li" | "h1" | "h2" | "h3" | "body" | "ul" | "ol"
+    match tag {
+        "b" | "strong" => k.bold = true
+        "i" | "em" => k.slant = true
+        "br" => {
+            r.add("\n", l)
+            return
+        }
+        "script" | "style" | "head" | "title" => return
+        _ => {}
+    }
+    for s in styles(m) {
+        let v = std.text.lower(s.1)
+        match s.0 {
+            "font-family" => k.face = trimmed(s.1.replace("'", "").replace("\"", "")).split(",").to_vec()[0].clone()
+            "font-size" => { if measure(s.1, "pt") > 0.1 { k.size = measure(s.1, "pt") } }
+            "font-weight" => k.bold = v == "bold" || v is "600" | "700" | "800" | "900"
+            "font-style" => k.slant = v is "italic" | "oblique"
+            "text-decoration" => {
+                k.under = v.contains("underline")
+                k.strike = v.contains("line-through")
+            }
+            "color" => k.color = css_color(s.1, k.color)
+            "text-align" => p.align = v
+            "margin-top" => p.above = measure(s.1, "pt")
+            "margin-bottom" => p.below = measure(s.1, "pt")
+            "margin-left" => p.left = measure(s.1, "pt")
+            "margin-right" => p.right = measure(s.1, "pt")
+            "text-indent" => p.indent = measure(s.1, "pt")
+            "line-height" => p.step = measure(s.1, "pt")
+            "vertical-align" => { if v != "baseline" { k.shift = if v == "super" { k.size / 3.0 } else if v == "sub" { -k.size / 6.0 } else { measure(s.1, "pt") } } }
+            _ => {}
+        }
+    }
+    if !block {
+        for c in m.kids { r.walk(c, k, depth + 1) }
+        return
+    }
+    let old = std.mem.replace(mut r.usual, p)
+    r.open = false
+    let n = r.out.len()
+    for c in m.kids { r.walk(c, k, depth + 1) }
+    if r.out.len() == n && tag == "p" { r.add("", k) }
+    r.usual = old
+    r.open = false
+}
