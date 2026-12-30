@@ -35,8 +35,30 @@ for n in 1 2; do
   [ "$(head -c 4 "page-$n.png" | tail -c 3)" = PNG ] || die "page-$n.png is not a PNG"
 done
 
+"$bpdf" encrypt form.pdf sealed.pdf user owner aes256 mac=yes
+"$bpdf" info sealed.pdf pass=user > sealed.txt
+has sealed.txt "integrity code right"
+echo >> sealed.pdf
+if "$bpdf" info sealed.pdf pass=user > /dev/null 2>&1; then die "a changed file opened in spite of its integrity code"; fi
+
+if command -v openssl > /dev/null; then
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 30 -subj "/CN=Smoke test" 2> /dev/null
+  openssl pkcs12 -export -inkey key.pem -in cert.pem -out key.p12 -passout pass:secret
+  "$bpdf" sign form.pdf signed.pdf key.p12 keypass=secret
+  "$bpdf" signatures signed.pdf roots=cert.pem > signatures.txt
+  has signatures.txt "  trusted yes"
+fi
+
+"$bpdf" print form.pdf sheet.pdf nup=2x1 paper=a4
+"$bpdf" info sheet.pdf > sheet.txt
+has sheet.txt "pages 1"
+"$bpdf" print form.pdf sheet.ps booklet
+has sheet.ps "%%Pages: 2"
+"$bpdf" print form.pdf sheet.pwg dpi=72 gray
+[ "$(head -c 13 sheet.pwg)" = RaS2PwgRaster ] || die "sheet.pwg is not printer raster"
+
 if command -v qpdf > /dev/null; then
-  for f in form filled merged; do qpdf --check "$f.pdf"; done
+  for f in form filled merged sheet; do qpdf --check "$f.pdf"; done
   qpdf --password=user --check locked.pdf
 fi
 echo "smoke: ok"

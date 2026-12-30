@@ -83,10 +83,14 @@ struct Pdfa {
     seen: Set<str>
     counts: Map<str, u64>
     place: str
+    /// For the conversion: the font being checked, and the rules each font breaks, as `font rule`.
+    font: Option<u64> = .None
+    faults: Set<str>
+    limit: u64 = PDFA_PER_RULE
 }
 
-priv fn Pdfa.new(level: PdfaLevel) -> Pdfa {
-    Pdfa { level, part: level.part(), out: [], seen: Set.new(), counts: Map.new(), place: "" }
+fn Pdfa.new(level: PdfaLevel) -> Pdfa {
+    Pdfa { level, part: level.part(), out: [], seen: Set.new(), counts: Map.new(), place: "", faults: Set.new() }
 }
 
 /// Reports a broken rule. `r1`, `r2` and `r4` are its numbers in part 1, parts 2 and 3, and
@@ -94,8 +98,9 @@ priv fn Pdfa.new(level: PdfaLevel) -> Pdfa {
 fn Pdfa.bad(mut v: Pdfa, r1: str, r2: str, r4: str, message: str) {
     let rule: view str = if v.part == 1 { r1 } else if v.part == 4 { r4 } else { r2 }
     if rule == "" { return }
+    if v.font is .Some(f) { let _ = v.faults.insert("$f ${if r2 != "" { r2 } else { rule.to_owned() }}") }
     let n = v.counts.lookup(rule) ?? 0
-    if n >= PDFA_PER_RULE { return }
+    if n >= v.limit { return }
     if !v.seen.insert("$rule|${v.place}|$message") { return }
     v.counts.insert(rule.to_owned(), n + 1)
     v.out.push(PdfaProblem { rule: rule.to_owned(), message: message.clone(), place: v.place.clone() })

@@ -1,0 +1,231 @@
+/// Arithmetic-coded JPEG (ITU-T T.81, annexes D, F.1.4 and G): the QM decoder and its contexts.
+namespace bloodpdf
+
+/// Table D.3 as `probability << 16 | next if more probable << 8 | swap << 7 | next if less probable`.
+/// The last entry never adapts: it is the fixed even chance.
+const QM_STATES: [u32; 114] = [
+    0x5a1d0181, 0x2586020e, 0x11140310, 0x080b0412, 0x03d80514, 0x01da0617, 0x00e50719, 0x006f081c, 0x0036091e, 0x001a0a21, 0x000d0b23, 0x00060c09,
+    0x00030d0a, 0x00010d0c, 0x5a7f0f8f, 0x3f251024, 0x2cf21126, 0x207c1227, 0x17b91328, 0x1182142a, 0x0cef152b, 0x09a1162d, 0x072f172e, 0x055c1830,
+    0x04061931, 0x03031a33, 0x02401b34, 0x01b11c36, 0x01441d38, 0x00f51e39, 0x00b71f3b, 0x008a203c, 0x0068213e, 0x004e223f, 0x003b2320, 0x002c0921,
+    0x5ae125a5, 0x484c2640, 0x3a0d2741, 0x2ef12843, 0x261f2944, 0x1f332a45, 0x19a82b46, 0x15182c48, 0x11772d49, 0x0e742e4a, 0x0bfb2f4b, 0x09f8304d,
+    0x0861314e, 0x0706324f, 0x05cd3330, 0x04de3432, 0x040f3532, 0x03633633, 0x02d43734, 0x025c3835, 0x01f83936, 0x01a43a37, 0x01603b38, 0x01253c39,
+    0x00f63d3a, 0x00cb3e3b, 0x00ab3f3d, 0x008f203d, 0x5b1241c1, 0x4d044250, 0x412c4351, 0x37d84452, 0x2fe84553, 0x293c4654, 0x23794756, 0x1edf4857,
+    0x1aa94957, 0x174e4a48, 0x14244b48, 0x119c4c4a, 0x0f6b4d4a, 0x0d514e4b, 0x0bb64f4d, 0x0a40304d, 0x583251d0, 0x4d1c5258, 0x438e5359, 0x3bdd545a,
+    0x34ee555b, 0x2eae565c, 0x299a575d, 0x25164756, 0x557059d8, 0x4ca95a5f, 0x44d95b60, 0x3e225c61, 0x38245d63, 0x32b45e63, 0x2e17565d, 0x56a860df,
+    0x4f466165, 0x47e56266, 0x41cf6367, 0x3c3d6468, 0x375e5d63, 0x52316669, 0x4c0f676a, 0x4639686b, 0x415e6367, 0x56276ae9, 0x50e76b6c, 0x4b85676d,
+    0x55976d6e, 0x504f6b6f, 0x5a106fee, 0x55226d70, 0x59eb6ff0, 0x5a1d7171
+]
+
+/// Conditioning set by a DAC marker: bounds of small DC differences, and the last low AC index.
+priv struct QmLimits { low: [u32; 4], high: [u32; 4], split: [u64; 4] }
+
+/// The decoder's registers and statistics. A statistic is `state | more probable symbol << 7`.
+priv struct Qm { at: u64, c: i64, a: i64, ct: i64, bad: bool, dc: Vec<Vec<u8>>, ac: Vec<Vec<u8>>, lim: QmLimits }
+
+priv fn new_qm(at: u64, lim: QmLimits) -> Qm {
+    let q = Qm { at, c: 0, a: 0, ct: -16, bad: false, dc: [], ac: [], lim: QmLimits { low: lim.low, high: lim.high, split: lim.split } }
+    for _ in 0..4 {
+        q.dc.push(Vec.filled(64, 0))
+        q.ac.push(Vec.filled(256, 0))
+    }
+    q
+}
+
+/// The next byte of the scan. At a marker the data is over, and zeros follow.
+priv fn Qm.byte(mut q: Qm, d: [u8]) -> i64 {
+    if q.at >= d.len() { return 0 }
+    let v = d[q.at]
+    if v != 0xFF {
+        q.at += 1
+        return v.to_i64()
+    }
+    let k = q.at + 1
+    while k < d.len() && d[k] == 0xFF { k += 1 }
+    if k < d.len() && d[k] == 0 {
+        q.at = k + 1
+        return 255
+    }
+    0
+}
+
+priv fn Qm.bit(mut q: Qm, d: [u8], mut st: Vec<u8>, i: u64) -> bool {
+    let (b, next) = q.step(d, st[i])
+    st[i] = next
+    b
+}
+
+/// A bit with even chances.
+priv fn Qm.even(mut q: Qm, d: [u8]) -> bool { q.step(d, 113).0 }
+
+/// Decodes a bit in state `s`; returns it with the state that follows.
+priv fn Qm.step(mut q: Qm, d: [u8], s: u8) -> (bool, u8) {
+    while q.a < 0x8000 {
+        q.ct -= 1
+        if q.ct < 0 {
+            q.c = (q.c << 8) | q.byte(d)
+            q.ct += 8
+            if q.ct < 0 {
+                q.ct += 1
+                if q.ct == 0 { q.a = 0x8000 }
+            }
+        }
+        q.a <<= 1
+    }
+    let next = s
+    let e = QM_STATES[(s & 127).to_u64()]
+    let qe = (e >> 16).to_i64()
+    let mps = s & 128
+    let if_mps = mps ^ ((e >> 8) & 127).to_u8()
+    let if_lps = mps ^ (e & 255).to_u8()
+    q.a -= qe
+    let top = q.a << q.ct
+    let other = false
+    if q.c >= top {
+        q.c -= top
+        if q.a < qe { next = if_mps } else {
+            next = if_lps
+            other = true
+        }
+        q.a = qe
+    } else if q.a < 0x8000 {
+        if q.a < qe {
+            next = if_lps
+            other = true
+        } else { next = if_mps }
+    }
+    ((mps != 0) != other, next)
+}
+
+/// The rest of a magnitude whose category is `m`: bits in context `i`.
+priv fn Qm.low_bits(mut q: Qm, d: [u8], mut st: Vec<u8>, i: u64, m: i32) -> i32 {
+    let v = m
+    let k = m >> 1
+    while k > 0 {
+        if q.bit(d, mut st, i) { v |= k }
+        k >>= 1
+    }
+    v + 1
+}
+
+priv fn qm_dc(d: [u8], mut q: Qm, mut c: Component) -> i32 {
+    let st = std.mem.take(mut q.dc[c.dc])
+    let i = c.ctx
+    if !q.bit(d, mut st, i) { c.ctx = 0 } else {
+        let neg = q.bit(d, mut st, i + 1)
+        i += if neg { 3 } else { 2 }
+        let m: i32 = 0
+        if q.bit(d, mut st, i) {
+            m = 1
+            i = 20
+            while q.bit(d, mut st, i) {
+                m <<= 1
+                if m == 0x8000 {
+                    q.bad = true
+                    break
+                }
+                i += 1
+            }
+        }
+        let side: u64 = if neg { 4 } else { 0 }
+        c.ctx = if m < (1i32 << q.lim.low[c.dc].to_i32()) >> 1 { 0 } else if m > (1i32 << q.lim.high[c.dc].to_i32()) >> 1 { 12 + side } else { 4 + side }
+        if !q.bad {
+            let v = q.low_bits(d, mut st, i + 14, m)
+            // Sixteen bits, as the coefficients of the format are.
+            c.pred = (((c.pred + (if neg { -v } else { v })) & 0xFFFF) ^ 0x8000) - 0x8000
+        }
+    }
+    q.dc[c.dc] = st
+    c.pred
+}
+
+/// Reads coefficients `ss` to `se` of the block at `at`.
+priv fn qm_ac(d: [u8], mut q: Qm, mut c: Component, at: u64, ss: u64, se: u64, one: i32) {
+    let t = c.ac - 4
+    let st = std.mem.take(mut q.ac[t])
+    let k = ss
+    while k <= se && !q.bad {
+        let i = 3 * (k - 1)
+        if q.bit(d, mut st, i) { break }
+        while !q.bit(d, mut st, i + 1) {
+            i += 3
+            k += 1
+            if k > se {
+                q.bad = true
+                break
+            }
+        }
+        if q.bad { break }
+        let neg = q.even(d)
+        i += 2
+        let m: i32 = 0
+        if q.bit(d, mut st, i) {
+            m = 1
+            if q.bit(d, mut st, i) {
+                m = 2
+                i = if k <= q.lim.split[t] { 189 } else { 217 }
+                while q.bit(d, mut st, i) {
+                    m <<= 1
+                    if m == 0x8000 {
+                        q.bad = true
+                        break
+                    }
+                    i += 1
+                }
+            }
+        }
+        if q.bad { break }
+        let v = q.low_bits(d, mut st, i + 14, m)
+        c.coef[at + ZIGZAG[k].to_u64()] = (if neg { -v } else { v }) * one
+        k += 1
+    }
+    q.ac[t] = st
+}
+
+/// One more bit for coefficients that are already partly known.
+priv fn qm_refine(d: [u8], mut q: Qm, mut c: Component, at: u64, ss: u64, se: u64, one: i32) {
+    let t = c.ac - 4
+    let st = std.mem.take(mut q.ac[t])
+    let known = se
+    while known > 0 && c.coef[at + ZIGZAG[known].to_u64()] == 0 { known -= 1 }
+    let k = ss
+    while k <= se && !q.bad {
+        let i = 3 * (k - 1)
+        if k > known { if q.bit(d, mut st, i) { break } }
+        while true {
+            let z = at + ZIGZAG[k].to_u64()
+            let v = c.coef[z]
+            if v != 0 {
+                if q.bit(d, mut st, i + 2) { c.coef[z] = if v < 0 { v - one } else { v + one } }
+                break
+            }
+            if q.bit(d, mut st, i + 1) {
+                c.coef[z] = if q.even(d) { -one } else { one }
+                break
+            }
+            i += 3
+            k += 1
+            if k > se {
+                q.bad = true
+                break
+            }
+        }
+        k += 1
+    }
+    q.ac[t] = st
+}
+
+/// Decodes the scan's part of one block. After damaged data the rest of the interval is left alone.
+fn qm_block(d: [u8], mut q: Qm, sc: Scan, mut c: Component, at: u64) {
+    if q.bad { return }
+    if !sc.progressive {
+        c.coef[at] = qm_dc(d, mut q, mut c)
+        qm_ac(d, mut q, mut c, at, 1, 63, 1)
+        return
+    }
+    let one: i32 = 1i32 << sc.al.to_i32()
+    if sc.ss == 0 {
+        if sc.ah == 0 { c.coef[at] = qm_dc(d, mut q, mut c) * one }
+        else if q.even(d) { c.coef[at] = c.coef[at] | one }
+    } else if sc.ah == 0 { qm_ac(d, mut q, mut c, at, sc.ss, sc.se, one) }
+    else { qm_refine(d, mut q, mut c, at, sc.ss, sc.se, one) }
+}

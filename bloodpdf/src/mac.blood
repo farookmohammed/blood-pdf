@@ -1,0 +1,278 @@
+/// Integrity codes (PDF MAC, ISO/TS 32004): proof that whoever wrote the file had its key.
+///
+/// Encryption hides a document but doesn't stop someone from swapping its unencrypted parts, or
+/// from putting encrypted pieces elsewhere. The code covers every byte of the file. It is a CMS
+/// AuthenticatedData token under a key that follows from the file key. It stands in the trailer
+/// or, in a signed file, among the unsigned attributes of the signature.
+namespace bloodpdf
+
+/// What an integrity code says about the file it was read from.
+@derive(Eq, Show)
+pub enum Integrity {
+    /// The file has no code and doesn't claim to.
+    None
+    /// The file is as it was written by someone with the password or key.
+    Valid
+    /// The code is wrong, or missing where the encryption says there has to be one.
+    Broken(str)
+    /// There is a code, but the key to check it wasn't given.
+    Unchecked
+}
+
+const OID_AUTH_DATA: str = "1.2.840.113549.1.9.16.1.2"
+const OID_MAC_INFO: str = "1.0.32004.1.0"
+const OID_MAC_KDF: str = "1.0.32004.1.1"
+const OID_MAC_DATA: str = "1.0.32004.1.2"
+const OID_PROTECT: str = "1.2.840.113549.1.9.52"
+const OID_HMAC256: str = "1.2.840.113549.2.9"
+const MAC_BIT: u32 = 4096
+const MAC_RANGE: str = "[0 1111111111 2222222222 4444444444]"
+
+/// The permission bits of a file that is no good without its integrity code.
+fn need_mac(p: i32) -> i32 { (p.to_u32() & ~MAC_BIT).to_i32() }
+
+/// Whether the permission bits ask for a code. Some writers leave all the reserved bits zero;
+/// only this one being zero is meant.
+priv fn asks_mac(p: u32) -> bool { p & MAC_BIT == 0 && p >> 13 == 0x7FFFF }
+
+/// The permission bits of a password-protected file that only someone with the key can have
+/// written, or `None` when they are damaged.
+priv fn Crypt.sealed_bits(c: Crypt) -> Option<u32> {
+    let .Some(.Str(s)) = c.dict.get("Perms") else { return .None }
+    if s.len() < 16 || c.key.len() != 32 { return .None }
+    let zero: [u8; 16] = [0; 16]
+    let b = aes_cbc_decrypt(c.key, zero, s.view_of()[0..16])
+    if b[9] != 'a' || b[10] != 'd' || b[11] != 'b' { return .None }
+    .Some(b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24)
+}
+
+/// The key that wraps the token's own key, and one to derive that from; empty when this
+/// encryption has no integrity code.
+fn Crypt.mac_key(c: Crypt) -> Vec<u8> {
+    let .Some(.Str(salt)) = c.dict.get("KDFSalt") else { return [] }
+    if c.key.len() == 0 { return [] }
+    let root = std.crypto.hkdf_sha256_extract(salt, c.key)
+    let out = std.crypto.hkdf_sha256_expand(root, "PDFMAC", 32) catch { _ => [] }
+    let more: Vec<u8> = std.crypto.hkdf_sha256_expand(root, "bloodpdf token key", 32) catch { _ => [] }
+    out.push_bytes(more)
+    out
+}
+
+/// The token for `data`, the bytes of the file around it, and for a signature's value when it
+/// goes into one. Its size only depends on whether there is a signature.
+fn mac_token(key: [u8], data: [u8], sig: Option<Vec<u8>>) -> Vec<u8> requires key.len == 64 {
+    let sha = der_oid(OID_SHA256)
+    let mac_alg = der_oid(OID_HMAC256)
+    let info: Vec<Vec<u8>> = [der(2, [0]), der(4, std.crypto.sha256(data))]
+    if sig is .Some(s) { info.push(der(0x80, std.crypto.sha256(s))) }
+    let content = der_join(0x30, info)
+    // A key of its own for each token, which nobody can work out without the file key.
+    let own = std.crypto.hmac_sha256(key[32..64], content).to_vec()
+    // In the order DER wants for a SET.
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(der_join(0x30, [der_oid(OID_TYPE), der(0x31, der_oid(OID_MAC_INFO))]))
+    attrs.push_bytes(der_join(0x30, [der_oid(OID_PROTECT), der(0x31, der_join(0x30, [der(0x30, sha), der(0xA2, mac_alg)]))]))
+    attrs.push_bytes(der_join(0x30, [der_oid(OID_DIGEST), der(0x31, der(4, std.crypto.sha256(content)))]))
+    let tag = std.crypto.hmac_sha256(own, der(0x31, attrs))
+    let who = der_join(0xA3, [der(2, [0]), der(0xA0, der_oid(OID_MAC_KDF)), der(0x30, der_oid(OID_WRAP256)), der(4, aes_wrap(key[0..32], own))])
+    let body = der_join(0x30, [
+        der(2, [0]), der(0x31, who), der(0x30, mac_alg), der(0xA1, sha), der_join(0x30, [der_oid(OID_MAC_INFO), der(0xA0, der(4, content))])
+        der(0xA2, attrs), der(4, tag)
+    ])
+    der_join(0x30, [der_oid(OID_AUTH_DATA), der(0xA0, body)])
+}
+
+priv fn mac_hash(o: str, d: [u8]) -> Vec<u8> fails { Error } {
+    match o {
+        "2.16.840.1.101.3.4.2.1" => std.crypto.sha256(d).to_vec()
+        "2.16.840.1.101.3.4.2.2" => std.crypto.sha384(d).to_vec()
+        "2.16.840.1.101.3.4.2.3" => std.crypto.sha512(d).to_vec()
+        "2.16.840.1.101.3.4.2.8" => std.crypto.sha3_256(d).to_vec()
+        "2.16.840.1.101.3.4.2.9" => std.crypto.sha3_384(d).to_vec()
+        "2.16.840.1.101.3.4.2.10" => std.crypto.sha3_512(d).to_vec()
+        "2.16.840.1.101.3.4.2.12" => std.crypto.shake256(d, 64)
+        x => fail .Invalid("the integrity code uses the hash $x")
+    }
+}
+
+priv fn need(ok: bool, what: str) fails { Error } { if !ok { fail .Invalid(what.clone()) } }
+
+priv fn only_oid(t: [u8], e: Der) -> str fails { Error } {
+    let k = der_kids(t, e)?
+    if k.len() == 0 { return "" }
+    oid(t, k[0])
+}
+
+/// Checks a token against the bytes it's for; fails with the reason when it doesn't fit.
+fn check_mac_token(t: [u8], key: [u8], data: [u8], sig: Option<Vec<u8>>) fails { Error } {
+    let top = der_kids(t, der_at(t, 0, t.len())?)?
+    need(top.len() == 2, "the integrity code is unfinished")?
+    need(oid(t, top[0]) == OID_AUTH_DATA, "the integrity code is not authenticated data")?
+    let p = der_kids(t, der_at(t, top[1].body.0, top[1].body.1)?)?
+    let shape: Vec<u8> = []
+    for x in p { shape.push(x.tag) }
+    // Version, recipients, algorithms, content, attributes and code; nothing may be left out
+    // of what the code covers.
+    need(shape == [2, 0x31, 0x30, 0xA1, 0x30, 0xA2, 4], "the integrity code is put together wrongly")?
+    let who = der_kids(t, p[1])?
+    need(who.len() == 1, "the integrity code has several keys")?
+    let r = der_kids(t, who[0])?
+    need(who[0].tag == 0xA3 && r.len() == 4, "the integrity code has a key of the wrong kind")?
+    need(r[0].tag == 2 && r[1].tag == 0xA0 && r[2].tag == 0x30 && r[3].tag == 4, "the integrity code has a key of the wrong kind")?
+    need(only_oid(t, r[1])? == OID_MAC_KDF && only_oid(t, r[2])? == OID_WRAP256, "the integrity code has a key of the wrong kind")?
+    need(only_oid(t, p[2])? == OID_HMAC256, "the integrity code uses an unknown algorithm")?
+    let .Some(own) = aes_unwrap(key[0..32], body_of(t, r[3])) else { fail .Invalid("the integrity code was made with another key") }
+    need(std.crypto.hmac_sha256_verify(own, der(0x31, body_of(t, p[5])), body_of(t, p[6])), "the integrity code is wrong")?
+    // From here on, the token is from someone with the key.
+    let hash = only_oid(t, p[3])?
+    let kind = ""
+    let digest: Vec<u8> = []
+    let guard = ""
+    let count: u64 = 0
+    for a in der_kids(t, p[5])? {
+        let kv = der_kids(t, a)?
+        if kv.len() != 2 { continue }
+        let v = der_kids(t, kv[1])?
+        if v.len() != 1 { continue }
+        count += 1
+        match oid(t, kv[0]) {
+            "1.2.840.113549.1.9.3" => kind = oid(t, v[0])
+            "1.2.840.113549.1.9.4" => digest = body_of(t, v[0]).to_vec()
+            "1.2.840.113549.1.9.52" => {
+                let q = der_kids(t, v[0])?
+                if q.len() == 2 { if q[1].tag == 0xA2 { guard = "${only_oid(t, q[0])?} ${only_oid(t, q[1])?}" } }
+            }
+            _ => {}
+        }
+    }
+    let c = der_kids(t, p[4])?
+    need(c.len() == 2, "the integrity code covers nothing")?
+    let content = octets(t, der_at(t, c[1].body.0, c[1].body.1)?)?
+    need(count == 3 && kind == OID_MAC_INFO && oid(t, c[0]) == OID_MAC_INFO, "the integrity code is for something else")?
+    need(guard == "$hash $OID_HMAC256" && digest == mac_hash(hash, content)?, "the integrity code contradicts itself")?
+    let info = der_kids(content, der_at(content, 0, content.len())?)?
+    need(info.len() >= 2, "the integrity code covers nothing")?
+    need(body_of(content, info[1]) == mac_hash(hash, data)?.view_of(), "the file was changed")?
+    if sig is .Some(s) {
+        need(info.len() == 3, "the integrity code doesn't cover the signature")?
+        need(info[2].tag == 0x80 && body_of(content, info[2]) == mac_hash(hash, s)?.view_of(), "the signature was changed")?
+    } else { need(info.len() == 2, "the integrity code belongs to a signature")? }
+}
+
+/// The bytes around a value in hexadecimal, which has to be the only thing they leave out.
+priv fn around(m: Dict, value: [u8], file: [u8]) -> Vec<u8> fails { Error } {
+    let r: Vec<u64> = []
+    if m.get("ByteRange") is .Some(.Arr(xs)) { for x in xs { if x is .Int(n) { if n >= 0 { r.push(n.to_u64()) } } } }
+    need(r.len() == 4, "the integrity code doesn't say what it covers")?
+    let hole = value.len() * 2 + 2
+    let fits = r[0] == 0 && r[1] < file.len() && r[2] <= file.len() && r[3] <= file.len()
+    need(fits, "the integrity code doesn't cover the whole file")?
+    need(r[1] + hole == r[2] && r[2] + r[3] == file.len(), "the integrity code doesn't cover the whole file")?
+    let there = file[r[1]..r[2]]
+    let inside = std.text.from_utf8_lossy(there[1..there.len() - 1])
+    need(there[0] == '<' && there[there.len() - 1] == '>' && hex_bytes(inside).view_of() == value, "the integrity code is not where it says")?
+    let out = file[0..r[1]].to_vec()
+    out.push_bytes(file[r[2]..])
+    out
+}
+
+priv fn check_file_mac(d: Doc, c: Crypt, file: [u8]) fails { Error } {
+    need(c.dict.has("KDFSalt"), "the encryption asks for an integrity code but has no salt for it")?
+    let key = c.mac_key()
+    // Directly in the trailer, so that nothing can point it elsewhere.
+    let .Some(.Dict(m)) = d.trailer.get("AuthCode") else { fail .Invalid("the integrity code is missing") }
+    if d.get_name(m, "MACLocation") == "AttachedToSig" {
+        let sig = Dict.new()
+        if m.get("SigObjRef") is .Some(.Ref(n, g)) { if d.resolve(.Ref(n, g)).dict() is .Some(x) { sig = x.to_owned() } }
+        let .Some(.Str(v)) = sig.get("Contents") else { fail .Invalid("the signature with the integrity code is missing") }
+        let data = around(sig, v, file)?
+        let cms = Cms.read(v)?
+        let n: u64 = 0
+        for a in cms.loose { if a.kind == OID_MAC_DATA { n += 1 } }
+        need(n == 1 && one_signer(v)?, "the signature has no integrity code")?
+        check_mac_token(find_attr(cms.loose, OID_MAC_DATA) ?? [], key, data, .Some(cms.sig.clone()))?
+        return
+    }
+    need(d.get_name(m, "MACLocation") == "Standalone", "the integrity code is in an unknown place")?
+    let .Some(.Str(v)) = m.get("MAC") else { fail .Invalid("the integrity code is missing") }
+    let data = around(m, v, file)?
+    need(der_at(v, 0, v.len())?.raw.1 == v.len(), "there is something behind the integrity code")?
+    check_mac_token(v, key, data, .None)?
+}
+
+/// Checks the code of a document that was just read, whose trailer still has it.
+fn check_integrity(d: Doc, file: [u8]) -> Integrity {
+    let .Some(c) = d.crypt else { return .None }
+    let marked = c.dict.has("KDFSalt") || d.trailer.has("AuthCode")
+    if c.key.len() == 0 { return if marked { .Unchecked } else { .None } }
+    if c.v != 5 { return if marked { .Broken("an integrity code without AES-256") } else { .None } }
+    // The dictionary itself isn't protected, but these bits are.
+    if !marked && !asks_mac(c.sealed_bits() ?? c.p.to_u32()) { return .None }
+    match try check_file_mac(d, c, file) {
+        .Ok(_) => .Valid
+        .Err(.Invalid(why)) => .Broken(why)
+        .Err(.Syntax { what, .. }) => .Broken("the integrity code can't be read: $what")
+        .Err(_) => .Broken("the integrity code can't be read")
+    }
+}
+
+/// Leaves room for the code in a trailer, or refers to the signature it will be in.
+fn Crypt.reserve_mac(c: Crypt, mut t: Dict, sig: Option<Id>) {
+    t.remove("AuthCode")
+    let key = c.mac_key()
+    if key.len() != 64 { return }
+    let m = Dict.new()
+    if sig is .Some(id) {
+        m.set("MACLocation", name("AttachedToSig"))
+        m.set("SigObjRef", id.obj())
+    } else {
+        m.set("MACLocation", name("Standalone"))
+        m.set("ByteRange", .Arr([.Int(0), .Int(1111111111), .Int(2222222222), .Int(4444444444)]))
+        m.set("MAC", .Str(Vec.filled(mac_token(key, [], .None).len(), 0xEE)))
+    }
+    t.set("AuthCode", .Dict(m))
+}
+
+/// Writes the code into the room left for it behind `start`.
+fn Crypt.fill_mac(c: Crypt, mut out: Vec<u8>, start: u64, sig: Option<Id>) fails { Error } {
+    let key = c.mac_key()
+    if key.len() != 64 || sig is .Some(_) { return }
+    let r = find_bytes(out, start, MAC_RANGE)
+    let at = find_bytes(out, start, "<EEEEEEEEEEEEEEEE")
+    let end = at + mac_token(key, [], .None).len() * 2 + 2
+    if r >= out.len() || end > out.len() { fail .Invalid("the room for the integrity code was lost") }
+    let s = "[0 $at $end ${out.len() - end}"
+    let b: [u8] = s
+    for i in 0..MAC_RANGE.len() - 1 { out[r + i] = if i < b.len() { b[i] } else { ' ' } }
+    let data = out.view_of()[0..at].to_vec()
+    data.push_bytes(out.view_of()[end..])
+    let t = mac_token(key, data, .None)
+    for i in 0..t.len() {
+        out[at + 1 + i * 2] = hex_digit(t[i] >> 4)
+        out[at + 2 + i * 2] = hex_digit(t[i] & 15)
+    }
+}
+
+/// Says in the catalog that the document uses the extension, which belongs to PDF 2.0.
+fn Doc.announce_mac(mut d: Doc) {
+    if d.version.0 < 2 { d.version = (2, 0) }
+    let .Some(root) = d.root() else { return }
+    let ext = Dict.new()
+    if d.dict_at(root) is .Some(m) { if d.get_dict(m, "Extensions") is .Some(x) { ext = x.to_owned() } }
+    let list: Vec<Obj> = match d.get(ext, "ISO_") {
+        .Arr(xs) => xs.clone()
+        .Dict(m) => [.Dict(m.clone())]
+        _ => []
+    }
+    for x in list { if d.resolve(x).dict() is .Some(m) { if d.get_int(m, "ExtensionLevel", 0) == 32004 { return } } }
+    let m = Dict.new()
+    m.set("BaseVersion", name("2.0"))
+    m.set("ExtensionLevel", .Int(32004))
+    m.set("ExtensionRevision", text(":2024"))
+    m.set("URL", text("https://www.iso.org/standard/45877.html"))
+    list.push(.Dict(m))
+    ext.set("ISO_", .Arr(list))
+    d.set_at(root, "Extensions", .Dict(ext))
+    // An older version here would be ignored, but a newer one counts.
+    if d.dict_at(root) is .Some(c) { if c.has("Version") { d.set_at(root, "Version", name("2.0")) } }
+}

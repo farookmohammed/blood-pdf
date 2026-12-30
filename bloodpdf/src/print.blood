@@ -1,0 +1,310 @@
+/// Printing: which pages go on which sheet and how, and the sheets as PDF, PostScript or
+/// printer raster. `ipp.blood` has the messages that hand them to a printer.
+///
+/// Nothing here talks to a device; the bytes can go to a file, a print queue or a socket.
+namespace bloodpdf
+
+/// How a page's size is made to suit its place on the paper.
+@derive(Copy, Eq)
+pub enum Scaling {
+    /// Never scaled; what sticks out is lost.
+    Actual
+    /// Made smaller when it doesn't fit.
+    Shrink
+    /// Made as large as fits.
+    Fit
+    /// Made to fill the whole place, whatever that does to its shape.
+    Stretch
+}
+
+@derive(Copy, Eq)
+pub enum Sides { One, LongEdge, ShortEdge }
+
+@derive(Copy, Eq)
+pub enum PageSet { All, Odd, Even }
+
+@derive(Copy, Eq)
+pub enum PrintFormat { Pdf, PostScript, PwgRaster }
+
+pub struct PrintOptions {
+    /// Pages from 0, in the order wanted; all of them when empty.
+    pub pages: Vec<u64> = []
+    pub set: PageSet = .All
+    pub reverse: bool = false
+    pub copies: u64 = 1
+    /// Whole copies one after the other, instead of each sheet several times.
+    pub collate: bool = true
+    /// The paper upright, in points. `None` gives every sheet the size of its page, or A4
+    /// when a sheet holds more than one.
+    pub paper: Option<(f64, f64)> = .None
+    /// The edge to keep free, in points.
+    pub margin: f64 = 0.0
+    pub scaling: Scaling = .Shrink
+    /// Turn pages, and sheets with several, when more fits that way.
+    pub auto_rotate: bool = true
+    pub center: bool = true
+    pub columns: u64 = 1
+    pub rows: u64 = 1
+    /// A line around every page.
+    pub border: bool = false
+    /// Two pages side by side, ordered so that the folded stack reads as a booklet.
+    pub booklet: bool = false
+    pub sides: Sides = .One
+    pub gray: bool = false
+    /// Resolution of printer raster, and of pages that PostScript can't describe.
+    pub dpi: f64 = 300.0
+    pub annotations: bool = true
+    /// PostScript for old printers, without Flate compression.
+    pub level2: bool = false
+    pub fallbacks: Vec<Fallback> = []
+}
+
+/// A page on a sheet. `matrix` maps the page as shown, in points from its lower left.
+pub struct Placed { pub page: Id, pub matrix: Matrix, pub width: f64, pub height: f64 }
+
+/// One side of a sheet, in points.
+pub struct SheetSide { pub width: f64, pub height: f64, pub pages: Vec<Placed> }
+
+pub const A4: (f64, f64) = (595.276, 841.89)
+pub const LETTER: (f64, f64) = (612.0, 792.0)
+
+/// Works out the sheets. With two-sided printing, sides come in pairs, front then back.
+pub fn Doc.print_layout(d: Doc, o: PrintOptions) -> Vec<SheetSide> fails { Error } {
+    let all = d.pages()
+    let which: Vec<u64> = o.pages.clone()
+    if which.len() == 0 { for i in 0..all.len() { which.push(i) } }
+    let ids: Vec<Id> = []
+    for i in which {
+        if i >= all.len() { fail .Invalid("page ${i + 1} of ${all.len()}") }
+        if o.set is .Odd && i % 2 == 1 || o.set is .Even && i % 2 == 0 { continue }
+        ids.push(all[i])
+    }
+    if o.reverse && !o.booklet { ids.reverse() }
+    if ids.len() == 0 { fail .Invalid("no pages to print") }
+    if o.copies == 0 || o.copies > 9999 { fail .Invalid("${o.copies} copies") }
+    let paper = o.paper
+    let (cols, rows): (u64, u64) = if o.booklet { (2u64, 1u64) } else { (o.columns, o.rows) }
+    if cols == 0 || rows == 0 || cols * rows > 400 { fail .Invalid("$cols by $rows pages on a sheet") }
+    if paper is .None && cols * rows > 1 { paper = .Some(A4) }
+    if paper is .Some(p) { if !(p.0 > 1.0 && p.1 > 1.0 && p.0 < 100_000.0 && p.1 < 100_000.0) { fail .Invalid("paper of ${p.0} by ${p.1}") } }
+    let slots: Vec<Option<Id>> = []
+    if o.booklet {
+        let n = (ids.len() + 3) / 4 * 4
+        for s in 0..n / 2 {
+            let (l, r) = if s % 2 == 0 { (n - 1 - s, s) } else { (s, n - 1 - s) }
+            for k in [l, r] { slots.push(if k < ids.len() { .Some(ids[k]) } else { .None }) }
+        }
+    } else { for p in ids { slots.push(.Some(p)) } }
+    let once: Vec<SheetSide> = []
+    let i: u64 = 0
+    while i < slots.len() {
+        let end = std.num.min(i + cols * rows, slots.len())
+        once.push(d.print_side(slots[i..end], cols, rows, paper, o))
+        i = end
+    }
+    let two = !(o.sides is .One) || o.booklet
+    if two && once.len() % 2 == 1 {
+        let last = (once[once.len() - 1].width, once[once.len() - 1].height)
+        once.push(SheetSide { width: last.0, height: last.1, pages: [] })
+    }
+    if o.copies == 1 { return once }
+    let out: Vec<SheetSide> = []
+    if o.collate { for _ in 0..o.copies { for s in once { out.push(s.clone()) } } } else {
+        let step: u64 = if two { 2 } else { 1 }
+        let k: u64 = 0
+        while k < once.len() {
+            for _ in 0..o.copies { for j in k..k + step { out.push(once[j].clone()) } }
+            k += step
+        }
+    }
+    out
+}
+
+/// The scale that makes `w` by `h` fit a place.
+priv fn fit_scale(w: f64, h: f64, pw: f64, ph: f64) -> f64 { fmin(pw / w, ph / h) }
+
+priv fn Doc.print_side(d: Doc, slots: [Option<Id>], cols: u64, rows: u64, paper: Option<(f64, f64)>, o: PrintOptions) -> SheetSide {
+    let (w, h): (f64, f64) = (0.0, 0.0)
+    let first: Option<(f64, f64)> = .None
+    for s in slots { if first is .None { if s is .Some(p) { first = .Some(d.page_size(p)) } } }
+    let size = first ?? LETTER
+    if paper is .Some(p) {
+        w = p.0
+        h = p.1
+    } else {
+        w = size.0
+        h = size.1
+    }
+    let (n, m) = (cols.to_f64(), rows.to_f64())
+    let edge = fclamp(o.margin, 0.0, fmin(w, h) * 0.45)
+    let (iw, ih) = (w - 2.0 * edge, h - 2.0 * edge)
+    // Several pages on a sheet turn together, one page turns by itself.
+    let turned = false
+    if cols * rows > 1 { turned = o.booklet && w < h || o.auto_rotate && !o.booklet && fit_scale(size.0, size.1, ih / n, iw / m) > fit_scale(size.0, size.1, iw / n, ih / m) * 1.001 }
+    let (lw, lh) = if turned { (ih, iw) } else { (iw, ih) }
+    let onto = if turned { Matrix.new(0.0, 1.0, -1.0, 0.0, w - edge, edge) } else { Matrix.translate(edge, edge) }
+    let (cw, ch) = (lw / n, lh / m)
+    let out = SheetSide { width: w, height: h, pages: [] }
+    for i in 0..slots.len() {
+        let .Some(p) = slots[i] else { continue }
+        let (pw, ph) = d.page_size(p)
+        let (sw, sh) = (pw, ph)
+        let turn = Matrix {}
+        if cols * rows == 1 && o.auto_rotate && (pw > ph) != (cw > ch) && fit_scale(pw, ph, cw, ch) < 0.999 && fit_scale(ph, pw, cw, ch) > fit_scale(pw, ph, cw, ch) {
+            turn = Matrix.new(0.0, 1.0, -1.0, 0.0, ph, 0.0)
+            sw = ph
+            sh = pw
+        }
+        let k = fit_scale(sw, sh, cw, ch)
+        let (sx, sy): (f64, f64) = match o.scaling {
+            .Actual => (1.0, 1.0)
+            .Shrink => (fmin(k, 1.0), fmin(k, 1.0))
+            .Fit => (k, k)
+            .Stretch => (cw / sw, ch / sh)
+        }
+        let (x, y) = ((i % cols).to_f64() * cw, lh - ((i / cols).to_f64() + 1.0) * ch)
+        // Off the centre, a page sits in the upper left corner of its place.
+        let (dx, dy): (f64, f64) = if o.center { ((cw - sw * sx) / 2.0, (ch - sh * sy) / 2.0) } else { (0.0, ch - sh * sy) }
+        let at = turn.then(Matrix.new(sx, 0.0, 0.0, sy, x + dx, y + dy)).then(onto)
+        out.pages.push(Placed { page: p, matrix: at, width: pw, height: ph })
+    }
+    out
+}
+
+/// Prints to bytes for a file or a printer. Fails when the document doesn't allow printing;
+/// opening it with the owner password lifts that.
+pub fn Doc.print(d: Doc, o: PrintOptions, format: PrintFormat) -> Vec<u8> fails { Error } {
+    if !d.permissions().print { fail .Invalid("the document doesn't allow printing") }
+    let sheets = d.print_layout(o)?
+    match format {
+        .Pdf => d.print_pdf(sheets, o)?
+        .PostScript => d.print_postscript(sheets, o)?
+        .PwgRaster => d.print_pwg(sheets, o)?
+    }
+}
+
+/// Without the right to print in high quality, no more than 150 dpi.
+fn Doc.print_dpi(d: Doc, o: PrintOptions) -> f64 {
+    let dpi = fclamp(o.dpi, 36.0, 2400.0)
+    if d.permissions().print_high { dpi } else { fmin(dpi, 150.0) }
+}
+
+/// Runs the pages of a side under `to`, which maps points on the sheet to device space.
+fn Interp.run_side(mut it: Interp, d: Doc, s: SheetSide, o: PrintOptions, to: Matrix) {
+    for p in s.pages {
+        let at = p.matrix.then(to)
+        let ctm = d.page_matrix(p.page).then(at)
+        let edge = Path.of_rect(Rect { x0: 0.0, y0: 0.0, x1: p.width, y1: p.height })
+        it.page_clip = 0
+        it.start(ctm)
+        it.add_clip(edge.transform(at), false)
+        it.page_clip = it.out.clips.len() - 1
+        it.run_page(d, p.page, ctm)
+        if o.annotations {
+            let xs: Vec<Obj> = []
+            if d.dict_at(p.page) is .Some(m) { if d.get_arr(m, "Annots") is .Some(v) { xs = v.to_vec() } }
+            for x in xs { it.annotation(d, x, ctm) }
+        }
+        it.page_clip = 0
+        if o.border {
+            it.start(ctm)
+            it.out.items.push(.Path {
+                path: edge, ctm: at, fill: false, even_odd: false, stroke: true
+                line: LineStyle { width: 0.5 / fmax(at.mean_scale(), 0.001), dash: [] }, look: Look { fill: Paint { rgb: BLACK }, stroke: Paint { rgb: BLACK } }
+            })
+        }
+    }
+}
+
+/// An interpreter for paper.
+fn Doc.print_interp(d: Doc, o: PrintOptions) -> Interp {
+    let it = Interp.new(d, o.fallbacks.clone())
+    it.set_printing(d)
+    it
+}
+
+/// Draws one side of a sheet into pixels.
+pub fn Doc.render_side(d: Doc, s: SheetSide, o: PrintOptions) -> Raster fails { Error } {
+    let dpi = d.print_dpi(o)
+    let w = std.f64.round(s.width * dpi / 72.0)
+    let h = std.f64.round(s.height * dpi / 72.0)
+    if !(w >= 1.0 && h >= 1.0 && w < 60000.0 && h < 60000.0 && w * h < 250.0e6) { fail .Limit("sheet of $w x $h pixels") }
+    let it = d.print_interp(o)
+    it.run_side(d, s, o, Matrix.new(w / s.width, 0.0, 0.0, -h / s.height, 0.0, h))
+    let items = std.mem.replace(mut it.out.items, [])
+    let r = Renderer.new(Layer.paper(Box2 { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() }, Rgb { r: 1.0, g: 1.0, b: 1.0 }))
+    r.draw(d, mut it, items)
+    let out = r.layers[0].to_raster(true)
+    if o.gray { out.to_gray() } else { out }
+}
+
+/// The brightness of a colour, 0 to 255.
+fn luma(r: u8, g: u8, b: u8) -> u8 { ((r.to_u32() * 77 + g.to_u32() * 151 + b.to_u32() * 28 + 128) >> 8).to_u8() }
+
+priv fn Raster.to_gray(r: Raster) -> Raster {
+    let o = Raster.new(r.w, r.h, 1)
+    for i in 0..r.w * r.h { o.data[i] = luma(r.data[i * 3], r.data[i * 3 + 1], r.data[i * 3 + 2]) }
+    o
+}
+
+// PDF.
+
+/// The sheets as a new document, for printers that take PDF. Colours stay as they are,
+/// so `gray` is left to the printer.
+priv fn Doc.print_pdf(d: Doc, sheets: [SheetSide], o: PrintOptions) -> Vec<u8> fails { Error } {
+    let src = d.clone()
+    let hidden = d.unprinted_layers()
+    let drawn: Set<u32> = Set.new()
+    for s in sheets { for p in s.pages { if drawn.insert(p.page.num) { src.keep_printed(p.page, hidden, o.annotations) } } }
+    let out = Doc.new()
+    let im = Importer.new()
+    let forms: Map<u32, Id> = Map.new()
+    for s in sheets {
+        let sheet = out.add_page(s.width, s.height)
+        let c = Canvas.new()
+        for p in s.pages {
+            let f = Id { num: 0 }
+            if forms.lookup(p.page.num) is .Some(x) { f = x } else {
+                f = out.import_form_with(src, p.page, mut im)
+                forms.insert(p.page.num, f)
+            }
+            c.draw_form(f, p.matrix)
+            if o.border {
+                c.save()
+                c.line_width(0.5)
+                c.stroke(Path.of_rect(Rect { x0: 0.0, y0: 0.0, x1: p.width, y1: p.height }).transform(p.matrix))
+                c.restore()
+            }
+        }
+        out.draw(sheet, c, false)
+    }
+    out.adopt_layers(src, im)
+    for l in src.layers() {
+        let to = im.done.lookup(l.id.num) ?? 0
+        if to == 0 { continue }
+        out.set_layer_visible(Id { num: to }, !hidden.contains(l.id.num))
+        // What the layer is for has been settled; a viewer mustn't decide again.
+        out.set_at(Id { num: to }, "Usage", .Null)
+    }
+    out.save(SaveOptions { object_streams: false })?
+}
+
+/// Draws the annotations that print into the page and drops the others.
+priv fn Doc.keep_printed(mut d: Doc, page: Id, hidden: Set<u32>, wanted: bool) {
+    let keep: Vec<Obj> = []
+    let list: Vec<Obj> = []
+    if d.dict_at(page) is .Some(m) { if d.get_arr(m, "Annots") is .Some(xs) { list = xs.to_vec() } }
+    for x in list {
+        let .Some(a) = d.resolve(x).dict() else { continue }
+        let f = d.get_int(a, "F", 0)
+        let shown = wanted && f & 2 == 0 && f & 4 != 0
+        if a.get("OC") is .Some(oc) { if !d.layer_visible(oc, hidden) { shown = false } }
+        if !shown { continue }
+        let own = a.to_owned()
+        own.set("F", .Int(4))
+        keep.push(d.add(.Dict(own)).obj())
+    }
+    if list.len() == 0 { return }
+    d.set_at(page, "Annots", .Arr(keep))
+    d.flatten_annotations(page, [])
+}

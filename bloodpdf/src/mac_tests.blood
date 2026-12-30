@@ -1,0 +1,153 @@
+namespace bloodpdf
+
+priv fn mac_seed(n: u8) -> Vec<u8> { Vec.filled(32, n) }
+
+priv fn locked(mac: bool, streams: bool) -> Vec<u8> fails { Error } {
+    let o = EncryptOptions { user: "user", owner: "owner", mac, entropy: mac_seed(7) }
+    open(unpack_data(FX_PDF_RL))?.save(SaveOptions { object_streams: streams, encrypt: .Some(o) })?
+}
+
+test "integrity codes by another program are right" {
+    for f in [FX_MAC_PASSWORD, FX_MAC_TABLE, FX_MAC_SHA512, FX_MAC_SHA3, FX_MAC_SIGNED, FX_MAC_STAMPED] {
+        for pw in ["user", "owner"] {
+            let d = open_with(unpack_data(f), pw)?
+            assert d.integrity is .Valid
+            assert !d.trailer.has("AuthCode")
+            assert first_words(d, 1)? == "Second page (2)"
+        }
+    }
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    assert open_with_key(unpack_data(FX_MAC_CERT), k)?.integrity is .Valid
+    assert open(unpack_data(FX_PDF_RL))?.integrity is .None && open_with_key(unpack_data(FX_CERT_HANKO), k)?.integrity is .None
+}
+
+test "every changed byte is noticed" {
+    for f in [unpack_data(FX_MAC_TABLE), unpack_data(FX_MAC_SIGNED), locked(true, true)?] {
+        for i in 0..8u64 {
+            let b = f.clone()
+            let at = 9 + (b.len() - 10) * i / 8
+            b[at] = b[at] ^ 1
+            // Some damage breaks the password or the structure first.
+            if (try open_with(b, "user")) is .Ok(_) {
+                // Of a signature, the code covers only the value. The certificates and the
+                // padding around it are the signature's own business.
+                let c = find_bytes(f, 0, "/Contents <3082")
+                assert at > c && at < find_bytes(f, c, ">")
+            }
+        }
+        for more in ["\n", "\n%%EOF\n"] {
+            let b = f.clone()
+            b.push_str(more)
+            assert (try open_with(b, "user")) is .Err(.Tampered(_))
+        }
+    }
+}
+
+test "an update without the key is noticed" {
+    // Someone replaces the encryption dictionary's salt and drops the code from the trailer.
+    let b = locked(true, false)?
+    let at = find_bytes(b, 0, "/AuthCode")
+    let c = b.clone()
+    c[at + 1] = 'B'
+    assert (try open_with(c, "user")) is .Err(.Tampered(_))
+    let salt = find_bytes(b, 0, "/KDFSalt")
+    c[salt + 1] = 'B'
+    if (try open_with(c, "user")) is .Err(.Tampered(why)) { assert why.contains("asks for") } else { assert false }
+    // Even with the permissions changed as well, their sealed copy tells.
+    let p = find_bytes(b, 0, "/P -")
+    assert p < b.len()
+    c[p + 1] = 'Q'
+    assert (try open_with(c, "user")) is .Err(.Tampered(_))
+    let d = open_with_options(c, OpenOptions { password: "user", ignore_integrity: true })?
+    assert d.integrity is .Broken(_) && first_words(d, 1)? == "Second page (2)"
+}
+
+test "a document that was changed by others can't get a new code" {
+    let b = locked(true, false)?
+    b.push_str("\n")
+    let d = open_with_options(b, OpenOptions { password: "user", ignore_integrity: true })?
+    assert (try d.save(SaveOptions {})) is .Err(.Tampered(_)) && (try d.save_incremental()) is .Err(.Tampered(_))
+    d.remove_encryption()
+    assert open(d.save(SaveOptions {})?)?.integrity is .None
+}
+
+test "saving renews the integrity code" {
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    for f in [unpack_data(FX_MAC_PASSWORD), unpack_data(FX_MAC_TABLE), unpack_data(FX_MAC_CERT), locked(true, false)?, locked(true, true)?] {
+        let how = OpenOptions { password: "user", key: .Some(k.clone()) }
+        let d = open_with_options(f, how)?
+        assert d.integrity is .Valid
+        d.set_info("Subject", "Changed")
+        for b in [d.save(SaveOptions {})?, d.save_incremental()?, d.save(SaveOptions { object_streams: true })?] {
+            let e = open_with_options(b, how)?
+            assert e.integrity is .Valid && e.version.0 == 2
+            assert e.get_text(e.get(e.trailer, "Info").dict() ?? Dict.new(), "Subject") == .Some("Changed")
+            let again = open_with_options(e.save_incremental()?, how)?
+            assert again.integrity is .Valid
+        }
+        d.remove_encryption()
+        let e = open(d.save(SaveOptions {})?)?
+        assert e.integrity is .None && !e.trailer.has("AuthCode")
+    }
+}
+
+test "new integrity codes for passwords and certificates" {
+    let d = open_with(locked(true, false)?, "owner")?
+    assert d.version.0 == 2 && d.permissions().print
+    let root = d.get(d.trailer, "Root").dict() ?? Dict.new()
+    let ext = d.get(root, "Extensions").dict() ?? Dict.new()
+    if d.get(ext, "ISO_") is .Arr(xs) { assert xs.len() == 1 } else { assert false }
+    assert open_with(locked(false, false)?, "owner")?.integrity is .None
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    let plain = open(unpack_data(FX_PDF_RL))?
+    let o = CertEncryptOptions { recipients: [Recipient { cert: k.certs[0].clone(), permissions: Permissions { print: false } }], mac: true, entropy: mac_seed(4) }
+    let b = plain.save(SaveOptions { encrypt_to: .Some(o) })?
+    let e = open_with_key(b, k)?
+    assert e.integrity is .Valid && !e.permissions().print
+    assert (try open(b)) is .Err(.NotRecipient(_))
+    // The document that was saved is still as it was.
+    assert plain.version.0 == 1
+    let weak = EncryptOptions { owner: "x", cipher: .Aes128, mac: true, entropy: mac_seed(1) }
+    assert (try plain.save(SaveOptions { encrypt: .Some(weak) })) is .Err(.Invalid(_))
+}
+
+test "the code of a signed file is in the signature" {
+    let k = Signer.from_pem(unpack_data(FX_PEM_SIGNER))?
+    for f in [locked(true, false)?, locked(true, true)?] {
+        let d = open_with(f, "user")?
+        let b = d.sign("S", k, SignInfo {})?
+        let e = open_with(b, "user")?
+        assert e.integrity is .Valid
+        let s = e.signatures()[0].check(b)
+        assert s.intact && s.genuine && s.covers_file
+        // Another update gives the file a code of its own again.
+        e.set_info("Subject", "Later")
+        let c = e.save_incremental()?
+        let g = open_with(c, "user")?
+        assert g.integrity is .Valid && g.signatures()[0].check(c).intact
+        // A signature without the code, or with one from another file, doesn't do.
+        let bad = d.prepare_signature("T", SignInfo {})?
+        bad.mac_key = []
+        assert (try open_with(bad.finish(k.sign(bad.data())?)?, "user")) is .Err(.Tampered(_))
+    }
+}
+
+test "damaged integrity codes fail cleanly" {
+    let key: Vec<u8> = Vec.filled(64, 9)
+    let other: Vec<u8> = Vec.filled(64, 8)
+    let sig: Option<Vec<u8>> = .Some([1, 2, 3])
+    let t = mac_token(key, "data", sig)
+    check_mac_token(t, key, "data", sig)?
+    assert (try check_mac_token(t, key, "date", sig)) is .Err(_) && (try check_mac_token(t, key, "data", .Some([1, 2]))) is .Err(_)
+    assert (try check_mac_token(t, key, "data", .None)) is .Err(_) && (try check_mac_token(mac_token(key, "data", .None), key, "data", sig)) is .Err(_)
+    assert (try check_mac_token(t, other, "data", sig)) is .Err(_)
+    let silent: u64 = 0
+    for i in 0..t.len() {
+        let b = t.clone()
+        b[i] = b[i] ^ 0x41
+        // The code doesn't cover version numbers and the tags around things, which mean nothing.
+        if (try check_mac_token(b, key, "data", sig)) is .Ok(_) { silent += 1 }
+        assert (try check_mac_token(t.view_of()[0..i], key, "data", sig)) is .Err(_)
+    }
+    assert silent < 16
+}

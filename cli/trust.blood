@@ -1,0 +1,223 @@
+/// Commands about who can be trusted: signatures, time stamps and encryption with integrity codes.
+namespace bloodpdf_cli
+
+/// The NAME=VALUE options: what opens encrypted files, and what to trust.
+struct Access {
+    pass: str = ""
+    /// Private keys and certificates, for files encrypted to a certificate.
+    keys: Vec<Vec<u8>> = []
+    /// The password of the key files.
+    key_pass: str = ""
+    roots: Vec<bloodpdf.Certificate> = []
+    others: Vec<bloodpdf.Certificate> = []
+    crls: Vec<Vec<u8>> = []
+    ocsps: Vec<Vec<u8>> = []
+    /// Address of a time stamp authority.
+    tsa: str = ""
+    at: Option<bloodpdf.Date> = .None
+    /// Ask issuers about their certificates.
+    online: bool = false
+    /// Put revocation data into signed files.
+    keep: bool = false
+    mac: bool = false
+    ignore_mac: bool = false
+    /// Who may open the attachments.
+    files: Vec<bloodpdf.Recipient> = []
+}
+
+priv const YES: str = "yes"
+
+/// Takes an option; anything else belongs to the command.
+fn Access.take(mut a: Access, cmd: str, x: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, bloodpdf.Error, Usage } {
+    let i = bloodpdf.find_bytes(x, 0, "=")
+    if i >= x.len() { return false }
+    let v: str = x[i + 1..].clone()
+    match x[0..i] {
+        "pass" => { a.pass = v; return true }
+        "key" => { a.keys.push(std.sys.Fs.read(v)?); return true }
+        "keypass" => { a.key_pass = v; return true }
+        "integrity" => { if v == "ignore" { a.ignore_mac = true; return true } }
+        _ => {}
+    }
+    // The names of fields and properties can be anything, so only some commands have the rest.
+    let ours: Vec<str> = ["signatures", "sign", "stamp", "encrypt", "encryptto"]
+    if !ours.contains(cmd) { return false }
+    match x[0..i] {
+        "roots" => { for c in bloodpdf.read_certificates(std.sys.Fs.read(v)?)? { a.roots.push(c.clone()) } }
+        "proof" => {
+            let d = std.sys.Fs.read(v)?
+            if bloodpdf.is_crl(d) { a.crls.push(d) } else if bloodpdf.is_ocsp_response(d) { a.ocsps.push(d) }
+            else { for c in bloodpdf.read_certificates(d)? { a.others.push(c.clone()) } }
+        }
+        "tsa" => a.tsa = v
+        "at" => {
+            let .Some(t) = bloodpdf.parse_date(v.replace("-", "")) else { fail Usage {} }
+            a.at = .Some(t)
+        }
+        "online" => a.online = v == YES
+        "keep" => a.keep = v == YES
+        "mac" => a.mac = v == YES
+        "files" => a.files.push(bloodpdf.Recipient { cert: bloodpdf.read_certificates(std.sys.Fs.read(v)?)?[0].clone() })
+        _ => return false
+    }
+    true
+}
+
+fn Access.open(a: Access, b: [u8]) -> bloodpdf.Doc fails { bloodpdf.Error } {
+    let key: Option<bloodpdf.Signer> = if a.keys.len() > 0 { .Some(bloodpdf.Signer.read(a.keys, a.key_pass)?) } else { .None }
+    bloodpdf.open_with_options(b, bloodpdf.OpenOptions { password: a.pass.clone(), key, ignore_integrity: a.ignore_mac })?
+}
+
+priv fn Access.trust(a: Access) -> bloodpdf.TrustOptions needs { std.sys.Clock } {
+    let now = bloodpdf.Date.from_unix(std.sys.Clock.wall().ns / 1_000_000_000)
+    if a.at is .Some(t) { now = t.clone() }
+    bloodpdf.TrustOptions { roots: a.roots.clone(), now, others: a.others.clone(), crls: a.crls.clone(), ocsps: a.ocsps.clone() }
+}
+
+/// Adds the options' certificates and revocation data to `v`, and what the issuers of its
+/// certificates say when asked.
+priv fn Access.gather(a: Access, mut v: bloodpdf.ValidationData) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
+    for c in a.others { v.certs.push(c.clone()) }
+    for d in a.crls { v.crls.push(d.clone()) }
+    for d in a.ocsps { v.ocsps.push(d.clone()) }
+    if !a.online { return }
+    let asked: Vec<str> = []
+    let i: u64 = 0
+    while i < v.certs.len() && i < 50 {
+        let c = v.certs[i].clone()
+        i += 1
+        if c.names_issuer(c) { continue }
+        let by: Option<bloodpdf.Certificate> = .None
+        for x in v.certs { if c.names_issuer(x) { by = .Some(x.clone()) } }
+        for x in a.roots { if c.names_issuer(x) { by = .Some(x.clone()) } }
+        if by is .None {
+            for u in c.issuer_urls() {
+                if asked.contains(u) { continue }
+                asked.push(u.clone())
+                let got = try fetch(u, "", [])
+                match got {
+                    .Ok(d) => {
+                        let more = try bloodpdf.read_certificates(d)
+                        if more is .Ok(cs) {
+                            for x in cs {
+                                if c.names_issuer(x) { by = .Some(x.clone()) }
+                                v.certs.push(x.clone())
+                            }
+                        }
+                    }
+                    .Err(e) => std.sys.Stdio.eprintln("bloodpdf: $e")
+                }
+            }
+        }
+        let known = false
+        if by is .Some(b) {
+            for u in c.ocsp_urls() {
+                if known { continue }
+                let got = try fetch(u, "application/ocsp-request", bloodpdf.ocsp_request(c, b))
+                match got {
+                    .Ok(d) => {
+                        if bloodpdf.is_ocsp_response(d) {
+                            known = true
+                            v.ocsps.push(d.clone())
+                        }
+                    }
+                    .Err(e) => std.sys.Stdio.eprintln("bloodpdf: $e")
+                }
+            }
+        }
+        for u in c.crl_urls() {
+            if known || asked.contains(u) { continue }
+            asked.push(u.clone())
+            let got = try fetch(u, "", [])
+            match got {
+                .Ok(d) => { if bloodpdf.is_crl(d) { v.crls.push(d.clone()) } }
+                .Err(e) => std.sys.Stdio.eprintln("bloodpdf: $e")
+            }
+        }
+    }
+}
+
+priv fn day_text(d: bloodpdf.Date) -> str { "${d.year}-${if d.month < 10 { "0" } else { "" }}${d.month}-${if d.day < 10 { "0" } else { "" }}${d.day}" }
+
+priv fn show_signatures(d: bloodpdf.Doc, a: Access) needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError } {
+    let o = a.trust()
+    if a.roots.len() > 0 {
+        let v = bloodpdf.ValidationData { certs: d.signature_certificates() }
+        a.gather(mut v)
+        o.others = v.certs.clone()
+        o.crls = v.crls.clone()
+        o.ocsps = v.ocsps.clone()
+    }
+    for s in d.signatures() {
+        let c = s.check(d.original)
+        say("${s.field}: ${s.sub_filter}, ${s.name} ${s.reason} ${s.date}")?
+        say("  data intact ${yes(c.intact)}, key matches ${yes(c.genuine)}, covers whole file ${yes(c.covers_file)}, digest ${c.digest}, time ${c.time}")?
+        if c.signer is .Some(x) { say("  signer ${x.subject}, issued by ${x.issuer}, valid ${x.not_before} to ${x.not_after}, chain ${c.chain}")? }
+        if c.problem != "" { say("  problem: ${c.problem}")? }
+        if a.roots.len() == 0 { continue }
+        let r = d.check_trust(s, o)
+        for t in r.stamps { say("  time stamp ${day_text(t.time)} ${if t.document { "for the file" } else { "for the signature" }}, trusted ${yes(t.report.trusted)}")? }
+        let known = if r.report is .Some(x) { x.revocation_known() } else { false }
+        say("  trusted ${yes(r.valid)}${if r.valid && !known { ", but nothing says whether a certificate was revoked" } else { "" }}")?
+        for p in r.problems { say("  not trusted: $p")? }
+    }
+}
+
+/// A time stamp for `data` from the authority.
+priv fn Access.stamp(a: Access, data: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { bloodpdf.Error, std.os.Errno } {
+    let nonce = std.sys.Random.bytes(8)?
+    bloodpdf.timestamp_token(fetch(a.tsa, "application/timestamp-query", bloodpdf.timestamp_request(data, nonce))?, data, nonce)?
+}
+
+/// Stores what is known about the certificates of a signed file in the file.
+priv fn Access.store(a: Access, b: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { bloodpdf.Error } {
+    let d = a.open(b)?
+    let v = bloodpdf.ValidationData { certs: d.signature_certificates() }
+    a.gather(mut v)
+    d.add_validation_data(v)?
+    d.save_incremental()?
+}
+
+priv fn sign_file(a: [str], mut d: bloodpdf.Doc, o: Access) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
+    if a.len() < 4 { fail Usage {} }
+    let k = bloodpdf.Signer.read([std.sys.Fs.read(a[3])?], o.key_pass)?
+    if k.certs.len() == 0 { fail bloodpdf.Error.Invalid("${a[3]} has no certificate for the key") }
+    let field: str = if a.len() > 4 { a[4].clone() } else { "Signature1" }
+    let info = bloodpdf.SignInfo { name: k.certs[0].subject.clone(), reason: if a.len() > 5 { a[5].clone() } else { "" } }
+    // Room for the time stamp's certificates.
+    if o.tsa != "" { info.reserve = 30000 }
+    let p = d.prepare_signature(field, info)?
+    let cms = k.sign(p.data())?
+    if o.tsa != "" { cms = bloodpdf.add_signature_timestamp(cms, o.stamp(bloodpdf.signature_value(cms)?)?)? }
+    let b = p.finish(cms)?
+    std.sys.Fs.write(a[2], if o.keep { o.store(b)? } else { b })?
+}
+
+/// Adds a time stamp for the whole file, after the revocation data that it should cover.
+priv fn stamp_file(a: [str], b: [u8], o: Access) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
+    if a.len() < 3 || o.tsa == "" { fail Usage {} }
+    let d = o.open(if o.keep { o.store(b)? } else { b.to_vec() })?
+    let n: u64 = 1
+    while d.field("Timestamp$n") is .Some(_) { n += 1 }
+    let p = d.prepare_signature("Timestamp$n", bloodpdf.SignInfo { sub_filter: "ETSI.RFC3161", reserve: 30000 })?
+    std.sys.Fs.write(a[2], p.finish(o.stamp(p.data())?)?)?
+}
+
+priv fn encrypt_to(a: [str], d: bloodpdf.Doc, o: Access) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
+    let c: bloodpdf.Cipher = .Aes256
+    let to: Vec<bloodpdf.Recipient> = []
+    for i in 3..a.len() {
+        if a[i] == "rc4" { c = .Rc4 } else if a[i] == "aes128" { c = .Aes128 } else if a[i] != "aes256" {
+            // The first one in a file; the others are its issuers.
+            to.push(bloodpdf.Recipient { cert: bloodpdf.read_certificates(std.sys.Fs.read(a[i])?)?[0].clone() })
+        }
+    }
+    if to.len() == 0 && o.files.len() == 0 { fail Usage {} }
+    let t = o.trust()
+    for r in to { if !r.cert.valid_at(t.now) { std.sys.Stdio.eprintln("bloodpdf: warning: the certificate of ${r.cert.subject} is only valid ${r.cert.not_before} to ${r.cert.not_after}") } }
+    std.sys.Fs.write(a[2], d.save(bloodpdf.SaveOptions {
+        encrypt_to: .Some(bloodpdf.CertEncryptOptions {
+            recipients: to, attachments: o.files.clone(), cipher: c, mac: o.mac, trust: if o.roots.len() > 0 { .Some(t) } else { .None }, entropy: std.sys.Random.bytes(32)?
+        })
+    })?)?
+}

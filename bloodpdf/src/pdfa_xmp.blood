@@ -88,7 +88,7 @@ priv fn table_type(t: str) -> str {
     t.replace("*", " ")
 }
 
-priv fn XmpTypes.load(part1: bool) -> XmpTypes {
+fn XmpTypes.load(part1: bool) -> XmpTypes {
     let t = XmpTypes { props: Map.new(), structs: Map.new(), part1 }
     for s in [XMP_PROPERTIES, if part1 { XMP_PROPERTIES_1 } else { XMP_PROPERTIES_2 }] {
         for line in s.lines_views() {
@@ -132,7 +132,7 @@ priv fn basic_type(t: str) -> bool {
 }
 
 /// Whether a type is defined. `types` is absent for a schema that defines no properties.
-priv fn XmpTypes.known(t: XmpTypes, s: Option<XmpSchema>, type: str) -> bool {
+fn XmpTypes.known(t: XmpTypes, s: Option<XmpSchema>, type: str) -> bool {
     let x = plain_type(type)
     while x.starts_with("bag ") || x.starts_with("seq ") || x.starts_with("alt ") { x = x[4..].clone() }
     if basic_type(x) { return true }
@@ -257,7 +257,7 @@ priv fn date_millis(year: i64, month: i64, day: i64, h: i64, m: i64, s: i64, off
 }
 
 /// Whether a value has its type.
-priv fn XmpTypes.fits(t: XmpTypes, s: Option<XmpSchema>, n: XmpNode, type: str, depth: u64) -> bool {
+fn XmpTypes.fits(t: XmpTypes, s: Option<XmpSchema>, n: XmpNode, type: str, depth: u64) -> bool {
     if depth > 40 { return true }
     let x = plain_type(type)
     if x == "any" { return true }
@@ -285,7 +285,7 @@ priv fn XmpTypes.fits(t: XmpTypes, s: Option<XmpSchema>, n: XmpNode, type: str, 
 }
 
 /// A user's type without fields is text.
-priv fn XmpTypes.fits_struct(t: XmpTypes, s: Option<XmpSchema>, n: XmpNode, def: XmpStruct, depth: u64) -> bool {
+fn XmpTypes.fits_struct(t: XmpTypes, s: Option<XmpSchema>, n: XmpNode, def: XmpStruct, depth: u64) -> bool {
     if def.fields.len() == 0 { return n.form is .Simple }
     if !(n.form is .Struct) { return false }
     for c in n.kids {
@@ -301,7 +301,7 @@ priv fn kid_value(n: XmpNode, ns: str, key: str) -> Option<str> {
 }
 
 /// The schemas a packet's extension container defines, by namespace. `outer` is the document's.
-priv fn XmpTypes.extensions(t: XmpTypes, p: XmpPacket, outer: Map<str, XmpSchema>) -> Map<str, XmpSchema> {
+fn XmpTypes.extensions(t: XmpTypes, p: XmpPacket, outer: Map<str, XmpSchema>) -> Map<str, XmpSchema> {
     let out: Map<str, XmpSchema> = Map.new()
     let .Some(c) = p.prop(NS_EXTENSION, "schemas") else { return out }
     if !c.is_array() { return out }
@@ -409,6 +409,7 @@ priv fn error_text(e: Error) -> str {
         .Invalid(s) | .Unsupported(s) | .Limit(s) => s.clone()
         .WrongPassword => "wrong password"
         .NotRecipient(_) => "encrypted to other certificates"
+        .Tampered(s) => s.clone()
     }
 }
 
@@ -470,7 +471,7 @@ priv fn Pdfa.schema_type(mut v: Pdfa, t: XmpTypes, s: Option<XmpSchema>, n: XmpN
     if kid_value(n, ns, "valueType") is .Some(x) { if !t.known(s, x) { v.bad_schema(rule, "an extension schema uses the undefined type $x") } }
 }
 
-priv fn Pdfa.check_extensions(mut v: Pdfa, t: XmpTypes, c: XmpNode, own: Map<str, XmpSchema>) {
+fn Pdfa.check_extensions(mut v: Pdfa, t: XmpTypes, c: XmpNode, own: Map<str, XmpSchema>) {
     if !(c.form is .Bag) || c.prefix != "pdfaExtension" { v.bad_schema(1, "the extension schemas aren't a bag pdfaExtension:schemas") }
     if !c.is_array() { return }
     for n in c.kids {

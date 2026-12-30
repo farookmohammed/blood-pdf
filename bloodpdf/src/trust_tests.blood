@@ -1,0 +1,253 @@
+namespace bloodpdf
+
+test "NIST's certificate chain tests" {
+    let data = unpack_data(PKITS_FILES)
+    let files: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let n = be_uint(data, at, 4)
+        files.push(data.view_of()[at + 4..at + 4 + n].to_vec())
+        at += 4 + n
+    }
+    let wrong: Vec<str> = []
+    for line in std.text.from_utf8_lossy(unpack_data(PKITS_TESTS)).lines() {
+        let p = line.split(" ")
+        let certs: Vec<Certificate> = []
+        let bad = false
+        for i in p[2].split(",") {
+            let c = try Certificate.parse(files[std.num.parse_u64(i)?])
+            if move c is .Ok(x) { certs.push(x) } else { bad = true }
+        }
+        let crls: Vec<Vec<u8>> = []
+        for i in p[3].split(",") { crls.push(files[std.num.parse_u64(i)?].clone()) }
+        let o = TrustOptions { roots: [certs[0].clone()], now: Date { year: 2026, month: 6 }, others: certs.clone(), crls, need_revocation: true }
+        let r = check_certificate(certs[certs.len() - 1], .Any, o)
+        if (r.trusted && !bad) != (p[1] == "good") { wrong.push("${p[0]} should be ${p[1]}: ${std.text.join(r.problems, "; ")}") }
+    }
+    for w in wrong { let _ = dbg(w.clone()) }
+    assert wrong.len() == 0
+}
+
+priv fn cert_of(name: str) -> Certificate fails { Error } {
+    for c in read_certificates(unpack_data(FX_TRUST_CERTS))? { if c.subject == name { return c.clone() } }
+    fail .Invalid("no test certificate $name")
+}
+
+priv fn on(year: u32, month: u32, day: u32) -> Date { Date { year, month, day } }
+
+priv fn trust(now: Date) -> TrustOptions fails { Error } { TrustOptions { roots: [cert_of("Root")?], now, others: [cert_of("CA")?, cert_of("Not a CA")?, cert_of("Second CA")?, cert_of("Edwards CA")?] } }
+
+priv fn says(r: TrustReport, what: str) -> bool {
+    for p in r.problems { if p.contains(what) { return true } }
+    false
+}
+
+test "dates convert both ways" {
+    assert on(1970, 1, 1).to_unix() == 0 && on(2000, 3, 1).to_unix() == 951868800 && on(1969, 12, 31).to_unix() == -86400
+    for t in [0i64, 951782400, 951868799, 1772323199, 4102444800, -1] { assert Date.from_unix(t).to_unix() == t }
+    assert (parse_asn1_time("491231235959Z") ?? Date { year: 0 }).year == 2049 && (parse_asn1_time("500101000000Z") ?? Date { year: 0 }).year == 1950
+    assert (parse_asn1_time("20260301000000.25Z") ?? Date { year: 0 }).month == 3
+    assert parse_asn1_time("2603010000Z") is .None && parse_asn1_time("20260301000000+01") is .None
+    let zone = Date { year: 2026, hour: 5, offset_min: 330 }
+    assert zone.to_unix() == on(2026, 1, 1).to_unix() - 1800
+}
+
+test "each reason to refuse a certificate is found" {
+    let o = trust(on(2026, 3, 1))?
+    let good = check_certificate(cert_of("Signer")?, .Sign, o)
+    assert good.trusted && good.chain.len() == 3 && good.chain[2].subject == "Root" && !good.revocation_known()
+    for x in [
+        ("Signer", Purpose.Encrypt, "not meant for encryption"), ("Encrypt only", .Sign, "not meant for signing"), ("Web server", .Sign, "not meant for signing documents")
+        ("Below not a CA", .Sign, "may not issue"), ("Too deep", .Sign, "more issuers below"), ("Small key", .Sign, "under 2048 bits")
+        ("Unknown extension", .Sign, "unknown critical extension 1.2.3.4"), ("Other root", .Any, "not a trusted root"), ("Signer", .Timestamp, "not meant for time stamps")
+    ] {
+        let r = check_certificate(cert_of(x.0)?, x.1, o)
+        assert !r.trusted && says(r, x.2)
+    }
+    for x in [("Document signer", Purpose.Sign), ("Encrypt only", .Encrypt), ("Short TSA", .Timestamp), ("Below Edwards", .Sign), ("Root", .Any)] {
+        assert check_certificate(cert_of(x.0)?, x.1, o).trusted
+    }
+    assert says(check_certificate(cert_of("Signer")?, .Sign, trust(on(2026, 6, 2))?), "expired on 2026-06-01")
+    assert says(check_certificate(cert_of("Signer")?, .Sign, trust(on(2025, 6, 2))?), "not valid before 2026-01-01")
+    assert says(check_certificate(cert_of("Signer")?, .Sign, TrustOptions { roots: [cert_of("Other root")?], now: on(2026, 3, 1) }), "no trusted issuer")
+    let loose = trust(on(2026, 3, 1))?
+    loose.allow_weak = true
+    loose.usages = ["1.3.6.1.5.5.7.3.1"]
+    assert check_certificate(cert_of("Small key")?, .Sign, loose).trusted && check_certificate(cert_of("Web server")?, .Sign, loose).trusted
+    assert is_weak_hash(alg_hash(algorithm("1.2.840.10045.4.1", [])))
+}
+
+test "a changed certificate has no issuer" {
+    let c = cert_of("Signer")?
+    let raw = c.raw.clone()
+    let at = find_bytes(raw, 0, "Signer")
+    raw[at] = 'J'
+    assert says(check_certificate(Certificate.parse(raw)?, .Sign, trust(on(2026, 3, 1))?), "no trusted issuer")
+}
+
+test "revocation lists and OCSP" {
+    let c = cert_of("Signer")?
+    let ask = trust(on(2026, 3, 1))?
+    ask.need_revocation = true
+    assert says(check_certificate(c, .Sign, ask), "nothing current")
+    for f in [FX_OCSP_GOOD, FX_OCSP_HELPER] {
+        let o = trust(on(2026, 3, 1))?
+        o.need_revocation = true
+        o.crls = [unpack_data(FX_CRL_ROOT)]
+        o.ocsps = [unpack_data(f)]
+        assert is_ocsp_response(o.ocsps[0]) && !is_crl(o.ocsps[0]) && is_crl(o.crls[0])
+        let r = check_certificate(c, .Sign, o)
+        assert r.trusted && r.revocation_known()
+        // Out of date a month later.
+        o.now = on(2026, 4, 1)
+        assert !check_certificate(c, .Sign, o).trusted
+    }
+    let o = trust(on(2026, 3, 1))?
+    o.crls = [unpack_data(FX_CRL_CA)]
+    assert check_certificate(c, .Sign, o).revocation[0] is .Good
+    // Someone who may not speak for the issuer.
+    o.crls = []
+    o.ocsps = [unpack_data(FX_OCSP_FAKE)]
+    assert check_certificate(c, .Sign, o).revocation[0] is .Unknown
+    o.ocsps = [unpack_data(FX_OCSP_REVOKED)]
+    assert says(check_certificate(c, .Sign, o), "revoked on 2026-02-10 (key compromised)")
+    // Changed lists count for nothing.
+    let bad = unpack_data(FX_CRL_CA)
+    bad[60] = bad[60] ^ 1
+    o.ocsps = []
+    o.crls = [bad]
+    assert check_certificate(c, .Sign, o).revocation[0] is .Unknown
+}
+
+test "where to ask about a certificate" {
+    let c = cert_of("Signer")?
+    assert c.ocsp_urls() == ["http://ocsp.example.test/"] && c.crl_urls() == ["http://example.test/ca.crl"] && c.issuer_urls() == ["http://example.test/ca.crt"]
+    assert cert_of("CA")?.ocsp_urls().len() == 0
+    assert contains_bytes(ocsp_request(c, cert_of("CA")?), c.serial_der)
+}
+
+test "a trusted time stamp keeps a signature valid after its certificate expires" {
+    let root = cert_of("Root")?
+    let d = open(unpack_data(FX_SIG_PLAIN))?
+    let s = d.signatures()[0].clone()
+    let r = d.check_trust(s, trust(on(2026, 3, 1))?)
+    assert r.valid && r.stamps.len() == 0
+    assert !d.check_trust(s, trust(on(2026, 9, 1))?).valid
+    // The certificates in the file don't make themselves trusted.
+    assert !d.check_trust(s, TrustOptions { roots: [], now: on(2026, 3, 1) }).valid
+    d = open(unpack_data(FX_SIG_STAMPED))?
+    s = d.signatures()[0].clone()
+    r = d.check_trust(s, TrustOptions { roots: [root.clone()], now: on(2026, 9, 1) })
+    assert r.valid && r.stamps.len() == 1 && r.stamps[0].time.month == 3
+    if r.report is .Some(x) { assert x.time.to_unix() == on(2026, 3, 1).to_unix() } else { assert false }
+    // The authority's own certificate has expired.
+    assert !d.check_trust(s, TrustOptions { roots: [root.clone()], now: on(2027, 2, 1) }).valid
+}
+
+test "revocation counts from its date, not from when it is known" {
+    let d = open(unpack_data(FX_SIG_STAMPED))?
+    let s = d.signatures()[0].clone()
+    for x in [(FX_CRL_EARLY, false), (FX_CRL_LATE, true)] {
+        let o = trust(on(2026, 5, 10))?
+        o.crls = [unpack_data(x.0)]
+        assert d.check_trust(s, o).valid == x.1
+    }
+    // Without a trusted time stamp, there's no telling that the signature came first.
+    let p = open(unpack_data(FX_SIG_PLAIN))?
+    let o = trust(on(2026, 5, 10))?
+    o.crls = [unpack_data(FX_CRL_LATE)]
+    assert !p.check_trust(p.signatures()[0], o).valid
+}
+
+test "revocation data inside the file is used" {
+    for f in [FX_SIG_ADOBE, FX_SIG_STORE, FX_SIG_ARCHIVE] {
+        let d = open(unpack_data(f))?
+        let s = d.signatures()[0].clone()
+        let o = TrustOptions { roots: [cert_of("Root")?], now: on(2026, 12, 15) }
+        let r = d.check_trust(s, o)
+        assert r.valid
+        if r.report is .Some(x) { assert x.revocation_known() } else { assert false }
+    }
+}
+
+test "a document time stamp renews the ones before it" {
+    let d = open(unpack_data(FX_SIG_ARCHIVE))?
+    let all = d.signatures()
+    assert all.len() == 2 && all[1].is_timestamp()
+    let o = TrustOptions { roots: [cert_of("Root")?], now: on(2040, 1, 1) }
+    let r = d.check_trust(all[0], o)
+    assert r.valid && r.stamps.len() == 2 && r.stamps[0].document && !r.stamps[1].document
+    assert d.check_trust(all[1], o).valid
+    let store = open(unpack_data(FX_SIG_STORE))?
+    assert !store.check_trust(store.signatures()[0], o).valid
+    // A changed file loses the later stamp's proof as well.
+    let b = unpack_data(FX_SIG_ARCHIVE)
+    b[60] = b[60] ^ 1
+    let bad = open(b)?
+    assert !bad.check_trust(bad.signatures()[0], o).valid
+}
+
+/// What a time stamp authority would answer, made with a signer's key.
+priv fn stamp_answer(request: [u8], k: Signer, time: str) -> Vec<u8> fails { Error } {
+    let q = der_kids(request, der_at(request, 0, request.len())?)?
+    let info = der_join(0x30, [der(2, [1]), der_oid("1.2.3"), raw_of(request, q[1]).to_vec(), der(2, [77]), der(0x18, std.bytes.of_str(time)), raw_of(request, q[2]).to_vec()])
+    der_join(0x30, [der(0x30, der(2, [0])), k.sign_content(OID_TST, .Some(info.clone()), info)?])
+}
+
+test "time stamps can be added to signatures and documents" {
+    let tsa = Signer.from_pem(unpack_data(FX_PEM_TSA))?
+    let k = Signer.from_pem(unpack_data(FX_PEM_SIGNER))?
+    let d = open(unpack_data(FX_PDF_RL))?
+    let nonce: Vec<u8> = [0, 200, 3, 4]
+    let p = d.prepare_signature("S", SignInfo {})?
+    let cms = k.sign(p.data())?
+    let value = signature_value(cms)?
+    let answer = stamp_answer(timestamp_request(value, nonce), tsa, "20260301000000Z")?
+    assert (try timestamp_token(answer, value, [1])) is .Err(.Invalid(_)) && (try timestamp_token(answer, cms, nonce)) is .Err(.Invalid(_))
+    let one = p.finish(add_signature_timestamp(cms, timestamp_token(answer, value, nonce)?)?)?
+    let e = open(one)?
+    let o = TrustOptions { roots: [cert_of("Root")?], now: on(2026, 9, 1) }
+    assert e.check_trust(e.signatures()[0], o).valid
+    // Store revocation data, then stamp the whole file.
+    e.add_validation_data(ValidationData { certs: [cert_of("CA")?], crls: [unpack_data(FX_CRL_CA), unpack_data(FX_CRL_CA)], ocsps: [unpack_data(FX_OCSP_GOOD)] })?
+    let q = e.prepare_timestamp("T")?
+    let two = q.finish(timestamp_token(stamp_answer(timestamp_request(q.data(), nonce), tsa, "20260302000000Z")?, q.data(), nonce)?)?
+    let f = open(two)?
+    let own = f.validation_data()
+    assert own.certs.len() == 1 && own.crls.len() == 1 && own.ocsps.len() == 1 && f.signature_certificates().len() == 3
+    let all = f.signatures()
+    assert all.len() == 2
+    let r = f.check_trust(all[0], o)
+    assert r.valid && r.stamps.len() == 2
+    if r.report is .Some(x) { assert x.revocation[0] is .Good } else { assert false }
+    assert f.check_trust(all[1], o).valid && all[1].check(two).covers_file
+}
+
+test "a refusal by the time stamp authority is passed on" {
+    let no = der_join(0x30, [der_join(0x30, [der(2, [2]), der(0x30, der(12, std.bytes.of_str("busy")))])])
+    if (try timestamp_token(no, "x", [])) is .Err(.Invalid(m)) { assert m.contains("busy") } else { assert false }
+}
+
+test "damaged revocation data fails cleanly" {
+    let c = cert_of("Signer")?
+    let o = trust(on(2026, 3, 1))?
+    for f in [FX_CRL_LATE, FX_OCSP_HELPER] {
+        let b = unpack_data(f)
+        for i in 0..b.len() / 23 {
+            let bad = b.clone()
+            bad[i * 23] = bad[i * 23] ^ 0x55
+            o.crls = [bad.clone(), b.view_of()[0..i * 23].to_vec()]
+            o.ocsps = [bad, b.view_of()[0..i * 23].to_vec()]
+            let r = check_certificate(c, .Sign, o)
+            assert r.chain.len() == 3
+        }
+    }
+}
+
+test "the readme's signature example works" {
+    let d = open(unpack_data(FX_PDF_RL))?
+    let signed = d.sign("Signature1", Signer.read([unpack_data(FX_PEM_SIGNER)], "")?, SignInfo {})?
+    let f = open(signed)?
+    let o = TrustOptions { roots: [cert_of("Root")?], now: Date { year: 2026, month: 3 } }
+    for s in f.signatures() { assert f.check_trust(s, o).valid }
+}

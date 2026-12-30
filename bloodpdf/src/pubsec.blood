@@ -15,13 +15,25 @@ pub struct Recipient {
 
 /// How to encrypt a document to certificates on save.
 pub struct CertEncryptOptions {
+    /// Who may open the document. Empty leaves it readable to all, and encrypts only the
+    /// attached files, to `attachments`.
     pub recipients: Vec<Recipient>
+    /// Who may open the attached files, when that isn't everyone in `recipients`. Someone who
+    /// is only in this list can't open the document to get at them.
+    pub attachments: Vec<Recipient> = []
     pub cipher: Cipher = .Aes256
     /// Key length for RC4: 5 to 16 bytes.
     pub key_len: u64 = 16
     pub encrypt_metadata: bool = true
     /// Use OAEP padding for RSA recipients. It is the better padding, but few programs read it.
     pub oaep: bool = false
+    /// Add an integrity code; see `EncryptOptions.mac`.
+    pub mac: bool = false
+    /// Refuse recipients whose certificate this doesn't trust for encryption, such as one that
+    /// has expired or was revoked.
+    pub trust: Option<TrustOptions> = .None
+    /// Accept certificates that say they are not for encryption.
+    pub any_usage: bool = false
     /// Unpredictable bytes from the caller, at least 32; see `EncryptOptions.entropy`.
     pub entropy: Vec<u8>
 }
@@ -147,19 +159,33 @@ fn rsa_encrypt(k: RsaKey, m: [u8], oaep: bool, mut rng: Rng) -> Vec<u8> fails { 
     out
 }
 
+/// The message in PKCS#1 v1.5 encryption padding. It reads all of it whatever it finds, so that
+/// the time taken doesn't tell where the padding is wrong.
+priv fn pkcs1_message(em: [u8]) -> Option<Vec<u8>> {
+    if em.len() < 11 { return .None }
+    let bad = em[0].to_u64() | (em[1] ^ 2).to_u64()
+    let open: u64 = 0
+    let at: u64 = 0
+    for i in 2..em.len() {
+        let zero = std.crypto.ct_is_zero_u64(em[i].to_u64())
+        at = std.crypto.ct_select_u64(zero & (1 - open), i, at)
+        open = open | zero
+    }
+    bad = bad | (1 - open) | std.crypto.ct_is_zero_u64(at / 10)
+    if bad != 0 { return .None }
+    .Some(em[at + 1..].to_vec())
+}
+
 /// `alg` is the DER algorithm identifier that says how the padding was made.
 priv fn rsa_decrypt(k: RsaKey, alg: [u8], data: [u8]) -> Option<Vec<u8>> fails { Error } {
     let n = trimmed(k.n)
     if data.len() > n.len() + 1 || n.len() > 2048 || k.d.len() == 0 { return .None }
-    let em = big_bytes(mod_pow(big(data), k.d, big(n)), n.len())
+    let em = rsa_private(k, data)
+    if em.len() != n.len() { return .None }
     let a = der_kids(alg, der_at(alg, 0, alg.len())?)?
     let o = if a.len() > 0 { oid(alg, a[0]) } else { "" }
     if o == OID_RSA {
-        if em.len() < 11 || em[0] != 0 || em[1] != 2 { return .None }
-        let i: u64 = 2
-        while i < em.len() && em[i] != 0 { i += 1 }
-        if i < 10 || i >= em.len() { return .None }
-        return .Some(em.view_of()[i + 1..].to_vec())
+        return pkcs1_message(em)
     }
     if o != OID_OAEP { fail .Unsupported("key encryption algorithm $o") }
     let (how, mask): (str, str) = ("SHA-1", "SHA-1")
@@ -266,7 +292,7 @@ priv fn shared_secret(k: PrivateKey, peer: [u8]) -> Vec<u8> fails { Error } {
         .Ec(o, x) => {
             let .Some(c) = curve_named(o) else { fail .Unsupported("elliptic curve $o") }
             let .Some(q) = c.point(peer) else { fail .Invalid("the envelope's key is not on the recipient's curve") }
-            big_bytes(c.x_of(c.times(rem_of(big(x), c.n), q)), c.size)
+            c.secret_times(x, q).0
         }
         .X25519(x) => {
             if peer.len() != 32 || x.len() != 32 { fail .Invalid("bad X25519 key") }
@@ -396,10 +422,14 @@ fn make_envelope(content: [u8], c: Certificate, oaep: bool, mut rng: Rng) -> Vec
             kind = algorithm(OID_X25519, [])
         } else {
             let .Some(v) = curve_named(c.curve) else { fail .Unsupported("elliptic curve ${c.curve}") }
-            let one = std.bigint.BigInt.one()
-            let x = rem_of(big(rng.take(v.size + 16)), v.n.sub(one)).add(one)
-            point.push_bytes(v.point_bytes(v.times(x, v.g)))
-            own = .Ec(c.curve.clone(), big_bytes(x, v.size))
+            let .Some(q) = Modulus.new(big_bytes(v.n, v.size)) else { fail .Unsupported("elliptic curve ${c.curve}") }
+            // Sixteen bytes more than the order make every key about equally likely.
+            let x = q.leave(q.enter(rng.take(v.size + 16)))
+            let (px, py) = v.secret_times(x, v.g)
+            point.push(4)
+            point.push_bytes(px)
+            point.push_bytes(py)
+            own = .Ec(c.curve.clone(), x)
             kind = algorithm(OID_EC, der_oid(c.curve))
         }
         let ukm = rng.take(16)
@@ -470,109 +500,188 @@ priv fn envelopes_of(d: Doc, m: Dict) -> Vec<Vec<u8>> {
     out
 }
 
-/// Works out the file key from the `/Encrypt` dictionary and the recipient's key.
+/// The key for one set of envelopes with the permissions that come with it, or `None` when
+/// none of them is for `k`.
+priv fn open_set(envelopes: [Vec<u8>], k: Signer, meta: bool, n: u64) -> Option<(Vec<u8>, Option<u32>)> fails { Error } {
+    if k.certs.len() == 0 { fail .Invalid("a private key without its certificate") }
+    for e in envelopes {
+        let .Some(x) = open_envelope(e, k)? else { continue }
+        if x.len() < 20 { fail .Invalid("the envelope's content is too short") }
+        let p: Option<u32> = if x.len() >= 24 { .Some(be_uint(x, 20, 4).to_u32()) } else { .None }
+        return .Some((file_key(x.view_of()[0..20], envelopes, meta, n), p))
+    }
+    .None
+}
+
+priv fn key_size(how: Cipher, bits: i64) -> u64 {
+    let b = if bits < 40 { bits * 8 } else { bits }
+    match how { .Aes128 => 16, .Aes256 => 32, _ => std.num.clamp(b / 8, 5, 16).to_u64() }
+}
+
+/// Works out the keys from the `/Encrypt` dictionary and the recipient's key. Each crypt filter
+/// can have recipients of its own; whoever can read the pages opens the document, and what is
+/// for others stays locked.
 fn open_pubsec(d: Doc, enc: Dict, key: Option<Signer>) -> Crypt fails { Error } {
     let v = d.get_int(enc, "V", 0)
     if v < 1 || v > 5 { fail .Unsupported("encryption version $v") }
     let c = Crypt {
-        v, r: 0, key: [], strings: .Rc4, streams: .Rc4, files: .Rc4, files_locked: false, named: [], p: -1
+        v, r: 0, key: [], strings: rc4_filter(), streams: rc4_filter(), files: rc4_filter(), named: [], p: -1
         encrypt_metadata: d.get_bool(enc, "EncryptMetadata", true), owner: false, dict: resolved_dict(d, enc, 0)
     }
-    let envelopes = envelopes_of(d, enc)
+    let shared = envelopes_of(d, enc)
     let bits = d.get_int(enc, "Length", if v == 1 { 40 } else { 128 })
     if v == 1 { bits = 40 }
-    let only_files = false
-    if v >= 4 {
-        c.read_filters(d, enc)
-        only_files = c.strings is .None && c.streams is .None
-        // The recipients are in the crypt filter, and there is one key for the whole file.
-        let used: Option<str> = .None
-        for k in ["StmF", "StrF", "EFF"] {
-            let n = d.get_name(enc, k)
-            if n == "" || n == "Identity" { continue }
-            let .Some(cf) = d.get_dict(enc, "CF") else { continue }
-            let .Some(f) = d.get_dict(cf, n) else { continue }
-            let mine = envelopes_of(d, f)
-            if used is .None {
-                if mine.len() > 0 { envelopes = mine }
-                c.encrypt_metadata = d.get_bool(f, "EncryptMetadata", true)
-                bits = d.get_int(f, "Length", bits)
-                used = .Some(n)
-            } else if mine.len() > 0 && mine != envelopes { fail .Unsupported("different recipients for parts of a file") }
-        }
-        if used is .None { return c }
-    }
-    if envelopes.len() == 0 { fail .Invalid("no recipients in the encryption dictionary") }
-    if bits < 40 { bits *= 8 }
-    let n: u64 = std.num.clamp(bits / 8, 5, 16).to_u64()
-    for how in [c.strings, c.streams, c.files] {
-        if how is .Aes128 { n = 16 }
-        if how is .Aes256 { n = 32 }
-    }
-    if key is .Some(k) {
-        if k.certs.len() == 0 { fail .Invalid("a private key without its certificate") }
-        for e in envelopes {
-            let .Some(x) = open_envelope(e, k)? else { continue }
-            if x.len() < 20 { fail .Invalid("the envelope's content is too short") }
-            c.key = file_key(x.view_of()[0..20], envelopes, c.encrypt_metadata, n)
-            c.owner = true
-            if x.len() >= 24 {
-                let p = be_uint(x, 20, 4).to_u32()
-                c.p = p.to_i32()
-                c.owner = (p & 2) != 0
+    if v < 4 {
+        if shared.len() == 0 { fail .Invalid("no recipients in the encryption dictionary") }
+        if key is .Some(k) {
+            if open_set(shared, k, c.encrypt_metadata, key_size(.Rc4, bits))? is .Some(got) {
+                c.set_key(got.0)
+                c.allow(got.1)
+                return c
             }
-            return c
+        }
+        fail .NotRecipient(recipient_names(shared))
+    }
+    c.read_filters(d, enc)
+    // The filter for the pages comes first; the document opens with its key.
+    let order: Vec<str> = []
+    for f in [c.streams.clone(), c.strings.clone(), c.files.clone()] { if !(f.cipher is .None) && !order.contains(f.name) { order.push(f.name.clone()) } }
+    let vital: u64 = order.len()
+    if c.files.name != c.streams.name && c.files.name != c.strings.name && !(c.files.cipher is .None) { vital -= 1 }
+    for f in c.named { if !(f.cipher is .None) && !order.contains(f.name) { order.push(f.name.clone()) } }
+    let past: Vec<(Vec<Vec<u8>>, u64, bool, Option<(Vec<u8>, Option<u32>)>)> = []
+    let first: Vec<Vec<u8>> = shared
+    for i in 0..order.len() {
+        let .Some(f) = d.get_dict(d.get_dict(enc, "CF") ?? Dict.new(), order[i]) else { continue }
+        let mine = envelopes_of(d, f)
+        if mine.len() == 0 { mine = first.clone() } else if first.len() == 0 { first = mine.clone() }
+        if mine.len() == 0 {
+            if i < vital { fail .Invalid("no recipients in the encryption dictionary") }
+            continue
+        }
+        let meta = d.get_bool(f, "EncryptMetadata", true)
+        if i == 0 { c.encrypt_metadata = meta }
+        let how: Cipher = .None
+        for x in c.named { if x.name == order[i] { how = x.cipher } }
+        let n = key_size(how, d.get_int(f, "Length", bits))
+        let got: Option<(Vec<u8>, Option<u32>)> = .None
+        let known = false
+        for x in past {
+            if x.1 == n && x.2 == meta && x.0 == mine {
+                got = x.3.clone()
+                known = true
+            }
+        }
+        if !known {
+            if key is .Some(k) { got = if i < vital { open_set(mine, k, meta, n)? } else { open_set(mine, k, meta, n) catch { _ => .None } } }
+            past.push((mine.clone(), n, meta, got.clone()))
+        }
+        if got is .None && i < vital { fail .NotRecipient(recipient_names(mine)) }
+        if got is .Some(g) {
+            if i == 0 {
+                c.key = g.0.clone()
+                c.allow(g.1)
+            }
+        }
+        let k: Vec<u8> = if got is .Some(g) { g.0.clone() } else { [] }
+        for j in 0..c.named.len() {
+            if c.named[j].name == order[i] {
+                c.named[j].key = k.clone()
+                c.named[j].locked = k.len() == 0
+            }
         }
     }
-    if !only_files { fail .NotRecipient(recipient_names(envelopes)) }
-    c.files_locked = true
+    for f in c.named {
+        if f.cipher is .None { continue }
+        if c.streams.name == f.name { c.streams = f.clone() }
+        if c.strings.name == f.name { c.strings = f.clone() }
+        if c.files.name == f.name { c.files = f.clone() }
+    }
     c
 }
 
-/// Builds the key and `/Encrypt` dictionary for a new encryption.
+/// What the permission bits in an envelope allow.
+priv fn Crypt.allow(mut c: Crypt, p: Option<u32>) {
+    c.owner = true
+    if p is .Some(x) {
+        c.p = x.to_i32()
+        c.owner = (x & 2) != 0
+    }
+}
+
+/// Envelopes for everyone in `to`, and the file key that they lead to.
+priv fn make_set(to: [Recipient], o: CertEncryptOptions, meta: bool, n: u64, mut rng: Rng) -> (Vec<u8>, Vec<Obj>) fails { Error } {
+    let seed = rng.take(20)
+    let envelopes: Vec<Vec<u8>> = []
+    for r in to {
+        if !o.any_usage && !r.cert.can_encrypt() { fail .Invalid("the certificate of ${r.cert.subject} is not meant for encryption") }
+        if o.trust is .Some(t) {
+            let how: Purpose = if o.any_usage { .Any } else { .Encrypt }
+            let seen = check_certificate(r.cert, how, t)
+            if !seen.trusted { fail .Invalid("a certificate that is not trusted: ${if seen.problems.len() > 0 { seen.problems[0] } else { r.cert.subject }}") }
+        }
+        let p = (if r.owner { Permissions {} } else { r.permissions }).to_bits()
+        if o.mac { p = need_mac(p) }
+        let bits = p.to_u32() | (if r.owner { 3 } else { 1 })
+        let content = seed.clone()
+        content.push_u32_be(bits)
+        envelopes.push(make_envelope(content, r.cert, o.oaep, mut rng)?)
+    }
+    let list: Vec<Obj> = []
+    for e in envelopes { list.push(.Str(e.clone())) }
+    (file_key(seed, envelopes, meta, n), list)
+}
+
+priv fn set_filter(cipher: Cipher, n: u64, event: str, list: Vec<Obj>, meta: bool) -> Obj {
+    let f = Dict.typed("CryptFilter")
+    f.set("CFM", name(if cipher is .Aes256 { "AESV3" } else { "AESV2" }))
+    f.set("AuthEvent", name(event))
+    f.set("Length", .Int((n * 8).to_i64()))
+    f.set("Recipients", .Arr(list.clone()))
+    // This handler looks for it in the filter; others in the dictionary itself.
+    f.set("EncryptMetadata", .Bool(meta))
+    .Dict(f)
+}
+
+/// Builds the keys and `/Encrypt` dictionary for a new encryption.
 fn make_pubsec(o: CertEncryptOptions, mut rng: Rng) -> Crypt fails { Error } {
     if o.entropy.len() < 32 { fail .Invalid("encryption needs at least 32 bytes of entropy") }
-    if o.recipients.len() == 0 { fail .Invalid("no recipients to encrypt to") }
+    if o.recipients.len() == 0 && o.attachments.len() == 0 { fail .Invalid("no recipients to encrypt to") }
     if o.cipher is .None { fail .Invalid("no cipher chosen") }
+    if o.mac && !(o.cipher is .Aes256) { fail .Invalid("an integrity code needs AES-256") }
+    if o.mac && o.recipients.len() == 0 { fail .Invalid("an integrity code needs a document that is encrypted as a whole") }
     let old = o.cipher is .Rc4
+    if old && o.attachments.len() > 0 { fail .Invalid("separate recipients for attachments need AES") }
     let n: u64 = match o.cipher { .Aes256 => 32, .Aes128 => 16, _ => std.num.clamp(o.key_len, 5, 16) }
     let v: i64 = match o.cipher { .Aes256 => 5, .Aes128 => 4, _ => if n == 5 { 1 } else { 2 } }
     // Only crypt filters can leave the metadata in the clear.
     let meta = o.encrypt_metadata || old
-    let seed = rng.take(20)
-    let envelopes: Vec<Vec<u8>> = []
-    for r in o.recipients {
-        let p = (if r.owner { Permissions {} } else { r.permissions }).to_bits().to_u32() | 1
-        if r.owner { p |= 2 }
-        let content = seed.clone()
-        content.push_u32_be(p)
-        envelopes.push(make_envelope(content, r.cert, o.oaep, mut rng)?)
-    }
-    let key = file_key(seed, envelopes, meta, n)
-    let list: Vec<Obj> = []
-    for e in envelopes { list.push(.Str(e.clone())) }
     let m = Dict.new()
     m.set("Filter", name("Adobe.PubSec"))
     m.set("SubFilter", name(if old { "adbe.pkcs7.s4" } else { "adbe.pkcs7.s5" }))
     m.set("V", .Int(v))
     m.set("Length", .Int((n * 8).to_i64()))
-    if old { m.set("Recipients", .Arr(list)) } else {
-        let f = Dict.typed("CryptFilter")
-        f.set("CFM", name(if n == 32 { "AESV3" } else { "AESV2" }))
-        f.set("AuthEvent", name("DocOpen"))
-        f.set("Length", .Int((n * 8).to_i64()))
-        f.set("Recipients", .Arr(list))
-        // This handler looks for it in the filter; others in the dictionary itself.
-        f.set("EncryptMetadata", .Bool(meta))
-        if !meta { m.set("EncryptMetadata", .Bool(false)) }
-        let cf = Dict.new()
-        cf.set("DefaultCryptFilter", .Dict(move f))
+    if o.mac { m.set("KDFSalt", .Str(rng.take(32))) }
+    if !meta { m.set("EncryptMetadata", .Bool(false)) }
+    let main = CryptFilter { name: "Identity" }
+    let cf = Dict.new()
+    if o.recipients.len() > 0 {
+        let (key, list) = make_set(o.recipients, o, meta, n, mut rng)?
+        main = CryptFilter { name: "DefaultCryptFilter", cipher: o.cipher, key }
+        if old { m.set("Recipients", .Arr(list)) } else { cf.set(main.name, set_filter(o.cipher, n, "DocOpen", list, meta)) }
+    }
+    let files = main.clone()
+    if o.attachments.len() > 0 {
+        let (key, list) = make_set(o.attachments, o, true, n, mut rng)?
+        files = CryptFilter { name: "DefEmbeddedFile", cipher: o.cipher, key }
+        cf.set(files.name, set_filter(o.cipher, n, "EFOpen", list, true))
+        m.set("EFF", name(files.name))
+    }
+    if !old {
         m.set("CF", .Dict(move cf))
-        m.set("StmF", name("DefaultCryptFilter"))
-        m.set("StrF", name("DefaultCryptFilter"))
+        m.set("StmF", name(main.name))
+        m.set("StrF", name(main.name))
     }
-    Crypt {
-        v, r: 0, key, strings: o.cipher, streams: o.cipher, files: o.cipher, files_locked: false, named: [], p: -1, encrypt_metadata: meta, owner: true
-        dict: m
-    }
+    let key = if o.recipients.len() > 0 { main.key.clone() } else { files.key.clone() }
+    Crypt { v, r: 0, key, strings: main.clone(), streams: main, files, named: [], p: -1, encrypt_metadata: meta, owner: true, dict: m }
 }

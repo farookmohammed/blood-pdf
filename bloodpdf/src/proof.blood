@@ -1,0 +1,210 @@
+/// Judging signatures as a whole: who signed, when that is proven to have happened, and whether
+/// the signer could be trusted then. Also the store of validation data that a file can carry
+/// (PDF 2.0, 12.8.4.3), which keeps signatures checkable after certificates expire.
+namespace bloodpdf
+
+/// Certificates and revocation data. In a file they are its document security store.
+pub struct ValidationData {
+    pub certs: Vec<Certificate> = []
+    pub crls: Vec<Vec<u8>> = []
+    pub ocsps: Vec<Vec<u8>> = []
+}
+
+/// A time stamp that says when a signature already existed.
+pub struct StampReport {
+    pub time: Date
+    /// The authority's own certificate, judged for making time stamps.
+    pub report: TrustReport
+    /// It covers the whole file up to then, instead of only one signature.
+    pub document: bool
+}
+
+pub struct SignatureTrust {
+    /// The data is unchanged, the signature genuine and the signer trusted.
+    pub valid: bool
+    /// Everything against it, in words.
+    pub problems: Vec<str>
+    pub check: SignatureCheck
+    /// The signer's certificate, judged for the earliest proven time, or for the current time
+    /// when no trusted time stamp proves an earlier one.
+    pub report: Option<TrustReport>
+    pub stamps: Vec<StampReport>
+}
+
+/// Whether this is a time stamp for the document instead of someone's signature.
+pub fn Signature.is_timestamp(s: Signature) -> bool { s.sub_filter == "ETSI.RFC3161" }
+
+priv fn Signature.end(s: Signature) -> u64 { if s.range.len() == 4 { s.range[2] + s.range[3] } else { 0 } }
+
+/// Judges a signature of this document, as it was opened. The file's own certificates and
+/// revocation data are used along with those in `o`; only `o.roots` are trusted.
+pub fn Doc.check_trust(d: Doc, s: Signature, o: TrustOptions) -> SignatureTrust {
+    let all = d.signatures()
+    let own = d.validation_data()
+    let e = Evidence { pool: o.others.clone(), crls: o.crls.clone(), ocsps: o.ocsps.clone() }
+    for x in own.certs { e.pool.push(x.clone()) }
+    for x in own.crls { e.crls.push(x.clone()) }
+    for x in own.ocsps { e.ocsps.push(x.clone()) }
+    for x in all { e.take_cms(x.contents) }
+    let r = SignatureTrust { valid: false, problems: [], check: s.check(d.original), report: .None, stamps: [] }
+    // Later time stamps cover this signature. Each one is judged for the time that the one after
+    // it proves, so the last counts for now.
+    let at = o.now.to_unix()
+    let later: Vec<Signature> = []
+    for x in all { if x.is_timestamp() && x.end() > s.end() && s.end() > 0 && x.range.len() == 4 { if x.range[0] == 0 { later.push(x.clone()) } } }
+    later.sort_by { (a: Signature, b: Signature) -> std.Ordering => b.end().cmp(a.end()) }
+    for x in later {
+        let c = x.check(d.original)
+        if !c.intact || !c.genuine { continue }
+        let t = try Stamp.read(x.contents)
+        if t is .Ok(st) { use_stamp(st, true, o, e, mut at, mut r.stamps) }
+    }
+    let m = try Cms.read(s.contents)
+    if m is .Ok(c) {
+        if find_attr(c.loose, OID_STAMP) is .Some(token) {
+            e.take_cms(token)
+            let t = try Stamp.read(token)
+            if t is .Ok(st) { if st.fits(c.sig) { use_stamp(st, false, o, e, mut at, mut r.stamps) } else { r.problems.push("its time stamp is for something else") } }
+            else { r.problems.push("its time stamp can't be read") }
+        }
+        let named = try c.names_signer()
+        if named is .Ok(true) {} else { r.problems.push("it names another certificate than the signer's") }
+    }
+    if r.check.problem != "" { r.problems.push(r.check.problem.clone()) }
+    else if !r.check.intact { r.problems.push("the signed data was changed") }
+    else if !r.check.genuine { r.problems.push("it doesn't fit the signer's certificate") }
+    if !o.allow_weak && is_weak_hash(r.check.digest) { r.problems.push("it uses ${r.check.digest}") }
+    if r.check.signer is .Some(c) {
+        let t = judge(c, if s.is_timestamp() { .Timestamp } else { .Sign }, o, e, at, 0)
+        for p in t.problems { r.problems.push(p.clone()) }
+        r.report = .Some(t)
+    } else if r.problems.len() == 0 { r.problems.push("the signer's certificate is missing") }
+    r.valid = r.problems.len() == 0
+    r
+}
+
+/// Judges a time stamp, and moves the time for what it covers back to its own if it can be trusted.
+priv fn use_stamp(s: Stamp, document: bool, o: TrustOptions, e: Evidence, mut at: i64, mut out: Vec<StampReport>) {
+    let .Some(when) = parse_asn1_time(s.time) else { return }
+    let .Some(k) = s.cms.signer else { return }
+    let report = judge(s.cms.certs[k], .Timestamp, o, e, at, 0)
+    if !o.allow_weak && (is_weak_hash(s.how) || is_weak_hash(s.cms.digest)) { report.problems.push("the time stamp uses a weak hash") }
+    let named = try s.cms.names_signer()
+    if named is .Ok(true) {} else { report.problems.push("the time stamp names another certificate than its signer's") }
+    if when.to_unix() > at + 300 { report.problems.push("the time stamp is from the future") }
+    report.trusted = report.problems.len() == 0
+    if report.trusted { at = std.num.min(at, when.to_unix()) }
+    out.push(StampReport { time: when, report, document })
+}
+
+/// Adds what a signature or time stamp brings along.
+priv fn Evidence.take_cms(mut e: Evidence, d: [u8]) {
+    let r = try Cms.read(d)
+    if r is .Ok(c) {
+        for x in c.certs { e.pool.push(x.clone()) }
+        for x in c.crls { e.crls.push(x.clone()) }
+        for x in c.ocsps { e.ocsps.push(x.clone()) }
+        if find_attr(c.loose, OID_STAMP) is .Some(t) { if t.len() < d.len() { e.take_cms(t) } }
+    }
+}
+
+/// All certificates that signatures and time stamps in the file bring along or the file stores.
+pub fn Doc.signature_certificates(d: Doc) -> Vec<Certificate> {
+    let e = Evidence { pool: d.validation_data().certs, crls: [], ocsps: [] }
+    for s in d.signatures() { e.take_cms(s.contents) }
+    let out: Vec<Certificate> = []
+    for c in e.pool {
+        let seen = false
+        for x in out { if x.raw == c.raw { seen = true } }
+        if !seen { out.push(c.clone()) }
+    }
+    out
+}
+
+/// What the file's document security store holds. Entries that can't be read are left out.
+pub fn Doc.validation_data(d: Doc) -> ValidationData {
+    let r = ValidationData {}
+    let raw = d.stored_data()
+    for x in raw.0 {
+        let c = try Certificate.parse(x)
+        if move c is .Ok(k) { r.certs.push(k) }
+    }
+    r.crls = raw.1.clone()
+    r.ocsps = raw.2.clone()
+    r
+}
+
+priv fn Doc.stored_data(d: Doc) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let (a, b, c): (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [], [])
+    if d.get(d.trailer, "Root") is .Dict(root) {
+        if d.get(root, "DSS") is .Dict(s) {
+            d.stored_list(s, "Certs", mut a)
+            d.stored_list(s, "CRLs", mut b)
+            d.stored_list(s, "OCSPs", mut c)
+            // Per signature; the data is usually in the lists above as well.
+            if d.get(s, "VRI") is .Dict(v) {
+                for x in v.vals {
+                    if d.resolve(x) is .Dict(one) {
+                        d.stored_list(one, "Cert", mut a)
+                        d.stored_list(one, "CRL", mut b)
+                        d.stored_list(one, "OCSP", mut c)
+                    }
+                }
+            }
+        }
+    }
+    (a, b, c)
+}
+
+priv fn Doc.stored_list(d: Doc, m: Dict, k: str, mut out: Vec<Vec<u8>>) {
+    let .Some(xs) = d.get_arr(m, k) else { return }
+    for x in xs {
+        if d.resolve(x) is .Stream(s) {
+            let b = try d.decode(s)
+            if b is .Ok(v) { if !out.contains(v) { out.push(v.clone()) } }
+        }
+    }
+}
+
+/// Adds certificates and revocation data to the file's document security store. Save with
+/// `save_incremental`, or by adding a time stamp, to keep the signatures.
+pub fn Doc.add_validation_data(mut d: Doc, v: ValidationData) fails { Error } {
+    let .Some(root) = d.root() else { fail .Invalid("no document catalog") }
+    let old = d.stored_data()
+    let certs: Vec<Vec<u8>> = []
+    for c in v.certs { certs.push(c.raw.clone()) }
+    let dss = d.own_dict(root, "DSS", "DSS")
+    d.store_more(dss, "Certs", certs, old.0)
+    d.store_more(dss, "CRLs", v.crls, old.1)
+    d.store_more(dss, "OCSPs", v.ocsps, old.2)
+    if d.version.0 < 2 {
+        // The store came with PDF 2.0; before that it's an extension of ETSI's.
+        let ext = d.own_dict(root, "Extensions", "")
+        let known = false
+        if d.dict_at(ext) is .Some(m) { known = m.has("ESIC") }
+        if !known {
+            let e = Dict.new()
+            e.set("BaseVersion", name("1.7"))
+            e.set("ExtensionLevel", .Int(5))
+            d.set_at(ext, "ESIC", .Dict(move e))
+        }
+    }
+}
+
+priv fn Doc.store_more(mut d: Doc, dss: Id, k: str, xs: [Vec<u8>], old: [Vec<u8>]) {
+    let list: Vec<Obj> = []
+    if d.dict_at(dss) is .Some(m) { if d.get_arr(m, k) is .Some(ys) { for y in ys { list.push(y.clone()) } } }
+    let done: Vec<Vec<u8>> = old.to_vec()
+    let more = false
+    for x in xs {
+        if done.contains(x) { continue }
+        done.push(x.clone())
+        more = true
+        list.push(d.add(.Stream(Stream { dict: Dict.new(), data: x.clone() })).obj())
+    }
+    if more { d.set_at(dss, k, .Arr(list)) }
+}
+
+/// Leaves room for a time stamp over the whole document. Send `timestamp_request(p.data(), nonce)`
+/// to an authority, and pass its answer through `timestamp_token` to `finish`.
+pub fn Doc.prepare_timestamp(mut d: Doc, field: str) -> Prepared fails { Error } { d.prepare_signature(field, SignInfo { sub_filter: "ETSI.RFC3161" })? }

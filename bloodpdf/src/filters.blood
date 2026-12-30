@@ -1,5 +1,5 @@
 /// Stream filters (PDF 32000-1, 7.4): decoding, encoding and predictors.
-/// The image codecs live in `ccitt`, `jpeg`, `jbig2` and `jpx`.
+/// Brotli has its own file, `brotli`, and the image codecs live in `ccitt`, `jpeg`, `jbig2` and `jpx`.
 namespace bloodpdf
 
 /// What is left of a stream once its byte-level filters are undone.
@@ -109,6 +109,7 @@ pub fn Doc.stream_data(d: Doc, id: Id) -> Vec<u8> fails { Error } {
 priv fn Doc.run_filter(d: Doc, n: str, data: [u8], parms: Dict) -> Vec<u8> fails { Error } {
     match n {
         "FlateDecode" => d.unpredict(inflate(data, d.max_decode)?, parms)?
+        "BrotliDecode" => d.unpredict(brotli_decode(data, d.max_decode)?, parms)?
         "LZWDecode" => d.unpredict(lzw_decode(data, d.get_int(parms, "EarlyChange", 1) != 0, d.max_decode)?, parms)?
         "ASCIIHexDecode" => ascii_hex_decode(data)
         "ASCII85Decode" => ascii85_decode(data)
