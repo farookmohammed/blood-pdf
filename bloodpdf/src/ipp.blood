@@ -1,0 +1,222 @@
+/// The Internet Printing Protocol (RFC 8010, RFC 8011), as bytes: the requests that print a
+/// file and ask about printers and jobs, and the answers. They travel as the body of an HTTP
+/// POST with the type `application/ipp`; the command line shows how.
+namespace bloodpdf
+
+/// One attribute. Each value has its own type tag.
+pub struct IppAttribute {
+    /// 1 operation, 2 job, 4 printer, 5 unsupported.
+    pub group: u8
+    pub name: str
+    pub values: Vec<(u8, Vec<u8>)>
+}
+
+pub struct IppMessage {
+    /// The operation of a request, the status of an answer.
+    pub code: u64
+    pub id: u64
+    pub attributes: Vec<IppAttribute>
+    /// What follows, such as the file to print.
+    pub data: Vec<u8>
+}
+
+const IPP_PRINT_JOB: u64 = 0x0002
+const IPP_CANCEL_JOB: u64 = 0x0008
+const IPP_JOB_ATTRIBUTES: u64 = 0x0009
+const IPP_PRINTER_ATTRIBUTES: u64 = 0x000B
+
+/// A request with the attributes that all of them start with.
+priv fn IppMessage.request(code: u64, uri: str, user: str) -> IppMessage {
+    let m = IppMessage { code, id: 1, attributes: [], data: [] }
+    m.add(1, "attributes-charset", 0x47, "utf-8")
+    m.add(1, "attributes-natural-language", 0x48, "en")
+    m.add(1, "printer-uri", 0x45, uri)
+    if user != "" { m.add(1, "requesting-user-name", 0x42, user) }
+    m
+}
+
+pub fn IppMessage.add(mut m: IppMessage, group: u8, name: str, tag: u8, value: str) {
+    m.attributes.push(IppAttribute { group, name: name.clone(), values: [(tag, std.bytes.of_str(value))] })
+}
+
+/// An integer (0x21) or enum (0x23).
+pub fn IppMessage.add_int(mut m: IppMessage, group: u8, name: str, tag: u8, value: i64) {
+    let b: Vec<u8> = []
+    push_be(mut b, value.to_u64() & 0xFFFF_FFFF, 4)
+    m.attributes.push(IppAttribute { group, name: name.clone(), values: [(tag, b)] })
+}
+
+/// Asks what a printer can do.
+pub fn ipp_printer_request(uri: str) -> IppMessage { IppMessage.request(IPP_PRINTER_ATTRIBUTES, uri, "") }
+
+/// Asks how a job is doing.
+pub fn ipp_job_request(uri: str, user: str, job: i64) -> IppMessage {
+    let m = IppMessage.request(IPP_JOB_ATTRIBUTES, uri, user)
+    m.attributes.push(IppAttribute { group: 1, name: "job-id", values: [(0x21, int_bytes(job))] })
+    m
+}
+
+pub fn ipp_cancel_request(uri: str, user: str, job: i64) -> IppMessage {
+    let m = ipp_job_request(uri, user, job)
+    m.code = IPP_CANCEL_JOB
+    m
+}
+
+/// Sends a file made by `Doc.print` with the same options. Sheets are in the file already in
+/// the right order and number, so the printer only needs to know the paper and the sides.
+pub fn ipp_print_request(uri: str, user: str, title: str, format: PrintFormat, o: PrintOptions, move file: Vec<u8>) -> IppMessage {
+    let m = IppMessage.request(IPP_PRINT_JOB, uri, user)
+    m.add(1, "job-name", 0x42, title)
+    m.add(1, "document-format", 0x49, format.mime())
+    let short = o.sides is .ShortEdge || o.booklet && !(o.sides is .LongEdge)
+    let sides = if o.sides is .One && !o.booklet { "one-sided" } else if short { "two-sided-short-edge" } else { "two-sided-long-edge" }
+    m.add(2, "sides", 0x44, sides)
+    if o.paper is .Some(p) { m.add(2, "media", 0x44, media_name(p.0, p.1)) }
+    if o.gray { m.add(2, "print-color-mode", 0x44, "monochrome") }
+    // The pages are laid out for the paper, so the printer mustn't scale them again.
+    m.add(2, "print-scaling", 0x44, "none")
+    m.data = file
+    m
+}
+
+pub fn PrintFormat.mime(f: PrintFormat) -> str {
+    match f { .Pdf => "application/pdf", .PostScript => "application/postscript", .PwgRaster => "image/pwg-raster" }
+}
+
+/// The best format a printer takes, by its answer to `ipp_printer_request`.
+pub fn IppMessage.best_format(m: IppMessage) -> Option<PrintFormat> {
+    let known = m.texts("document-format-supported")
+    for f in [PrintFormat.Pdf, PrintFormat.PostScript, PrintFormat.PwgRaster] { if known.contains(f.mime()) { return .Some(f) } }
+    .None
+}
+
+priv fn int_bytes(v: i64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    push_be(mut b, v.to_u64() & 0xFFFF_FFFF, 4)
+    b
+}
+
+priv fn push_be(mut out: Vec<u8>, v: u64, n: u64) { for i in 0..n { out.push(((v >> ((n - 1 - i) * 8)) & 255).to_u8()) } }
+
+pub fn IppMessage.encode(m: IppMessage) -> Vec<u8> {
+    let out: Vec<u8> = [2, 0]
+    push_be(mut out, m.code, 2)
+    push_be(mut out, m.id, 4)
+    let group: u8 = 0
+    for a in m.attributes {
+        if a.group != group {
+            out.push(a.group)
+            group = a.group
+        }
+        let first = true
+        for v in a.values {
+            out.push(v.0)
+            // Further values of the same attribute have no name.
+            let n: [u8] = if first { a.name } else { "" }
+            push_be(mut out, n.len(), 2)
+            out.push_bytes(n)
+            let len = std.num.min(v.1.len(), 32767)
+            push_be(mut out, len, 2)
+            out.push_bytes(v.1.view_of()[0..len])
+            first = false
+        }
+    }
+    out.push(3)
+    out.push_bytes(m.data)
+    out
+}
+
+/// Reads a request or an answer. The members of a collection are listed as its values.
+pub fn IppMessage.decode(d: [u8]) -> IppMessage fails { Error } {
+    if d.len() < 9 || d[0] == 0 || d[0] > 2 { fail .Invalid("not an IPP message") }
+    let m = IppMessage { code: u16_at(d, 2), id: u32_at(d, 4), attributes: [], data: [] }
+    let at: u64 = 8
+    let group: u8 = 0
+    while true {
+        if at >= d.len() { fail .Syntax { what: "the IPP message ends early", at } }
+        let t = d[at]
+        at += 1
+        if t == 3 { break }
+        if t < 16 {
+            group = t
+            continue
+        }
+        if at + 2 > d.len() { fail .Syntax { what: "the IPP message ends early", at } }
+        let n = u16_at(d, at)
+        at += 2
+        if at + n + 2 > d.len() { fail .Syntax { what: "the IPP message ends early", at } }
+        let name = std.text.from_utf8_lossy(d[at..at + n])
+        at += n
+        let len = u16_at(d, at)
+        at += 2
+        if at + len > d.len() { fail .Syntax { what: "the IPP message ends early", at } }
+        let v = d[at..at + len].to_vec()
+        at += len
+        if n > 0 || m.attributes.len() == 0 { m.attributes.push(IppAttribute { group, name, values: [(t, v)] }) } else {
+            let last = m.attributes.len() - 1
+            m.attributes[last].values.push((t, v))
+        }
+    }
+    m.data = d[at..].to_vec()
+    m
+}
+
+/// The values of an attribute as text; empty when it isn't there.
+pub fn IppMessage.texts(m: IppMessage, name: str) -> Vec<str> {
+    for a in m.attributes {
+        if a.name != name { continue }
+        let out: Vec<str> = []
+        for v in a.values { out.push(ipp_text(v.0, v.1)) }
+        return out
+    }
+    []
+}
+
+/// An integer or enum attribute.
+pub fn IppMessage.int(m: IppMessage, name: str) -> Option<i64> {
+    for a in m.attributes { if a.name == name && a.values.len() > 0 { if a.values[0].1.len() == 4 { return .Some(u32_at(a.values[0].1, 0).to_u32().to_i32().to_i64()) } } }
+    .None
+}
+
+fn ipp_text(tag: u8, v: [u8]) -> str {
+    if (tag == 0x21 || tag == 0x23) && v.len() == 4 { return "${signed(v, 0)}" }
+    if tag == 0x22 && v.len() == 1 { return if v[0] == 0 { "false" } else { "true" } }
+    if tag == 0x32 && v.len() == 9 { return "${signed(v, 0)}x${signed(v, 4)}${if v[8] == 3 { "dpi" } else { "dpcm" }}" }
+    if tag == 0x33 && v.len() == 8 { return "${signed(v, 0)}-${signed(v, 4)}" }
+    // Text with a language: the language, then the text, each after its length.
+    if (tag == 0x35 || tag == 0x36) && v.len() >= 4 {
+        let n = u16_at(v, 0)
+        if 4 + n <= v.len() { return std.text.from_utf8_lossy(v[4 + n..]) }
+    }
+    if tag >= 0x40 { return std.text.from_utf8_lossy(v) }
+    ""
+}
+
+priv fn signed(v: [u8], at: u64) -> i64 { u32_at(v, at).to_u32().to_i32().to_i64() }
+
+/// Whether an answer reports success.
+pub fn IppMessage.ok(m: IppMessage) -> bool { m.code < 0x0100 }
+
+/// What an answer's status means.
+pub fn IppMessage.problem(m: IppMessage) -> str {
+    let why = match m.code {
+        0x0400 => "bad request"
+        0x0401 => "forbidden"
+        0x0402 => "not authenticated"
+        0x0403 => "not authorized"
+        0x0404 => "not possible"
+        0x0406 => "not found"
+        0x0408 => "the file is too large"
+        0x040A => "the printer doesn't take this format"
+        0x040B => "the printer doesn't have the settings asked for"
+        0x0500 => "internal printer error"
+        0x0501 => "operation not supported"
+        0x0502 => "service unavailable"
+        0x0504 => "device error"
+        0x0506 => "the printer isn't accepting jobs"
+        0x0507 => "the printer is busy"
+        _ => "status ${m.code}"
+    }
+    let more = m.texts("status-message")
+    if more.len() > 0 { "$why (${more[0]})" } else { why }
+}

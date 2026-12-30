@@ -448,6 +448,10 @@ pub fn parse_page_list(s: str, count: u64) -> Vec<u64> fails { Error } {
 /// Its coordinate space is the page as shown, with the origin at the lower left.
 pub fn Doc.import_page_as_form(mut d: Doc, src: Doc, page: Id) -> Id {
     let im = Importer.new()
+    d.import_form_with(src, page, mut im)
+}
+
+fn Doc.import_form_with(mut d: Doc, src: Doc, page: Id, mut im: Importer) -> Id {
     let m = Dict.typed("XObject")
     m.set("Subtype", name("Form"))
     m.set("BBox", src.crop_box(page).obj())

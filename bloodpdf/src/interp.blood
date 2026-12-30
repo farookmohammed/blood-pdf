@@ -117,6 +117,8 @@ pub struct Interp {
     priv hidden: Vec<bool>
     /// Drawing for paper rather than the screen.
     priv printing: bool
+    /// The clip that streams start with, for a page placed on a sheet.
+    page_clip: u64
     priv tm: Matrix
     priv tlm: Matrix
     priv base: Matrix
@@ -155,7 +157,7 @@ priv fn State.new(ctm: Matrix) -> State {
 pub fn Interp.new(d: Doc, move fallbacks: Vec<Fallback>) -> Interp {
     Interp {
         out: Drawing.new(), st: State.new(Matrix {}), stack: [], spaces: [.Gray, .Rgb, .Cmyk, .Pattern(.None)], space_keys: Map.new()
-        font_keys: Map.new(), names: GlyphNames.load(), fallbacks, hidden_ocgs: d.hidden_layers(), hidden: [], printing: false
+        font_keys: Map.new(), names: GlyphNames.load(), fallbacks, hidden_ocgs: d.hidden_layers(), hidden: [], printing: false, page_clip: 0
         tm: Matrix {}, tlm: Matrix {}, base: Matrix {}, text_clip: .None, ops: 0, fixed_color: false
     }
 }
@@ -189,6 +191,7 @@ pub fn Interp.run_page(mut it: Interp, d: Doc, page: Id, ctm: Matrix) {
 /// Resets the graphics state for a fresh stream.
 pub fn Interp.start(mut it: Interp, ctm: Matrix) {
     it.st = State.new(ctm)
+    it.st.look.clip = it.page_clip
     it.stack.clear()
     it.base = ctm
     it.hidden.clear()

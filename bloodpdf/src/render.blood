@@ -22,6 +22,34 @@ struct Layer {
     knockout: bool
 }
 
+/// Everything a sheet or page is drawn on.
+fn Renderer.new(move base: Layer) -> Renderer {
+    let page = base.bx
+    let r = Renderer { layers: [], looks: [], clips: Map.new(), softs: Map.new(), outlines: Map.new(), page, depth: 0 }
+    r.layers.push(move base)
+    r
+}
+
+/// A layer filled with one opaque colour.
+fn Layer.paper(bx: Box2, c: Rgb) -> Layer {
+    let l = Layer.new(bx)
+    let v: [u8; 4] = [unit8(c.r), unit8(c.g), unit8(c.b), 255]
+    for i in 0..l.px.len() { l.px[i] = v[i % 4] }
+    l
+}
+
+/// The layer's pixels; with their alpha unless they are known to be opaque.
+fn Layer.to_raster(l: Layer, opaque: bool) -> Raster {
+    let n = l.bx.width() * l.bx.height()
+    let out = Raster.new(l.bx.width(), l.bx.height(), 3)
+    for i in 0..n { for c in 0..3 { out.data[i * 3 + c] = l.px[i * 4 + c] } }
+    if !opaque {
+        out.alpha = Vec.filled(n, 0)
+        for i in 0..n { out.alpha[i] = l.px[i * 4 + 3] }
+    }
+    out
+}
+
 fn Layer.new(bx: Box2) -> Layer { Layer { bx, px: Vec.filled(bx.width() * bx.height() * 4, 0), base: [], own: [], knockout: false } }
 
 /// Keeps only what `m` covers.
@@ -76,7 +104,7 @@ priv fn Interp.capture(mut it: Interp, d: Doc, s: Stream, ctm: Matrix, color: Op
     std.mem.replace(mut it.out.items, items)
 }
 
-priv fn Renderer.draw(mut r: Renderer, d: Doc, mut it: Interp, items: Vec<Item>) {
+fn Renderer.draw(mut r: Renderer, d: Doc, mut it: Interp, items: Vec<Item>) {
     let bottom = r.layers.len()
     for i in items { r.draw_item(d, mut it, i, bottom) }
     while r.layers.len() > bottom { r.close_group(d, mut it) }
