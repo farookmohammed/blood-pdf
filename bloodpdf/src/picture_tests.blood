@@ -1,0 +1,66 @@
+/// Picture files and barcodes against what other programs read.
+namespace bloodpdf
+
+/// The first place where two rows of bytes are further apart than `near`.
+priv fn first_off(a: [u8], b: [u8], near: i64) -> str {
+    if a.len() != b.len() { return "${a.len()} bytes, not ${b.len()}" }
+    for i in 0..a.len() {
+        let d = a[i].to_i64() - b[i].to_i64()
+        if d > near || d < -near { return "byte $i is ${a[i]}, not ${b[i]}" }
+    }
+    ""
+}
+
+test "BMP, GIF and TIFF files give the pixels that Pillow reads" {
+    let wrong: str = ""
+    for l in FX_PICTURES.split("\n") {
+        let p = l.split("|")
+        match try read_picture(unpack_data(p[2])) {
+            .Err(e) => { wrong.push("${p[0]}: ${e.show()}\n") }
+            .Ok(f) => {
+                let r = f.raster
+                if "${r.w}x${r.h}x${r.n}" != "27x19x${p[1]}" { wrong.push("${p[0]}: ${r.w}x${r.h}x${r.n}\n"); continue }
+                let m = first_off(r.data, unpack_data(p[3]), 1)
+                if m != "" { wrong.push("${p[0]}: $m\n") }
+                let see = unpack_data(p[4])
+                if see.len() > 0 { let a = first_off(r.alpha, see, 1); if a != "" { wrong.push("${p[0]} alpha: $a\n") } }
+                if p[0] == "BMP 24" || p[0] == "TIFF raw" { if f.dpi.0 < 143.9 || f.dpi.0 > 144.1 { wrong.push("${p[0]}: ${f.dpi.0} dpi\n") } }
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+test "damaged picture files fail or give a picture, and nothing worse" {
+    let read: i64 = 0
+    for l in FX_PICTURES.split("\n") {
+        let p = l.split("|")
+        let d = unpack_data(p[2])
+        for i in 0..40 {
+            let e = d.clone()
+            e[(i * 7919 + 13) % e.len()] ^= (i * 37 + 129).to_u8()
+            if (try read_picture(e)) is .Ok(_) { read += 1 }
+            if (try read_picture(d[0..d.len() * i / 40].to_vec())) is .Ok(_) { read += 1 }
+        }
+    }
+    assert read > 0
+}
+
+test "barcodes have the cells that another program could read" {
+    let wrong: str = ""
+    for l in FX_BARCODES.split("\n") {
+        let p = l.split("|")
+        let kind: BarcodeKind = match p[0] {
+            "qr" => .Qr, "pdf417" => .Pdf417, "datamatrix" => .DataMatrix, "code128" => .Code128, "code39" => .Code39
+            "codabar" => .Codabar, "ean13" => .Ean13, "ean8" => .Ean8, _ => .UpcA
+        }
+        let b = make_barcode(kind, p[2], BarcodeOptions { level: std.num.parse_i64(p[1]) ?? -1 })?
+        if "${b.w}x${b.h}" != "${p[3]}x${p[4]}" { wrong.push("${p[0]} ${p[2]}: ${b.w}x${b.h}\n"); continue }
+        let m = first_off(b.cells, unpack_data(p[5]), 0)
+        if m != "" { wrong.push("${p[0]} ${p[2]}: $m\n") }
+    }
+    assert wrong == ""
+    assert (try make_barcode(.Ean13, "12ab", BarcodeOptions {})) is .Err(_)
+    assert (try make_barcode(.Qr, "", BarcodeOptions {})) is .Err(_)
+    assert (try make_barcode(.Qr, "x".repeat(8000), BarcodeOptions {})) is .Err(_)
+}

@@ -96,7 +96,7 @@ fn doc_set_delay(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {
 }
 
 // pdf get Document.pageNum
-fn doc_page_num(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { if j.host.page is .Some(p) { .Num(p.to_f64()) } else { .Undef } }
+fn doc_page_num(mut j: Js, id: u32, a: Args) -> Val fails { Stop } { if j.host.page is .Some(p) { .Num(p.to_f64()) } else { .Num(0.0) } }
 
 // pdf set Document.pageNum
 fn doc_set_page_num(mut j: Js, id: u32, a: Args) -> Val fails { Stop } {

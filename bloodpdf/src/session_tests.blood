@@ -1,0 +1,248 @@
+/// Documents with scripts, and XFA forms, from opening to saving.
+namespace bloodpdf
+
+priv fn js_action(code: str) -> Obj {
+    let m = Dict.new()
+    m.set("S", name("JavaScript"))
+    m.set("JS", text(code))
+    .Dict(m)
+}
+
+priv fn actions(l: [(str, str)]) -> Obj {
+    let m = Dict.new()
+    for p in l { m.set(p.0, js_action(p.1)) }
+    .Dict(m)
+}
+
+/// An order form that adds up, with a script on nearly everything.
+priv fn order_form() -> Doc fails { Error } {
+    let d = Doc.new()
+    let p = d.add_page(300.0, 300.0)
+    let o = FieldOptions { size: 10.0, border: [0.5], background: [] }
+    let price = d.add_text_field(p, Rect.new(20.0, 250.0, 120.0, 270.0), "item.price", "", o)?
+    let count = d.add_text_field(p, Rect.new(20.0, 220.0, 120.0, 240.0), "item.count", "", o)?
+    let total = d.add_text_field(p, Rect.new(20.0, 190.0, 120.0, 210.0), "total", "", o)?
+    let day = d.add_text_field(p, Rect.new(20.0, 160.0, 120.0, 180.0), "day", "", o)?
+    let gift = d.add_checkbox(p, Rect.new(20.0, 130.0, 35.0, 145.0), "gift", false, o)?
+    let go = d.add_button(p, Rect.new(20.0, 90.0, 120.0, 115.0), "go", "Go", o)?
+    let _ = d.add_choice(p, Rect.new(150.0, 250.0, 280.0, 270.0), "size", [("s", "Small"), ("l", "Large")], ["s"], true, o)?
+    d.set_at(price, "AA", actions([("K", "AFNumber_Keystroke(2, 0, 0, 0, '\u{20ac}', true)"), ("F", "AFNumber_Format(2, 0, 0, 0, '\u{20ac}', true)")]))
+    d.set_at(count, "AA", actions([("K", "AFNumber_Keystroke(0, 0, 0, 0, '', true)"), ("V", "AFRange_Validate(true, 1, true, 100)")]))
+    d.set_at(total, "AA", actions([("C", "AFSimple_Calculate('PRD', 'item.price, item.count')"), ("F", "AFNumber_Format(2, 0, 0, 0, '', false)")]))
+    d.set_at(day, "AA", actions([("K", "AFDate_KeystrokeEx('dd.mm.yyyy')"), ("F", "AFDate_FormatEx('dd.mm.yyyy')")]))
+    d.set_at(go, "A", js_action("var a = app.response('Name?', 'Who'); app.alert(a + ' pays ' + this.getField('total').value); this.getField('size').value = 'l'"))
+    d.set_at(gift, "AA", actions([("U", "this.getField('gift').isBoxChecked(0) ? console.println('gift') : console.println('no gift')")]))
+    let root = d.root() ?? fail .Invalid("root")
+    let form = d.own_dict(root, "AcroForm", "")
+    d.set_at(form, "CO", .Arr([total.obj()]))
+    d.set_at(root, "OpenAction", js_action("app.alert('Welcome to page ' + (this.pageNum + 1) + ' of ' + this.numPages)"))
+    d.set_at(root, "AA", actions([("WC", "app.alert('Bye')")]))
+    d.set_at(p, "AA", actions([("O", "console.println('page open')"), ("C", "console.println('page close')")]))
+    d
+}
+
+/// What the scripts asked for since the last time, one after the other.
+priv fn said(mut s: Session) -> str {
+    let out: str = ""
+    for e in s.events() {
+        if out != "" { out.push("; ") }
+        out.push(e.show())
+    }
+    out
+}
+
+test "a form's scripts format, check and calculate" {
+    let s = Session.new(open(order_form()?.save(SaveOptions {})?)?, SessionOptions { answers: ["Ann"] })
+    s.open()
+    assert said(mut s) == "Alert: Welcome to page 1 of 1"
+    s.show_page(0)
+    assert said(mut s) == "page open"
+    s.fill("item.price", ["1234.5"])?
+    s.fill("item.count", ["3"])?
+    assert s.value("total") == .Some("3703.5")
+    // Out of range: the old value stays, and the person is told why.
+    let _ = said(mut s)
+    s.fill("item.count", ["500"])?
+    assert said(mut s).contains("greater than or equal to 1 and less than or equal to 100")
+    assert s.value("item.count") == .Some("3")
+    s.fill("day", ["5.3.2024"])?
+    assert s.value("day") == .Some("5.3.2024")
+    let _ = said(mut s)
+    s.fill("day", ["never"])?
+    assert said(mut s).contains("dd.mm.yyyy")
+    s.press("go", 0)?
+    assert said(mut s) == "Who: Name?, defaultValue=, label=, isPassword=0, length=2048; Alert: Ann pays 3703.5"
+    assert s.value("size") == .Some("l")
+    s.press("gift", 0)?
+    assert said(mut s) == "gift"
+    assert s.run("this.getField('item').getArray().map(f => f.name + '=' + f.value).join()") == .Ok("item.count=3,item.price=1234.5")
+    assert s.run("nothing.here") == .Err("ReferenceError: nothing is not defined")
+    s.hide_page(0)
+    assert said(mut s) == "page close"
+    let d = open(s.close().save(SaveOptions {})?)?
+    let got: str = ""
+    for f in d.fields() { got.push("${f.name}=${if f.value.len() > 0 { f.value[0].clone() } else { "" }} ") }
+    assert got == "item.price=1234.5 item.count=3 total=3703.5 day=5.3.2024 gift=Yes go= size=l "
+    // The page shows the total as the script writes it.
+    d.flatten_form()
+    let shown = d.page_text(d.pages()[0], TextOptions {})
+    assert shown.contains("3,703.50")
+    assert shown.contains("1,234.50")
+    assert shown.contains("05.03.2024")
+}
+
+test "typing, the mouse and time go through a form's scripts" {
+    let s = Session.new(order_form()?, SessionOptions {})
+    s.open()
+    s.show_page(0)
+    let _ = said(mut s)
+    // Into the price, with a letter that the keystroke script turns down.
+    s.mouse_down(0, 60.0, 260.0)
+    s.mouse_up(0, 60.0, 260.0)
+    s.typing("1x2")
+    s.key(9, false)
+    s.typing("2")
+    s.blur()
+    assert s.value("item.price") == .Some("12")
+    assert s.value("total") == .Some("24")
+    s.mouse_down(0, 25.0, 135.0)
+    s.mouse_up(0, 25.0, 135.0)
+    assert said(mut s).contains("gift")
+    assert s.run("var n = 0; var t = app.setInterval('n++; if (n == 3) app.clearInterval(t)', 1000); app.setTimeOut('console.println(1)', 2500); 1") == .Ok("1")
+    s.wait(2000.0)
+    assert said(mut s) == ""
+    s.wait(10000.0)
+    assert said(mut s) == "1"
+    assert s.run("n") == .Ok("3")
+}
+
+const XFA_ORDER: str = r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><config xmlns="http://www.xfa.org/schema/xci/2.8/"><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/2.8/"><subform name="order" layout="tb" locale="en_US">
+<pageSet><pageArea name="Page"><contentArea x="0.5in" y="0.5in" w="4in" h="4in"/><medium short="5in" long="5in"/></pageArea></pageSet>
+<variables><script name="help" contentType="application/x-javascript">var made = 0; function times(a, b) { made++; return a * b; }</script></variables>
+<field name="who" w="3in" h="0.3in"><ui><textEdit><border/></textEdit></ui><caption reserve="1in"><value><text>Name</text></value></caption></field>
+<field name="note" w="3in" h="0.3in"><ui><textEdit/></ui><bind match="none"/></field>
+<field name="gift" w="2in" h="0.3in"><ui><checkButton/></ui><caption placement="right" reserve="1in"><value><text>Gift</text></value></caption><items><integer>1</integer><integer>0</integer></items></field>
+<field name="size" w="3in" h="0.3in"><ui><choiceList/></ui><items><text>Small</text><text>Large</text></items><items save="1" presence="hidden"><text>s</text><text>l</text></items></field>
+<field name="code" w="1in" h="1in"><ui><barcode type="QRCode"/></ui></field>
+<subform name="line" layout="lr-tb" w="4in"><occur min="1" max="-1"/>
+<field name="what" w="1.5in" h="0.3in"><ui><textEdit/></ui></field>
+<field name="price" w="0.8in" h="0.3in"><ui><numericEdit/></ui><value><decimal/></value><format><picture>$z,zz9.99</picture></format></field>
+<field name="count" w="0.7in" h="0.3in"><ui><numericEdit/></ui><value><integer/></value></field>
+<field name="sum" w="0.9in" h="0.3in" access="readOnly"><ui><numericEdit/></ui><value><decimal/></value><calculate><script contentType="application/x-javascript">help.times(price.rawValue, count.rawValue)</script></calculate></field>
+</subform>
+<field name="total" w="4in" h="0.3in" access="readOnly"><ui><numericEdit/></ui><value><decimal/></value><format><picture>num{$z,zz9.99}</picture></format><calculate><script>Sum(line[*].sum)</script></calculate></field>
+<field name="more" w="1in" h="0.3in"><ui><button/></ui><caption><value><text>More</text></value></caption><event activity="click"><script contentType="application/x-javascript">_line.addInstance(1); xfa.host.messageBox("now " + _line.count);</script></event></field>
+</subform></template>
+<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><order><who>Ann &amp; Bo</who><size>l</size><code>HELLO</code><line><what>Pens</what><price>1.5</price><count>4</count></line><line><what>Ink</what><price>1200</price><count>2</count></line></order></xfa:data></xfa:datasets></xdp:xdp>"#
+
+/// A document whose form is this XDP file, as one stream or one for each packet.
+priv fn xfa_doc(xdp: str, parts: bool) -> Doc fails { Error } {
+    let d = Doc.new()
+    let _ = d.add_page(300.0, 300.0)
+    let root = d.root() ?? fail .Invalid("root")
+    let form = d.own_dict(root, "AcroForm", "")
+    if !parts {
+        let id = d.add(packet(xdp))
+        d.set_at(form, "XFA", id.obj())
+        return d
+    }
+    let l: Vec<Obj> = []
+    let at: u64 = 0
+    for p in [("preamble", "<config"), ("config", "<template"), ("template", "<xfa:datasets"), ("datasets", "</xdp:xdp"), ("postamble", "")] {
+        let to = if p.1 == "" { xdp.len() } else { std.text.find(xdp, p.1) ?? xdp.len() }
+        let id = d.add(packet(xdp[at..to]))
+        l.push(text(p.0))
+        l.push(id.obj())
+        at = to
+    }
+    d.set_at(form, "XFA", .Arr(l))
+    d
+}
+
+test "an XFA form merges its data, calculates and grows" {
+    let s = Session.new(xfa_doc(XFA_ORDER, true)?, SessionOptions {})
+    assert s.is_dynamic()
+    s.open()
+    assert said(mut s) == ""
+    assert s.value("order[0].who[0]") == .Some("Ann & Bo")
+    assert s.value("order[0].line[1].sum[0]") == .Some("2400")
+    assert s.value("order[0].total[0]") == .Some("2406")
+    assert s.page_count() == 1
+    s.fill("order[0].line[0].count[0]", ["10"])?
+    assert s.value("order[0].total[0]") == .Some("2415")
+    s.press("order[0].more[0]", 0)?
+    assert said(mut s).contains("now 3")
+    assert s.fields().contains("order[0].line[2].what[0]")
+    for _ in 0..12 { s.press("order[0].more[0]", 0)? }
+    assert s.page_count() > 1
+    assert (try s.fill("order[0].size[0]", ["Huge"])) is .Err(_)
+    assert (try s.fill("order[0].nobody[0]", ["x"])) is .Err(_)
+}
+
+test "a filled XFA form is saved and opened again" {
+    for parts in [true, false] {
+        let s = Session.new(xfa_doc(XFA_ORDER, parts)?, SessionOptions {})
+        s.open()
+        s.fill("order[0].who[0]", ["Zo\u{eb} <1>"])?
+        s.fill("order[0].note[0]", ["bound to nothing"])?
+        s.fill("order[0].gift[0]", ["1"])?
+        s.fill("order[0].size[0]", ["Small"])?
+        s.press("order[0].more[0]", 0)?
+        s.fill("order[0].line[2].what[0]", ["Paper"])?
+        s.fill("order[0].line[2].price[0]", ["3"])?
+        s.fill("order[0].line[2].count[0]", ["5"])?
+        let t = Session.new(open(s.close().save(SaveOptions {})?)?, SessionOptions {})
+        t.open()
+        let got: str = ""
+        for f in ["who[0]", "note[0]", "gift[0]", "size[0]", "line[2].what[0]", "line[2].sum[0]", "total[0]", "code[0]"] { got.push("${t.value("order[0].$f") ?? "?"}|") }
+        assert got == "Zo\u{eb} <1>|bound to nothing|1|s|Paper|15|2421|HELLO|"
+    }
+}
+
+test "an XFA form nobody changed keeps its bytes" {
+    let d = xfa_doc(XFA_ORDER, true)?
+    let before = d.xfa_packets()
+    let s = Session.new(d, SessionOptions {})
+    s.open()
+    assert s.close().xfa_packets() == before
+}
+
+test "typing and clicking fill in an XFA form" {
+    let s = Session.new(xfa_doc(XFA_ORDER, true)?, SessionOptions {})
+    s.open()
+    let h = s.page_size(0).1
+    // The first field is 36 points from the top, and its caption an inch wide.
+    s.mouse_down(0, 150.0, h - 46.0)
+    s.mouse_up(0, 150.0, h - 46.0)
+    s.key(35, false)
+    s.typing("!")
+    // On to the next field.
+    s.key(9, false)
+    s.typing("hi")
+    s.blur()
+    assert s.value("order[0].who[0]") == .Some("Ann & Bo!")
+    assert s.value("order[0].note[0]") == .Some("hi")
+    s.mouse_down(0, 42.0, h - 36.0 - 43.2 - 10.0)
+    s.mouse_up(0, 42.0, h - 36.0 - 43.2 - 10.0)
+    assert s.value("order[0].gift[0]") == .Some("1")
+}
+
+test "an XFA form turns into plain pages" {
+    let s = Session.new(xfa_doc(XFA_ORDER, true)?, SessionOptions {})
+    s.open()
+    s.flatten()
+    let d = open(s.close().save(SaveOptions {})?)?
+    assert !d.has_form()
+    let shown = d.page_text(d.pages()[0], TextOptions {})
+    let missing: str = ""
+    for w in ["Name", "Ann & Bo", "Large", "Pens", "$$1,200.00", "$$2,406.00", "More"] { if !shown.contains(w) { missing.push("$w ") } }
+    assert missing == ""
+    // The QR code is there: dark cells in its square, with light ones between.
+    let r = d.render(d.pages()[0], RenderOptions {})?
+    let dark: u64 = 0
+    let light: u64 = 0
+    for y in 124u64..192 { for x in 38u64..106 { if r.data[(y * r.w + x) * r.n] < 128 { dark += 1 } else { light += 1 } } }
+    assert dark > 800
+    assert light > 800
+}

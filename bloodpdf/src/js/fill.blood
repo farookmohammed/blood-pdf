@@ -219,11 +219,12 @@ pub fn Js.lift_mouse(mut j: Js, page: u64, x: f64, y: f64) fails { Stop } {
 
 /// Works a button, check box or radio button.
 pub fn Js.press(mut j: Js, f: u64, b: u64) fails { Stop } {
-    let _ = j.widget_event(f, b, "U", .MouseUp)?
     let kind = j.host.form[f].kind
-    if j.host.locked(f) { return }
-    if kind is .Checkbox { j.change_check(f, b, !j.host.is_on(f, b))? }
-    if kind is .Radio { if !j.host.is_on(f, b) { j.change_check(f, b, true)? } else if j.host.flags(f) & bloodpdf.FIELD_NO_TOGGLE_OFF == 0 { j.change_check(f, b, false)? } }
+    if !j.host.locked(f) {
+        if kind is .Checkbox { j.change_check(f, b, !j.host.is_on(f, b))? }
+        if kind is .Radio { if !j.host.is_on(f, b) { j.change_check(f, b, true)? } else if j.host.flags(f) & bloodpdf.FIELD_NO_TOGGLE_OFF == 0 { j.change_check(f, b, false)? } }
+    }
+    let _ = j.widget_event(f, b, "U", .MouseUp)?
 }
 
 /// Picks options of a list or combo box, as with the mouse.
