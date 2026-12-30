@@ -1,0 +1,637 @@
+/// JavaScript: Date. Local time is a fixed distance from UTC, `Js.zone`, given by the host.
+namespace bloodpdf.js
+
+const DAY: f64 = 86400000.0
+const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Days from 1970-01-01 to the first of a month; months may be out of range.
+pub fn day_of(y: f64, m: f64, d: f64) -> f64 {
+    if !(y.is_finite() && m.is_finite() && d.is_finite()) || y.abs() > 400000.0 || m.abs() > 4800000.0 { return std.f64.NAN }
+    let ym = y + std.f64.floor(m / 12.0)
+    let mn = m - std.f64.floor(m / 12.0) * 12.0
+    // Count years from March, so that leap days come last.
+    let yy = if mn < 2.0 { ym - 1.0 } else { ym }
+    let mm = if mn < 2.0 { mn + 10.0 } else { mn - 2.0 }
+    let days = 365.0 * yy + std.f64.floor(yy / 4.0) - std.f64.floor(yy / 100.0) + std.f64.floor(yy / 400.0) + std.f64.floor((153.0 * mm + 2.0) / 5.0) - 719468.0
+    days + d - 1.0
+}
+
+@derive(Copy)
+pub struct Parts { pub year: f64, pub month: f64, pub day: f64, pub hour: f64, pub min: f64, pub sec: f64, pub ms: f64, pub week: u64 }
+
+/// Year, month (from 0), day and time of a number of milliseconds.
+pub fn date_parts(t: f64) -> Parts {
+    let days = std.f64.floor(t / DAY)
+    let rest = t - days * DAY
+    let z = days + 719468.0
+    let era = std.f64.floor(z / 146097.0)
+    let doe = z - era * 146097.0
+    let yoe = std.f64.floor((doe - std.f64.floor(doe / 1460.0) + std.f64.floor(doe / 36524.0) - std.f64.floor(doe / 146096.0)) / 365.0)
+    let doy = doe - (365.0 * yoe + std.f64.floor(yoe / 4.0) - std.f64.floor(yoe / 100.0))
+    let mp = std.f64.floor((5.0 * doy + 2.0) / 153.0)
+    let day = doy - std.f64.floor((153.0 * mp + 2.0) / 5.0) + 1.0
+    let month = if mp < 10.0 { mp + 2.0 } else { mp - 10.0 }
+    let year = yoe + era * 400.0 + (if month < 2.0 { 1.0 } else { 0.0 })
+    let week = days + 4.0 - std.f64.floor((days + 4.0) / 7.0) * 7.0
+    Parts {
+        year, month, day, hour: std.f64.floor(rest / 3600000.0), min: std.f64.floor(rest / 60000.0) % 60.0
+        sec: std.f64.floor(rest / 1000.0) % 60.0, ms: rest % 1000.0, week: week.to_u64()
+    }
+}
+
+pub fn time_of(day: f64, h: f64, m: f64, s: f64, ms: f64) -> f64 {
+    if !(h.is_finite() && m.is_finite() && s.is_finite() && ms.is_finite()) { return std.f64.NAN }
+    day * DAY + h * 3600000.0 + m * 60000.0 + s * 1000.0 + ms
+}
+
+fn time_clip(t: f64) -> f64 { if !t.is_finite() || t.abs() > 8.64e15 { std.f64.NAN } else { t.trunc() + 0.0 } }
+
+fn two(mut s: str, x: f64) {
+    if x < 10.0 { s.push("0") }
+    s.push_u64(x.to_u64())
+}
+
+fn Js.date_words(j: Js, t: f64) -> str {
+    let p = date_parts(t + j.zone)
+    let s: str = "${DAYS[p.week]} ${MONTHS[p.month.to_u64()]} "
+    two(mut s, p.day)
+    s.push(" ")
+    push_year(mut s, p.year)
+    s
+}
+
+fn push_year(mut s: str, y: f64) {
+    if y < 0.0 { s.push("-") }
+    let t = "${y.abs().to_u64()}"
+    for _ in t.len()..(if y < 0.0 { 6u64 } else { 4 }) { s.push("0") }
+    s.push(t)
+}
+
+fn Js.time_words(j: Js, t: f64) -> str {
+    let p = date_parts(t + j.zone)
+    let s: str = ""
+    two(mut s, p.hour)
+    s.push(":")
+    two(mut s, p.min)
+    s.push(":")
+    two(mut s, p.sec)
+    let z = j.zone.abs() / 60000.0
+    s.push(if j.zone < 0.0 { " GMT-" } else { " GMT+" })
+    two(mut s, std.f64.floor(z / 60.0))
+    two(mut s, z % 60.0)
+    if j.zone == 0.0 { s.push(" (Coordinated Universal Time)") } else {
+        s.push(if j.zone < 0.0 { " (GMT-" } else { " (GMT+" })
+        two(mut s, std.f64.floor(z / 60.0))
+        s.push(":")
+        two(mut s, z % 60.0)
+        s.push(")")
+    }
+    s
+}
+
+fn iso_text(t: f64) -> str {
+    let p = date_parts(t)
+    let s: str = ""
+    if p.year < 0.0 || p.year > 9999.0 {
+        s.push(if p.year < 0.0 { "-" } else { "+" })
+        let y = "${p.year.abs().to_u64()}"
+        for _ in y.len()..6u64 { s.push("0") }
+        s.push(y)
+    } else { push_year(mut s, p.year) }
+    s.push("-")
+    two(mut s, p.month + 1.0)
+    s.push("-")
+    two(mut s, p.day)
+    s.push("T")
+    two(mut s, p.hour)
+    s.push(":")
+    two(mut s, p.min)
+    s.push(":")
+    two(mut s, p.sec)
+    s.push(".")
+    if p.ms < 100.0 { s.push("0") }
+    two(mut s, p.ms)
+    s.push("Z")
+    s
+}
+
+/// The standard form: `2014-05-09T21:48:50.123Z` and shorter.
+fn Js.parse_iso(j: Js, u: [u16]) -> Option<f64> {
+    let i: u64 = 0
+    let sign: f64 = 1.0
+    let wide: u64 = 4
+    if u.len() > 0 && (u[0] == '+' || u[0] == '-') {
+        sign = if u[0] == '-' { -1.0 } else { 1.0 }
+        i = 1
+        wide = 6
+    }
+    let v: [f64; 7] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let .Some(y) = fixed_digits(u, i, wide) else { return .None }
+    v[0] = y * sign
+    i += wide
+    if sign < 0.0 && y == 0.0 { return .None }
+    let n: u64 = 1
+    while n < 3 && i < u.len() && u[i] == '-' {
+        let .Some(x) = fixed_digits(u, i + 1, 2) else { return .None }
+        v[n] = x
+        n += 1
+        i += 3
+    }
+    let zone: f64 = 0.0
+    if i < u.len() && (u[i] == 'T' || u[i] == 't' || u[i] == ' ') {
+        zone = -j.zone
+        let .Some(h) = fixed_digits(u, i + 1, 2) else { return .None }
+        v[3] = h
+        i += 3
+        if i >= u.len() || u[i] != ':' { return .None }
+        let .Some(m) = fixed_digits(u, i + 1, 2) else { return .None }
+        v[4] = m
+        i += 3
+        if i < u.len() && u[i] == ':' {
+            let .Some(s) = fixed_digits(u, i + 1, 2) else { return .None }
+            v[5] = s
+            i += 3
+            if i < u.len() && (u[i] == '.' || u[i] == ',') {
+                i += 1
+                let scale: f64 = 100.0
+                if i >= u.len() || !is_digit(u[i]) { return .None }
+                while i < u.len() && is_digit(u[i]) {
+                    v[6] += (u[i] - '0').to_f64() * scale
+                    scale /= 10.0
+                    i += 1
+                }
+                v[6] = std.f64.floor(v[6] + 0.000001)
+            }
+        }
+        if i < u.len() {
+            if u[i] == 'Z' || u[i] == 'z' {
+                zone = 0.0
+                i += 1
+            } else if u[i] == '+' || u[i] == '-' {
+                let back = u[i] == '-'
+                let .Some(a) = fixed_digits(u, i + 1, 2) else { return .None }
+                i += 3
+                if i < u.len() && u[i] == ':' { i += 1 }
+                let .Some(b) = fixed_digits(u, i, 2) else { return .None }
+                i += 2
+                zone = (a * 60.0 + b) * 60000.0 * (if back { 1.0 } else { -1.0 })
+            }
+        }
+    }
+    if i != u.len() || v[1] < 1.0 || v[1] > 12.0 || v[2] < 1.0 || v[2] > days_in(v[0], v[1]) || v[3] > 24.0 || v[4] > 59.0 || v[5] > 59.0 { return .None }
+    if v[3] == 24.0 && (v[4] > 0.0 || v[5] > 0.0 || v[6] > 0.0) { return .None }
+    .Some(time_clip(time_of(day_of(v[0], v[1] - 1.0, v[2]), v[3], v[4], v[5], v[6]) + zone))
+}
+
+fn days_in(y: f64, m: f64) -> f64 { day_of(y, m, 1.0) - day_of(y, m - 1.0, 1.0) }
+
+fn fixed_digits(u: [u16], i: u64, n: u64) -> Option<f64> {
+    if i + n > u.len() { return .None }
+    let v: f64 = 0.0
+    for k in i..i + n {
+        if !is_digit(u[k]) { return .None }
+        v = v * 10.0 + (u[k] - '0').to_f64()
+    }
+    .Some(v)
+}
+
+/// Reads a date in the standard form, or in the loose forms that browsers take.
+pub fn Js.parse_date(j: Js, u: [u16]) -> f64 {
+    if j.parse_iso(u) is .Some(t) { return t }
+    let nums: Vec<f64> = []
+    let month = -1.0
+    let time: Vec<f64> = []
+    let pm: f64 = 0.0
+    let zone: Option<f64> = .None
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i]
+        if c == '(' {
+            let deep: u64 = 0
+            while i < u.len() {
+                if u[i] == '(' { deep += 1 } else if u[i] == ')' {
+                    deep -= 1
+                    if deep == 0 { break }
+                }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            let from = i
+            let v: f64 = 0.0
+            while i < u.len() && is_digit(u[i]) {
+                v = v * 10.0 + (u[i] - '0').to_f64()
+                i += 1
+            }
+            if i < u.len() && u[i] == ':' && time.len() < 3 {
+                time.push(v)
+                i += 1
+                // The part after the last colon comes next.
+                let w: f64 = 0.0
+                if i >= u.len() || !is_digit(u[i]) { return std.f64.NAN }
+                while i < u.len() && is_digit(u[i]) {
+                    w = w * 10.0 + (u[i] - '0').to_f64()
+                    i += 1
+                }
+                time.push(w)
+                if i + 1 < u.len() && u[i] == ':' && is_digit(u[i + 1]) {
+                    i += 1
+                    w = 0.0
+                    while i < u.len() && is_digit(u[i]) {
+                        w = w * 10.0 + (u[i] - '0').to_f64()
+                        i += 1
+                    }
+                    time.push(w)
+                    if i + 1 < u.len() && u[i] == '.' && is_digit(u[i + 1]) {
+                        i += 1
+                        let scale: f64 = 100.0
+                        w = 0.0
+                        while i < u.len() && is_digit(u[i]) {
+                            w += (u[i] - '0').to_f64() * scale
+                            scale /= 10.0
+                            i += 1
+                        }
+                        time.push(std.f64.floor(w + 0.000001))
+                    }
+                }
+                continue
+            }
+            if (zone is .Some(_) || time.len() > 0) && from > 0 && (u[from - 1] == '+' || u[from - 1] == '-') {
+                let off = if i - from <= 2 { v * 60.0 } else { std.f64.floor(v / 100.0) * 60.0 + v % 100.0 }
+                if i < u.len() && u[i] == ':' && i - from <= 2 {
+                    if fixed_digits(u, i + 1, 2) is .Some(m) {
+                        off += m
+                        i += 3
+                    }
+                }
+                zone = .Some(if u[from - 1] == '-' { -off } else { off })
+                continue
+            }
+            nums.push(v)
+            if nums.len() > 3 { return std.f64.NAN }
+            continue
+        }
+        if is_letter(c.to_u32()) {
+            let w: str = ""
+            while i < u.len() && is_letter(u[i].to_u32()) {
+                bloodpdf.push_cp(mut w, lower_code(u[i].to_u32()))
+                i += 1
+            }
+            if w == "am" || w == "pm" {
+                if time.len() == 0 { return std.f64.NAN }
+                pm = if w == "pm" { 2.0 } else { 1.0 }
+                continue
+            }
+            if w == "z" || w == "utc" || w == "gmt" || w == "ut" {
+                zone = .Some(0.0)
+                continue
+            }
+            if w == "t" && nums.len() > 0 { continue }
+            let known = false
+            let zones: [(str, f64); 8] = [("est", -300.0), ("edt", -240.0), ("cst", -360.0), ("cdt", -300.0), ("mst", -420.0), ("mdt", -360.0), ("pst", -480.0), ("pdt", -420.0)]
+            for p in zones {
+                if w == p.0 {
+                    zone = Option.Some(p.1)
+                    known = true
+                }
+            }
+            if known { continue }
+            if w.len() >= 3 {
+                for m in 0u64..12 {
+                    if w.starts_with(std.text.lower(MONTHS[m])) {
+                        month = m.to_f64()
+                        known = true
+                    }
+                }
+            }
+            // Other words may only come before the first number.
+            if !known && nums.len() > 0 { return std.f64.NAN }
+            continue
+        }
+        i += 1
+    }
+    let y: f64 = 2001.0
+    let m = month
+    let d: f64 = 1.0
+    if month >= 0.0 {
+        if nums.len() == 0 || nums.len() > 2 { return std.f64.NAN }
+        d = nums[0]
+        if nums.len() == 2 {
+            y = nums[1]
+            if d > 31.0 {
+                y = d
+                d = nums[1]
+            }
+        }
+    } else {
+        if nums.len() < 2 { return std.f64.NAN }
+        if nums.len() == 3 && nums[0] > 31.0 {
+            y = nums[0]
+            m = nums[1] - 1.0
+            d = nums[2]
+        } else {
+            m = nums[0] - 1.0
+            d = nums[1]
+            if nums.len() == 3 { y = nums[2] }
+        }
+    }
+    if y < 50.0 { y += 2000.0 } else if y < 100.0 { y += 1900.0 }
+    if m < 0.0 || m > 11.0 || d < 1.0 || d > 31.0 { return std.f64.NAN }
+    while time.len() < 4 { time.push(0.0) }
+    let h = time[0]
+    if pm > 0.0 {
+        if h < 1.0 || h > 12.0 { return std.f64.NAN }
+        h = h % 12.0 + (if pm == 2.0 { 12.0 } else { 0.0 })
+    }
+    if h > 24.0 || time[1] > 59.0 || time[2] > 59.0 { return std.f64.NAN }
+    let t = time_of(day_of(y, m, d), h, time[1], time[2], time[3])
+    time_clip(if zone is .Some(z) { t - z * 60000.0 } else { t - j.zone })
+}
+
+/// Reads year, month and the rest from arguments; absent ones take their least value.
+fn Js.date_args(mut j: Js, a: Args) -> f64 fails { Stop } {
+    let v: Vec<f64> = []
+    for i in 0u64..7 { v.push(if i < a.n { j.to_num(j.arg(a, i))? } else if i == 2 { 1.0 } else { 0.0 }) }
+    let y = v[0]
+    if y.trunc() >= 0.0 && y.trunc() <= 99.0 { y = 1900.0 + y.trunc() }
+    time_of(day_of(y.trunc(), v[1].trunc(), v[2].trunc()), v[3].trunc(), v[4].trunc(), v[5].trunc(), v[6].trunc())
+}
+
+// js class Date/7
+fn date(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.target is .Undef { return j.str("${j.date_words(j.now)} ${j.time_words(j.now)}") }
+    let x = j.now
+    if a.n == 1 {
+        let v = j.arg(a, 0)
+        let own: Option<f64> = .None
+        if v is .Obj(o) { if j.objs[o.to_u64()].kind is .Date(d) { own = .Some(d) } }
+        if own is .Some(d) { x = d } else {
+            let p = j.to_prim(v, "default")?
+            x = time_clip(if p is .Str(s) { j.parse_date(j.units(s)) } else { j.to_num(p)? })
+        }
+    } else if a.n > 1 { x = time_clip(j.date_args(a)? - j.zone) }
+    let p = j.new_proto(P_Date)?
+    .Obj(j.make(.Date(x), p))
+}
+
+// js Date.now/0
+fn date_now(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Num(j.now) }
+
+// js Date.parse/1
+fn date_parse(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let u = j.to_units(j.arg(a, 0))?
+    .Num(j.parse_date(u))
+}
+
+// js Date.UTC/7
+fn date_utc(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Num(if a.n == 0 { std.f64.NAN } else { time_clip(j.date_args(a)?) }) }
+
+fn Js.this_date(mut j: Js, t: Val) -> f64 fails { Stop } {
+    if t is .Obj(o) { if j.objs[o.to_u64()].kind is .Date(d) { return d } }
+    fail j.type_error("this is not a Date object.")
+}
+
+/// One part of a date by number: year, month, day, weekday, hours, minutes, seconds, ms.
+fn Js.date_part(mut j: Js, t: Val, n: u32, local: bool) -> Val fails { Stop } {
+    let d = j.this_date(t)?
+    if d.is_nan() { return .Num(d) }
+    let p = date_parts(if local { d + j.zone } else { d })
+    .Num(match n {
+        0 => p.year
+        1 => p.month
+        2 => p.day
+        3 => p.week.to_f64()
+        4 => p.hour
+        5 => p.min
+        6 => p.sec
+        _ => p.ms
+    })
+}
+
+/// Changes parts of a date from argument to argument, starting with part `n`.
+fn Js.date_change(mut j: Js, t: Val, a: Args, n: u64, most: u64, local: bool) -> Val fails { Stop } {
+    let d = j.this_date(t)?
+    let given: Vec<f64> = []
+    for i in 0..std.num.min(std.num.max(a.n, 1), most) { given.push(j.to_num(j.arg(a, i))?.trunc()) }
+    if d.is_nan() && n != 0 { return .Num(d) }
+    let zone = if local { j.zone } else { 0.0 }
+    let p = date_parts(if d.is_nan() { 0.0 } else { d + zone })
+    let v = [p.year, p.month, p.day, p.hour, p.min, p.sec, p.ms]
+    for i in 0..given.len() { v[n + i] = given[i] }
+    let r = time_clip(time_of(day_of(v[0], v[1], v[2]), v[3], v[4], v[5], v[6]) - zone)
+    if t is .Obj(o) { j.objs[o.to_u64()].kind = .Date(r) }
+    .Num(r)
+}
+
+// js Date.prototype.getFullYear/0
+fn date_get_full_year(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 0, true)? }
+
+// js Date.prototype.getMonth/0
+fn date_get_month(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 1, true)? }
+
+// js Date.prototype.getDate/0
+fn date_get_date(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 2, true)? }
+
+// js Date.prototype.getDay/0
+fn date_get_day(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 3, true)? }
+
+// js Date.prototype.getHours/0
+fn date_get_hours(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 4, true)? }
+
+// js Date.prototype.getMinutes/0
+fn date_get_minutes(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 5, true)? }
+
+// js Date.prototype.getSeconds/0
+fn date_get_seconds(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 6, true)? }
+
+// js Date.prototype.getMilliseconds/0
+fn date_get_milliseconds(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 7, true)? }
+
+// js Date.prototype.getUTCFullYear/0
+fn date_get_utc_full_year(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 0, false)? }
+
+// js Date.prototype.getUTCMonth/0
+fn date_get_utc_month(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 1, false)? }
+
+// js Date.prototype.getUTCDate/0
+fn date_get_utc_date(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 2, false)? }
+
+// js Date.prototype.getUTCDay/0
+fn date_get_utc_day(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 3, false)? }
+
+// js Date.prototype.getUTCHours/0
+fn date_get_utc_hours(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 4, false)? }
+
+// js Date.prototype.getUTCMinutes/0
+fn date_get_utc_minutes(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 5, false)? }
+
+// js Date.prototype.getUTCSeconds/0
+fn date_get_utc_seconds(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 6, false)? }
+
+// js Date.prototype.getUTCMilliseconds/0
+fn date_get_utc_milliseconds(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_part(t, 7, false)? }
+
+// js Date.prototype.setFullYear/3
+fn date_set_full_year(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 0, 3, true)? }
+
+// js Date.prototype.setMonth/2
+fn date_set_month(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 1, 2, true)? }
+
+// js Date.prototype.setDate/1
+fn date_set_date(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 2, 1, true)? }
+
+// js Date.prototype.setHours/4
+fn date_set_hours(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 3, 4, true)? }
+
+// js Date.prototype.setMinutes/3
+fn date_set_minutes(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 4, 3, true)? }
+
+// js Date.prototype.setSeconds/2
+fn date_set_seconds(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 5, 2, true)? }
+
+// js Date.prototype.setMilliseconds/1
+fn date_set_milliseconds(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 6, 1, true)? }
+
+// js Date.prototype.setUTCFullYear/3
+fn date_set_utc_full_year(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 0, 3, false)? }
+
+// js Date.prototype.setUTCMonth/2
+fn date_set_utc_month(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 1, 2, false)? }
+
+// js Date.prototype.setUTCDate/1
+fn date_set_utc_date(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 2, 1, false)? }
+
+// js Date.prototype.setUTCHours/4
+fn date_set_utc_hours(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 3, 4, false)? }
+
+// js Date.prototype.setUTCMinutes/3
+fn date_set_utc_minutes(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 4, 3, false)? }
+
+// js Date.prototype.setUTCSeconds/2
+fn date_set_utc_seconds(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 5, 2, false)? }
+
+// js Date.prototype.setUTCMilliseconds/1
+fn date_set_utc_milliseconds(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_change(t, a, 6, 1, false)? }
+
+// js Date.prototype.getTime/0
+// js Date.prototype.valueOf/0
+fn date_get_time(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Num(j.this_date(t)?) }
+
+// js Date.prototype.setTime/1
+fn date_set_time(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let _ = j.this_date(t)?
+    let x = time_clip(j.to_num(j.arg(a, 0))?)
+    if t is .Obj(o) { j.objs[o.to_u64()].kind = .Date(x) }
+    .Num(x)
+}
+
+// js Date.prototype.getTimezoneOffset/0
+fn date_get_timezone_offset(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let d = j.this_date(t)?
+    .Num(if d.is_nan() { d } else { -j.zone / 60000.0 + 0.0 })
+}
+
+// js Date.prototype.getYear/0
+fn date_get_year(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let y = j.date_part(t, 0, true)?
+    if y is .Num(x) { .Num(x - 1900.0) } else { y }
+}
+
+// js Date.prototype.setYear/1
+fn date_set_year(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let y = j.to_num(j.arg(a, 0))?.trunc()
+    if y >= 0.0 && y <= 99.0 { y += 1900.0 }
+    let d = j.this_date(t)?
+    let p = date_parts(if d.is_nan() { 0.0 } else { d + j.zone })
+    let r = time_clip(time_of(day_of(y, p.month, p.day), p.hour, p.min, p.sec, p.ms) - j.zone)
+    if t is .Obj(o) { j.objs[o.to_u64()].kind = .Date(r) }
+    .Num(r)
+}
+
+/// The text of a date in one of its forms, by number.
+fn Js.date_text(mut j: Js, t: Val, way: u32) -> Val fails { Stop } {
+    let d = j.this_date(t)?
+    if d.is_nan() {
+        if way == 3 { fail j.range_error("Invalid time value") }
+        return j.str("Invalid Date")
+    }
+    let p = date_parts(d + j.zone)
+    let day = "${(p.month + 1.0).to_u64()}/${p.day.to_u64()}/${p.year.to_i64()}"
+    let time: str = "${(if p.hour % 12.0 == 0.0 { 12.0 } else { p.hour % 12.0 }).to_u64()}:"
+    two(mut time, p.min)
+    time.push(":")
+    two(mut time, p.sec)
+    time.push(if p.hour < 12.0 { " AM" } else { " PM" })
+    j.str(match way {
+        0 => "${j.date_words(d)} ${j.time_words(d)}"
+        1 => j.date_words(d)
+        2 => j.time_words(d)
+        3 => iso_text(d)
+        4 => {
+            let q = date_parts(d)
+            let s: str = "${DAYS[q.week]}, "
+            two(mut s, q.day)
+            s.push(" ${MONTHS[q.month.to_u64()]} ")
+            push_year(mut s, q.year)
+            let iso = iso_text(d)
+            let clock: str = iso[iso.len() - 14..iso.len() - 5].clone()
+            s.push(clock.replace("T", " "))
+            "$s GMT"
+        }
+        5 => "$day, $time"
+        6 => day
+        _ => time
+    })
+}
+
+// js Date.prototype.toString/0
+fn date_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_text(t, 0)? }
+
+// js Date.prototype.toDateString/0
+fn date_to_date_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_text(t, 1)? }
+
+// js Date.prototype.toTimeString/0
+fn date_to_time_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_text(t, 2)? }
+
+// js Date.prototype.toISOString/0
+fn date_to_iso_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_text(t, 3)? }
+
+// js Date.prototype.toUTCString/0
+// js Date.prototype.toGMTString/0
+fn date_to_utc_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_text(t, 4)? }
+
+// js Date.prototype.toLocaleString/0
+fn date_to_locale_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_text(t, 5)? }
+
+// js Date.prototype.toLocaleDateString/0
+fn date_to_locale_date_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_text(t, 6)? }
+
+// js Date.prototype.toLocaleTimeString/0
+fn date_to_locale_time_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.date_text(t, 7)? }
+
+// js Date.prototype.toJSON/1
+fn date_to_json(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let p = j.to_prim(.Obj(o), "number")?
+    if p is .Num(x) { if !x.is_finite() { return .Null } }
+    j.invoke(.Obj(o), K_toISOString, [])?
+}
+
+// js Date.prototype.@@toPrimitive/1 readonly
+fn date_to_primitive(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let .Obj(o) = t else { fail j.type_error("Date.prototype[Symbol.toPrimitive] called on non-object") }
+    let hint: str = if j.arg(a, 0) is .Str(s) { j.text(s) } else { "" }
+    if hint != "default" && hint != "string" && hint != "number" { fail j.type_error("Invalid hint: ${j.show(j.arg(a, 0))}") }
+    let order: [u32; 2] = if hint == "number" { [K_valueOf.to_u32(), K_toString.to_u32()] } else { [K_toString.to_u32(), K_valueOf.to_u32()] }
+    for k in order {
+        let f = j.get_from(o, k.to_u64(), t)?
+        if j.callable(f) {
+            let r = j.call(f, t, [])?
+            if !(r is .Obj(_)) { return r }
+        }
+    }
+    fail j.type_error("Cannot convert object to primitive value")
+}

@@ -1,0 +1,1389 @@
+/// JavaScript: regular expressions. A pattern is compiled for a machine that tries one way and
+/// goes back to try the next, as the language requires.
+namespace bloodpdf.js
+
+@derive(Copy)
+enum Rx {
+    Empty
+    Char(u32)
+    Any
+    Set(u32)
+    /// A sequence or a choice; items are in `lists`.
+    Seq(u32)
+    Alt(u32)
+    Group { x: u32, n: u32 }
+    Back(u32)
+    NamedBack(u32)
+    Repeat { x: u32, min: u32, max: u32, greedy: bool, first: u32, last: u32 }
+    Look { x: u32, behind: bool, not: bool }
+    Start
+    End
+    Edge
+    NoEdge
+}
+
+@derive(Copy)
+enum Ro {
+    Char { c: u32, back: bool }
+    Any(bool)
+    Set { n: u32, back: bool }
+    Split { a: u32, b: u32 }
+    Jump(u32)
+    Save(u32)
+    Clear { from: u32, to: u32 }
+    Zero(u32)
+    /// Counts a round and decides whether to go on, given how many there were.
+    Rep { r: u32, min: u32, max: u32, greedy: bool, out: u32 }
+    Mark(u32)
+    /// Refuses a round that matched nothing.
+    Moved { r: u32, count: u32, min: u32 }
+    Back { n: u32, back: bool }
+    Look { not: bool, end: u32 }
+    Done
+    Start
+    End
+    Edge
+    NoEdge
+    Fail
+}
+
+pub struct CharSet { ranges: Vec<(u32, u32)>, not: bool }
+
+pub struct Program {
+    ops: Vec<Ro>
+    sets: Vec<CharSet>
+    pub groups: u32
+    pub names: Vec<(Vec<u16>, u32)>
+    regs: u32
+    icase: bool
+    multi: bool
+    dot_all: bool
+    unicode: bool
+}
+
+struct RxParser {
+    s: Vec<u16>
+    at: u64
+    u: bool
+    icase: bool
+    nodes: Vec<Rx>
+    lists: Vec<Vec<u32>>
+    sets: Vec<CharSet>
+    groups: u32
+    names: Vec<(Vec<u16>, u32)>
+    /// Whether the pattern has named groups anywhere, so that `\k` means one.
+    named: bool
+    refs: Vec<Vec<u16>>
+    most: u32
+    depth: u64
+}
+
+pub fn regex_flags(flags: [u16]) -> Option<u32> {
+    // d g i m s u v y
+    let bits: u32 = 0
+    for c in flags {
+        let b: u32 = match c {
+            'd' => 1
+            'g' => 2
+            'i' => 4
+            'm' => 8
+            's' => 16
+            'u' => 32
+            'v' => 64
+            'y' => 128
+            _ => return .None
+        }
+        if bits & b != 0 { return .None }
+        bits |= b
+    }
+    if bits & 96 == 96 { return .None }
+    .Some(bits)
+}
+
+/// What is wrong with a regular expression, or nothing.
+pub fn check_regex(src: [u16], flags: [u16]) -> Option<str> {
+    let .Some(bits) = regex_flags(flags) else { return .Some("Invalid regular expression flags") }
+    match try compile_regex(src, bits) {
+        .Ok(_) => .None
+        .Err(b) => .Some("Invalid regular expression: /${utf8(src)}/${utf8(flags)}: ${b.msg}")
+    }
+}
+
+pub fn compile_regex(src: [u16], flags: u32) -> Program fails { Bad } {
+    let u = flags & 96 != 0
+    let p = RxParser { s: src.to_vec(), at: 0, u, icase: flags & 4 != 0, nodes: [], lists: [], sets: [], groups: 1, names: [], named: false, refs: [], most: 0, depth: 0 }
+    p.scan_names()
+    let x = p.choice()?
+    if p.at < p.s.len() { fail p.bad(if p.s[p.at] == ')' { "Unmatched ')'" } else { "Unexpected character" }) }
+    if p.u && p.most >= p.groups { fail p.bad("Invalid escape") }
+    let c = RxCompiler { p, ops: [], regs: 0 }
+    c.emit(.Save(0))
+    c.node(x, false)?
+    c.emit(.Save(1))
+    c.emit(.Done)
+    let RxCompiler { p, ops, regs } = c
+    let RxParser { sets, groups, names, .. } = p
+    Program { ops, sets, groups, names, regs, icase: flags & 4 != 0, multi: flags & 8 != 0, dot_all: flags & 16 != 0, unicode: u }
+}
+
+fn RxParser.bad(p: RxParser, msg: str) -> Bad { Bad { msg: msg.clone(), at: p.at } }
+fn RxParser.peek(p: RxParser, k: u64) -> u16 { if p.at + k < p.s.len() { p.s[p.at + k] } else { 0 } }
+fn RxParser.is(p: RxParser, c: u16) -> bool { p.at < p.s.len() && p.s[p.at] == c }
+
+fn RxParser.eat(mut p: RxParser, c: u16) -> bool {
+    if !p.is(c) { return false }
+    p.at += 1
+    true
+}
+
+fn RxParser.add(mut p: RxParser, n: Rx) -> u32 {
+    p.nodes.push(n)
+    p.nodes.len().to_u32() - 1
+}
+
+/// Counts groups and looks for named ones before parsing, as `\k` and `\1` depend on them.
+fn RxParser.scan_names(mut p: RxParser) {
+    let i: u64 = 0
+    let in_set = false
+    while i < p.s.len() {
+        let c = p.s[i]
+        if c == '\\' { i += 1 } else if c == '[' { in_set = true } else if c == ']' { in_set = false } else if c == '(' && !in_set {
+            if i + 3 < p.s.len() && p.s[i + 1] == '?' && p.s[i + 2] == '<' && p.s[i + 3] != '=' && p.s[i + 3] != '!' { p.named = true }
+        }
+        i += 1
+    }
+    if p.u { p.named = true }
+}
+
+fn RxParser.choice(mut p: RxParser) -> u32 fails { Bad } {
+    p.depth += 1
+    if p.depth > 250 { fail p.bad("Regular expression too large") }
+    let all: Vec<u32> = [p.sequence()?]
+    while p.eat('|') { all.push(p.sequence()?) }
+    p.depth -= 1
+    if all.len() == 1 { return all[0] }
+    p.lists.push(all)
+    p.add(.Alt(p.lists.len().to_u32() - 1))
+}
+
+fn RxParser.sequence(mut p: RxParser) -> u32 fails { Bad } {
+    let all: Vec<u32> = []
+    while p.at < p.s.len() && !p.is('|') && !p.is(')') {
+        let first = p.groups
+        let (x, fixed) = p.term()?
+        all.push(p.repeats(x, fixed, first)?)
+    }
+    if all.len() == 1 { return all[0] }
+    p.lists.push(all)
+    p.add(.Seq(p.lists.len().to_u32() - 1))
+}
+
+/// Reads `*`, `+`, `?` or `{n,m}` after a term.
+fn RxParser.repeats(mut p: RxParser, x: u32, fixed: bool, first: u32) -> u32 fails { Bad } {
+    let (min, max): (u32, u32) = (0, NONE)
+    let c = p.peek(0)
+    if p.at >= p.s.len() { return x }
+    if c == '*' { p.at += 1 } else if c == '+' {
+        p.at += 1
+        min = 1
+    } else if c == '?' {
+        p.at += 1
+        max = 1
+    } else if c == '{' {
+        let .Some(r) = p.braces() else {
+            if p.u { fail p.bad("Incomplete quantifier") }
+            return x
+        }
+        min = r.0
+        max = r.1
+        if min > max { fail p.bad("numbers out of order in {} quantifier") }
+    } else { return x }
+    if fixed { fail p.bad("Nothing to repeat") }
+    let greedy = !p.eat('?')
+    p.add(.Repeat { x, min, max, greedy, first, last: p.groups })
+}
+
+/// `{n}`, `{n,}` or `{n,m}`; reads nothing when it isn't one.
+fn RxParser.braces(mut p: RxParser) -> Option<(u32, u32)> {
+    let was = p.at
+    p.at += 1
+    let min = p.count()
+    let max = min
+    if min is .Some(_) {
+        if p.eat(',') { max = if p.is('}') { .Some(NONE) } else { p.count() } }
+        if p.eat('}') { if min is .Some(a) { if max is .Some(b) { return .Some((a, b)) } } }
+    }
+    p.at = was
+    .None
+}
+
+fn RxParser.count(mut p: RxParser) -> Option<u32> {
+    if !is_digit(p.peek(0)) { return .None }
+    let n: u64 = 0
+    while p.at < p.s.len() && is_digit(p.s[p.at]) {
+        n = std.num.min(n * 10 + digit_of(p.s[p.at]).to_u64(), 0xFFFF_FFFE)
+        p.at += 1
+    }
+    .Some(n.to_u32())
+}
+
+/// A term, and if it can't be repeated.
+fn RxParser.term(mut p: RxParser) -> (u32, bool) fails { Bad } {
+    let c = p.peek(0)
+    match c {
+        '^' => {
+            p.at += 1
+            return (p.add(.Start), true)
+        }
+        '$' => {
+            p.at += 1
+            return (p.add(.End), true)
+        }
+        '.' => {
+            p.at += 1
+            return (p.add(.Any), false)
+        }
+        '(' => return p.group()?
+        '[' => return (p.class()?, false)
+        '\\' => return p.escape()?
+        '*' | '+' | '?' => fail p.bad("Nothing to repeat")
+        '{' => {
+            if p.u { fail p.bad("Nothing to repeat") }
+            let was = p.at
+            if p.braces() is .Some(_) { fail p.bad("Nothing to repeat") }
+            p.at = was + 1
+            return (p.add(.Char('{')), false)
+        }
+        ']' | '}' => { if p.u { fail p.bad("Lone quantifier brackets") } }
+        _ => {}
+    }
+    (p.add(.Char(p.take())), false)
+}
+
+/// The next character: a code point when the pattern is one of code points.
+fn RxParser.take(mut p: RxParser) -> u32 {
+    if p.u {
+        let (c, n) = code_at(p.s, p.at)
+        p.at += n
+        return c
+    }
+    p.at += 1
+    p.s[p.at - 1].to_u32()
+}
+
+fn RxParser.group(mut p: RxParser) -> (u32, bool) fails { Bad } {
+    p.at += 1
+    let n: u32 = NONE
+    let look: Option<(bool, bool)> = .None
+    if p.is('?') {
+        let k = p.peek(1)
+        let m = p.peek(2)
+        if k == ':' { p.at += 2 } else if k == '=' || k == '!' {
+            look = .Some((false, k == '!'))
+            p.at += 2
+        } else if k == '<' && (m == '=' || m == '!') {
+            look = .Some((true, m == '!'))
+            p.at += 3
+        } else if k == '<' {
+            p.at += 2
+            let name = p.group_name()?
+            for x in p.names { if x.0 == name { fail p.bad("Duplicate capture group name") } }
+            n = p.groups
+            p.names.push((name, n))
+            p.groups += 1
+        } else { fail p.bad("Invalid group") }
+    } else {
+        n = p.groups
+        p.groups += 1
+    }
+    if p.groups > 32000 { fail p.bad("Too many captures") }
+    let x = p.choice()?
+    if !p.eat(')') { fail p.bad("Unterminated group") }
+    if look is .Some(l) { return (p.add(.Look { x, behind: l.0, not: l.1 }), l.0 || p.u) }
+    if n == NONE {
+        // Keeps what is inside together for a quantifier.
+        p.lists.push([x])
+        return (p.add(.Seq(p.lists.len().to_u32() - 1)), false)
+    }
+    (p.add(.Group { x, n }), false)
+}
+
+/// The name of a group, up to and with `>`.
+fn RxParser.group_name(mut p: RxParser) -> Vec<u16> fails { Bad } {
+    let out: Vec<u16> = []
+    while p.at < p.s.len() && p.s[p.at] != '>' {
+        let (c, k) = code_at(p.s, p.at)
+        p.at += k
+        if c == '\\' {
+            if !p.eat('u') { fail p.bad("Invalid capture group name") }
+            let .Some(x) = p.unicode(true) else { fail p.bad("Invalid Unicode escape") }
+            c = x
+        }
+        if !(if out.len() == 0 { is_name_start(c) } else { is_name_part(c) }) { fail p.bad("Invalid capture group name") }
+        push_code(mut out, c)
+    }
+    if out.len() == 0 || !p.eat('>') { fail p.bad("Invalid capture group name") }
+    out
+}
+
+/// What follows `\u`; reads nothing when it isn't right.
+fn RxParser.unicode(mut p: RxParser, points: bool) -> Option<u32> {
+    let was = p.at
+    if points && p.eat('{') {
+        let n: u32 = 0
+        let some = false
+        while p.at < p.s.len() && digit_of(p.s[p.at]) < 16 && n < 0x110000 {
+            n = n * 16 + digit_of(p.s[p.at])
+            some = true
+            p.at += 1
+        }
+        if some && n < 0x110000 && p.eat('}') { return .Some(n) }
+        p.at = was
+        return .None
+    }
+    let .Some(a) = p.hex(4) else { return .None }
+    if points && a >= 0xD800 && a < 0xDC00 && p.peek(0) == '\\' && p.peek(1) == 'u' {
+        let mid = p.at
+        p.at += 2
+        if p.hex(4) is .Some(b) { if b >= 0xDC00 && b < 0xE000 { return .Some(0x10000 + ((a - 0xD800) << 10) + (b - 0xDC00)) } }
+        p.at = mid
+    }
+    .Some(a)
+}
+
+fn RxParser.hex(mut p: RxParser, n: u64) -> Option<u32> {
+    if p.at + n > p.s.len() { return .None }
+    let v: u32 = 0
+    for i in 0..n {
+        let d = digit_of(p.s[p.at + i])
+        if d >= 16 { return .None }
+        v = v * 16 + d
+    }
+    p.at += n
+    .Some(v)
+}
+
+/// `\d`, `\w`, `\s`, `\p{..}` and their opposites, as a set.
+fn RxParser.class_escape(mut p: RxParser) -> Option<CharSet> fails { Bad } {
+    let c = p.peek(0)
+    let not = c == 'D' || c == 'W' || c == 'S' || c == 'P'
+    let r: Vec<(u32, u32)> = []
+    match c {
+        'd' | 'D' => r = [('0', '9')]
+        'w' | 'W' => {
+            r = [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]
+            if p.u && p.icase { r.append_copy([(0x17F, 0x17F), (0x212A, 0x212A)]) }
+        }
+        's' | 'S' => r = [(9, 13), (32, 32), (160, 160), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000), (0xFEFF, 0xFEFF)]
+        'p' | 'P' if p.u => {
+            p.at += 1
+            if !p.eat('{') { fail p.bad("Invalid property name") }
+            let name: Vec<u16> = []
+            while p.at < p.s.len() && p.s[p.at] != '}' {
+                name.push(p.s[p.at])
+                p.at += 1
+            }
+            if !p.eat('}') { fail p.bad("Invalid property name") }
+            let .Some(ranges) = property_ranges(utf8(name)) else { fail p.bad("Invalid property name") }
+            return .Some(CharSet { ranges, not })
+        }
+        _ => return .None
+    }
+    p.at += 1
+    .Some(CharSet { ranges: r, not })
+}
+
+/// The characters of a Unicode property. Only the properties that `std` knows are here.
+fn property_ranges(name: str) -> Option<Vec<(u32, u32)>> {
+    let n = name
+    if n.starts_with("General_Category=") { n = n[17..] }
+    if n.starts_with("gc=") { n = n[3..] }
+    if n == "Any" { return .Some([(0, 0x10FFFF)]) }
+    if n == "ASCII" { return .Some([(0, 0x7F)]) }
+    if n == "White_Space" || n == "space" { return .Some([(9, 13), (32, 32), (0x85, 0x85), (160, 160), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000)]) }
+    if n == "ASCII_Hex_Digit" || n == "AHex" { return .Some([('0', '9'), ('A', 'F'), ('a', 'f')]) }
+    let way: u32 = match n {
+        "L" | "Letter" | "Alphabetic" | "Alpha" => 0
+        "Lu" | "Uppercase_Letter" | "Uppercase" | "Upper" => 1
+        "Ll" | "Lowercase_Letter" | "Lowercase" | "Lower" => 2
+        "N" | "Number" | "Nd" | "Decimal_Number" | "digit" => 3
+        _ => return .None
+    }
+    let out: Vec<(u32, u32)> = []
+    let from: u32 = NONE
+    for c in 0u32..0x3_2000 {
+        let hit = false
+        if c < 0xD800 || c > 0xDFFF {
+            hit = match way {
+                0 => is_letter(c)
+                1 => is_letter(c) && lower_code(c) != c
+                2 => is_letter(c) && upper_code(c) != c
+                _ => std.text.is_alphanumeric(std.text.Char(c)) && !is_letter(c)
+            }
+        }
+        if hit { if from == NONE { from = c } } else if from != NONE {
+            out.push((from, c - 1))
+            from = NONE
+        }
+    }
+    .Some(out)
+}
+
+fn RxParser.set(mut p: RxParser, move s: CharSet) -> u32 {
+    p.sets.push(s)
+    p.add(.Set(p.sets.len().to_u32() - 1))
+}
+
+fn RxParser.escape(mut p: RxParser) -> (u32, bool) fails { Bad } {
+    p.at += 1
+    if p.at >= p.s.len() { fail p.bad("\\ at end of pattern") }
+    let c = p.s[p.at]
+    if c == 'b' || c == 'B' {
+        p.at += 1
+        return (p.add(if c == 'b' { .Edge } else { .NoEdge }), true)
+    }
+    if c >= '1' && c <= '9' {
+        let was = p.at
+        let n = p.count() ?? 0
+        if p.u || n < p.total_groups() {
+            p.most = std.num.max(p.most, n)
+            return (p.add(.Back(n)), false)
+        }
+        p.at = was
+        if c >= '8' {
+            p.at += 1
+            return (p.add(.Char(c.to_u32())), false)
+        }
+    }
+    if c == 'k' && p.named {
+        p.at += 1
+        if !p.eat('<') { fail p.bad("Invalid named reference") }
+        let name = p.group_name()?
+        p.refs.push(name)
+        return (p.add(.NamedBack(p.refs.len().to_u32() - 1)), false)
+    }
+    if move p.class_escape()? is .Some(s) { return (p.set(move s), false) }
+    (p.add(.Char(p.char_escape(false)?)), false)
+}
+
+/// How many groups the whole pattern has, counting the match itself.
+fn RxParser.total_groups(p: RxParser) -> u32 {
+    let n: u32 = 1
+    let i: u64 = 0
+    let in_set = false
+    while i < p.s.len() {
+        let c = p.s[i]
+        if c == '\\' { i += 1 } else if c == '[' { in_set = true } else if c == ']' { in_set = false } else if c == '(' && !in_set {
+            if !(i + 1 < p.s.len() && p.s[i + 1] == '?') { n += 1 } else if i + 3 < p.s.len() && p.s[i + 2] == '<' && p.s[i + 3] != '=' && p.s[i + 3] != '!' { n += 1 }
+        }
+        i += 1
+    }
+    n
+}
+
+/// An escape that stands for one character, after the backslash.
+fn RxParser.char_escape(mut p: RxParser, in_class: bool) -> u32 fails { Bad } {
+    let c = p.s[p.at]
+    p.at += 1
+    match c {
+        't' => return 9
+        'n' => return 10
+        'v' => return 11
+        'f' => return 12
+        'r' => return 13
+        'b' if in_class => return 8
+        'c' => {
+            let k = p.peek(0)
+            if (k >= 'a' && k <= 'z') || (k >= 'A' && k <= 'Z') || (in_class && !p.u && (is_digit(k) || k == '_')) {
+                p.at += 1
+                return k.to_u32() & 31
+            }
+            if p.u { fail p.bad("Invalid unicode escape") }
+            p.at -= 1
+            return '\\'
+        }
+        'x' => {
+            if p.hex(2) is .Some(v) { return v }
+            if p.u { fail p.bad("Invalid escape") }
+            return 'x'
+        }
+        'u' => {
+            if p.unicode(p.u) is .Some(v) { return v }
+            if p.u { fail p.bad("Invalid Unicode escape") }
+            return 'u'
+        }
+        _ => {}
+    }
+    if c >= '0' && c <= '7' {
+        if p.u {
+            if c == '0' && !is_digit(p.peek(0)) { return 0 }
+            fail p.bad(if in_class { "Invalid class escape" } else { "Invalid decimal escape" })
+        }
+        let n = digit_of(c)
+        for _ in 0..2 {
+            let k = p.peek(0)
+            if k < '0' || k > '7' || n * 8 + digit_of(k) > 255 { break }
+            n = n * 8 + digit_of(k)
+            p.at += 1
+        }
+        return n
+    }
+    if p.u {
+        let ok = in_class && c == '-'
+        for k in utf16("^$$\\.*+?()[]{}|/") { if k == c { ok = true } }
+        if !ok { fail p.bad("Invalid escape") }
+    }
+    if !p.u { return c.to_u32() }
+    p.at -= 1
+    p.take()
+}
+
+fn RxParser.class(mut p: RxParser) -> u32 fails { Bad } {
+    p.at += 1
+    let not = p.eat('^')
+    let out: Vec<(u32, u32)> = []
+    while true {
+        if p.at >= p.s.len() { fail p.bad("Unterminated character class") }
+        if p.eat(']') { break }
+        let a = p.class_atom(mut out)?
+        if p.is('-') && p.at + 1 < p.s.len() && p.s[p.at + 1] != ']' {
+            p.at += 1
+            let b = p.class_atom(mut out)?
+            if a is .Some(x) {
+                if b is .Some(y) {
+                    if x > y { fail p.bad("Range out of order in character class") }
+                    out.push((x, y))
+                    continue
+                }
+            }
+            if p.u { fail p.bad("Invalid character class") }
+            out.push(('-', '-'))
+            if b is .Some(y) { out.push((y, y)) }
+        }
+        if a is .Some(x) { out.push((x, x)) }
+    }
+    p.set(CharSet { ranges: out, not })
+}
+
+/// One character of a class; or nothing, when it was a whole set and went to `out`.
+fn RxParser.class_atom(mut p: RxParser, mut out: Vec<(u32, u32)>) -> Option<u32> fails { Bad } {
+    if !p.is('\\') { return .Some(p.take()) }
+    p.at += 1
+    if p.at >= p.s.len() { fail p.bad("\\ at end of pattern") }
+    if p.class_escape()? is .Some(s) {
+        if !s.not { out.append_copy(s.ranges) } else {
+            let r = s.ranges.clone()
+            r.sort_by_key(|x| x.0)
+            let from: u32 = 0
+            for x in r {
+                if x.0 > from { out.push((from, x.0 - 1)) }
+                from = std.num.max(from, x.1 + 1)
+            }
+            out.push((from, 0x10FFFF))
+        }
+        return .None
+    }
+    .Some(p.char_escape(true)?)
+}
+
+struct RxCompiler { p: RxParser, ops: Vec<Ro>, regs: u32 }
+
+fn RxCompiler.emit(mut c: RxCompiler, o: Ro) { c.ops.push(o) }
+fn RxCompiler.here(c: RxCompiler) -> u32 { c.ops.len().to_u32() }
+
+fn RxCompiler.node(mut c: RxCompiler, x: u32, back: bool) fails { Bad } {
+    if c.ops.len() > 500_000 { fail c.p.bad("Regular expression too large") }
+    match c.p.nodes[x.to_u64()] {
+        .Empty => {}
+        .Char(k) => c.emit(.Char { c: if c.p.icase { canon(k, c.p.u) } else { k }, back })
+        .Any => c.emit(.Any(back))
+        .Set(n) => c.emit(.Set { n, back })
+        .Seq(l) => {
+            let xs = c.p.lists[l.to_u64()].clone()
+            if back { xs.reverse() }
+            for y in xs { c.node(y, back)? }
+        }
+        .Alt(l) => {
+            let xs = c.p.lists[l.to_u64()].clone()
+            let outs: Vec<u64> = []
+            for i in 0..xs.len() {
+                if i + 1 == xs.len() {
+                    c.node(xs[i], back)?
+                    break
+                }
+                let split = c.ops.len()
+                c.emit(.Fail)
+                c.node(xs[i], back)?
+                outs.push(c.ops.len())
+                c.emit(.Fail)
+                c.ops[split] = .Split { a: split.to_u32() + 1, b: c.here() }
+            }
+            for o in outs { c.ops[o] = .Jump(c.here()) }
+        }
+        .Group { x: y, n } => {
+            c.emit(.Save(if back { n * 2 + 1 } else { n * 2 }))
+            c.node(y, back)?
+            c.emit(.Save(if back { n * 2 } else { n * 2 + 1 }))
+        }
+        .Back(n) => if n < c.p.groups { c.emit(.Back { n, back }) }
+        .NamedBack(r) => {
+            let n: u32 = 0
+            for k in c.p.names { if k.0 == c.p.refs[r.to_u64()] { n = k.1 } }
+            if n == 0 { fail c.p.bad("Invalid named capture referenced") }
+            c.emit(.Back { n, back })
+        }
+        .Repeat { x: y, min, max, greedy, first, last } => {
+            if max == 0 { return }
+            let mark = c.regs
+            let count = c.regs + 1
+            c.regs += 2
+            c.emit(.Zero(count))
+            let top = c.here()
+            let split = c.ops.len()
+            c.emit(.Fail)
+            c.emit(.Mark(mark))
+            if last > first { c.emit(.Clear { from: first * 2, to: last * 2 }) }
+            c.node(y, back)?
+            c.emit(.Moved { r: mark, count, min })
+            c.emit(.Jump(top))
+            c.ops[split] = .Rep { r: count, min, max, greedy, out: c.here() }
+        }
+        .Look { x: y, behind, not } => {
+            let at = c.ops.len()
+            c.emit(.Fail)
+            c.node(y, behind)?
+            c.emit(.Done)
+            c.ops[at] = .Look { not, end: c.here() }
+        }
+        .Start => c.emit(.Start)
+        .End => c.emit(.End)
+        .Edge => c.emit(.Edge)
+        .NoEdge => c.emit(.NoEdge)
+    }
+}
+
+/// The form in which characters are compared when case doesn't count.
+fn canon(c: u32, unicode: bool) -> u32 {
+    if c < 128 {
+        if unicode { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+        return if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    }
+    if unicode { return fold_code(c) }
+    let u = upper_code(c)
+    // A character outside ASCII never becomes one of ASCII.
+    if u < 128 { c } else { u }
+}
+
+fn CharSet.has(s: CharSet, c: u32) -> bool {
+    for r in s.ranges { if c >= r.0 && c <= r.1 { return true } }
+    false
+}
+
+fn Program.in_set(p: Program, n: u32, c: u32) -> bool {
+    let s: view CharSet = p.sets[n.to_u64()]
+    let hit = s.has(c)
+    if !hit && p.icase {
+        let k = canon(c, p.unicode)
+        hit = s.has(k)
+        if !hit {
+            let l = lower_code(k)
+            let u = upper_code(k)
+            hit = (s.has(l) && canon(l, p.unicode) == k) || (s.has(u) && canon(u, p.unicode) == k)
+        }
+    }
+    hit != s.not
+}
+
+fn is_word(s: [u16], i: u64) -> bool {
+    if i >= s.len() { return false }
+    let c = s[i]
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+@derive(Copy)
+struct Undo { kind: u8, at: u32, was: u64 }
+
+/// Tries to match at `at`. `caps` gets the ends of every group. Answers 1 for a match, 0 for
+/// none, and 2 when the budget ran out.
+pub fn Program.run(p: Program, s: [u16], at: u64, mut caps: Vec<u64>, mut budget: u64) -> u8 {
+    caps.clear()
+    for _ in 0..p.groups * 2 { caps.push(NO) }
+    let regs: Vec<u64> = Vec.filled(p.regs.to_u64(), 0)
+    p.go(s, 0, at, mut caps, mut regs, mut budget)
+}
+
+fn Program.go(p: Program, s: [u16], from: u64, start: u64, mut caps: Vec<u64>, mut regs: Vec<u64>, mut budget: u64) -> u8 {
+    let pc = from
+    let i = start
+    let trail: Vec<Undo> = []
+    while true {
+        if budget == 0 { return 2 }
+        budget -= 1
+        let ok = true
+        match p.ops[pc] {
+            .Char { c, back } => {
+                let (x, j) = p.step(s, i, back)
+                if x == NONE || (if p.icase { canon(x, p.unicode) } else { x }) != c { ok = false } else { i = j }
+            }
+            .Any(back) => {
+                let (x, j) = p.step(s, i, back)
+                if x == NONE || (!p.dot_all && (x == 10 || x == 13 || x == 0x2028 || x == 0x2029)) { ok = false } else { i = j }
+            }
+            .Set { n, back } => {
+                let (x, j) = p.step(s, i, back)
+                if x == NONE || !p.in_set(n, x) { ok = false } else { i = j }
+            }
+            .Split { a, b } => {
+                trail.push(Undo { kind: 0, at: b, was: i })
+                pc = a.to_u64()
+                continue
+            }
+            .Jump(to) => {
+                pc = to.to_u64()
+                continue
+            }
+            .Save(n) => {
+                trail.push(Undo { kind: 1, at: n, was: caps[n.to_u64()] })
+                caps[n.to_u64()] = i
+            }
+            .Clear { from: a, to } => {
+                for n in a..to {
+                    if caps[n.to_u64()] != NO {
+                        trail.push(Undo { kind: 1, at: n, was: caps[n.to_u64()] })
+                        caps[n.to_u64()] = NO
+                    }
+                }
+            }
+            .Zero(r) => {
+                trail.push(Undo { kind: 2, at: r, was: regs[r.to_u64()] })
+                regs[r.to_u64()] = 0
+            }
+            .Rep { r, min, max, greedy, out } => {
+                let n = regs[r.to_u64()]
+                if max != NONE && n >= max.to_u64() {
+                    pc = out.to_u64()
+                    continue
+                }
+                if n >= min.to_u64() {
+                    if !greedy {
+                        // Try to leave first; going on is the other way.
+                        trail.push(Undo { kind: 3, at: pc.to_u32(), was: i })
+                        pc = out.to_u64()
+                        continue
+                    }
+                    trail.push(Undo { kind: 0, at: out, was: i })
+                }
+                trail.push(Undo { kind: 2, at: r, was: n })
+                regs[r.to_u64()] = n + 1
+            }
+            .Mark(r) => {
+                trail.push(Undo { kind: 2, at: r, was: regs[r.to_u64()] })
+                regs[r.to_u64()] = i
+            }
+            .Moved { r, count, min } => ok = regs[r.to_u64()] != i || regs[count.to_u64()] <= min.to_u64()
+            .Back { n, back } => {
+                let (a, b) = (caps[n.to_u64() * 2], caps[n.to_u64() * 2 + 1])
+                if a != NO && b != NO {
+                    let len = b - a
+                    if back { if len > i { ok = false } } else if i + len > s.len() { ok = false }
+                    if ok {
+                        let to = if back { i - len } else { i }
+                        for k in 0..len {
+                            let (x, y) = (s[a + k].to_u32(), s[to + k].to_u32())
+                            if x != y && !(p.icase && canon(x, p.unicode) == canon(y, p.unicode)) { ok = false }
+                        }
+                        if ok { i = if back { to } else { i + len } }
+                    }
+                }
+            }
+            .Look { not, end } => {
+                let kept = caps.clone()
+                let r = p.go(s, pc + 1, i, mut caps, mut regs, mut budget)
+                if r == 2 { return 2 }
+                if (r == 1) == not { ok = false }
+                if r == 0 || not { caps = kept } else { for n in 0..caps.len() { if caps[n] != kept[n] { trail.push(Undo { kind: 1, at: n.to_u32(), was: kept[n] }) } } }
+                if ok {
+                    pc = end.to_u64()
+                    continue
+                }
+            }
+            .Done => return 1
+            .Start => ok = i == 0 || (p.multi && is_line_end(s[i - 1]))
+            .End => ok = i == s.len() || (p.multi && is_line_end(s[i]))
+            .Edge => ok = (i > 0 && is_word(s, i - 1)) != is_word(s, i)
+            .NoEdge => ok = (i > 0 && is_word(s, i - 1)) == is_word(s, i)
+            .Fail => ok = false
+        }
+        if ok {
+            pc += 1
+            continue
+        }
+        // Go back to the last choice.
+        let found = false
+        while trail.len() > 0 {
+            let u = trail[trail.len() - 1]
+            trail.truncate(trail.len() - 1)
+            if u.kind == 1 { caps[u.at.to_u64()] = u.was } else if u.kind == 2 { regs[u.at.to_u64()] = u.was } else {
+                pc = u.at.to_u64()
+                i = u.was
+                if u.kind == 3 {
+                    if p.ops[pc] is .Rep { r, .. } {
+                        let n = regs[r.to_u64()]
+                        trail.push(Undo { kind: 2, at: r, was: n })
+                        regs[r.to_u64()] = n + 1
+                    }
+                    pc += 1
+                }
+                found = true
+                break
+            }
+        }
+        if !found { return 0 }
+    }
+    0
+}
+
+/// The character at `i`, or before it, and the place after it; `NONE` at the end.
+fn Program.step(p: Program, s: [u16], i: u64, back: bool) -> (u32, u64) {
+    if back {
+        if i == 0 { return (NONE, i) }
+        let c = s[i - 1].to_u32()
+        if p.unicode && c >= 0xDC00 && c < 0xE000 && i > 1 {
+            let h = s[i - 2].to_u32()
+            if h >= 0xD800 && h < 0xDC00 { return (0x10000 + ((h - 0xD800) << 10) + (c - 0xDC00), i - 2) }
+        }
+        return (c, i - 1)
+    }
+    if i >= s.len() { return (NONE, i) }
+    if p.unicode {
+        let (c, n) = code_at(s, i)
+        return (c, i + n)
+    }
+    (s[i].to_u32(), i + 1)
+}
+
+// The RegExp object.
+
+/// Makes a regular expression from two strings.
+fn Js.new_regex(mut j: Js, body: Val, flags: Val) -> Val fails { Stop } {
+    let o = j.make(.Regex(0), j.protos[P_RegExp])
+    j.set_regex(o, body, flags)?
+    .Obj(o)
+}
+
+fn Js.set_regex(mut j: Js, o: u32, body: Val, flags: Val) fails { Stop } {
+    let src = j.to_str(body)?
+    let fl = j.to_str(flags)?
+    let id = j.atom_of(src).to_u64() << 32 | j.atom_of(fl).to_u64()
+    let n = j.regex_cache.get_cloned(id) ?? NONE
+    if n == NONE {
+        let u = j.units(src)
+        let f = j.units(fl)
+        let bits = regex_flags(f) ?? 0xFFFF
+        if bits == 0xFFFF { fail j.syntax_error("Invalid flags supplied to RegExp constructor '${utf8(f)}'") }
+        match move try compile_regex(u, bits) {
+            .Ok(prog) => {
+                n = j.regexes.len().to_u32()
+                j.regexes.push(Regex { source: j.atom_of(src), flags: bits, prog: move prog })
+                j.regex_cache.insert(id, n)
+            }
+            .Err(b) => fail j.syntax_error("Invalid regular expression: /${utf8(u)}/${utf8(f)}: ${b.msg}")
+        }
+    }
+    j.objs[o.to_u64()].kind = .Regex(n)
+    j.put_hidden(o, K_lastIndex, .Num(0.0), WRITE)
+}
+
+fn Js.regex_of(j: Js, v: Val) -> u64 {
+    if v is .Obj(o) { if j.objs[o.to_u64()].kind is .Regex(n) { return n.to_u64() } }
+    NO
+}
+
+/// Matches from `at` on; answers the ends of the groups, or an empty list.
+fn Js.regex_find(mut j: Js, n: u64, s: u32, at: u64, only_here: bool) -> Vec<u64> fails { Stop } {
+    j.flat(s)
+    let caps: Vec<u64> = []
+    let budget: u64 = 40_000_000
+    let len = j.str_len(s)
+    let i = at
+    while i <= len {
+        let r = j.regexes[n].prog.run(j.strs[s.to_u64()].u, i, mut caps, mut budget)
+        if r == 1 { return caps }
+        if r == 2 { fail j.halt("a regular expression ran too long") }
+        if only_here { break }
+        i += 1
+    }
+    []
+}
+
+fn Js.piece(mut j: Js, s: u32, a: u64, b: u64) -> Val {
+    if a == 0 && b == j.str_len(s) { return .Str(s) }
+    j.flat(s)
+    if b == a + 1 { return j.char_at(s, a) }
+    let u = j.strs[s.to_u64()].u.view_of()[a..b].to_vec()
+    j.str16(u)
+}
+
+/// The built-in `exec`.
+fn Js.regex_run(mut j: Js, rx: u32, s: u32) -> Val fails { Stop } {
+    let n = j.regex_of(.Obj(rx))
+    let flags = j.regexes[n].flags
+    let v = j.get_from(rx, K_lastIndex, .Obj(rx))?
+    let last = j.to_length(v)?
+    let keeps = flags & 130 != 0
+    if !keeps { last = 0 }
+    let caps: Vec<u64> = []
+    if last <= j.str_len(s) { caps = j.regex_find(n, s, last, flags & 128 != 0)? }
+    if caps.len() == 0 {
+        if keeps { j.set(.Obj(rx), K_lastIndex, .Num(0.0), true)? }
+        return .Null
+    }
+    if keeps { j.set(.Obj(rx), K_lastIndex, .Num(caps[1].to_f64()), true)? }
+    j.last_input = .Str(s)
+    j.last_caps = caps.clone()
+    j.match_array(n, s, caps, flags & 1 != 0)
+}
+
+fn Js.match_array(mut j: Js, n: u64, s: u32, caps: Vec<u64>, places: bool) -> Val {
+    let xs: Vec<Val> = []
+    let ys: Vec<Val> = []
+    for i in 0..caps.len() / 2 {
+        let (a, b) = (caps[i * 2], caps[i * 2 + 1])
+        let some = a != NO && b != NO
+        xs.push(if some { j.piece(s, a, b) } else { .Undef })
+        if places { ys.push(if some { j.array([.Num(a.to_f64()), .Num(b.to_f64())]) } else { .Undef }) }
+    }
+    let r = j.array(xs)
+    let .Obj(o) = r else { return r }
+    let groups = j.named_groups(n, o)
+    j.put(o, "index", .Num(caps[0].to_f64()))
+    j.put(o, "input", .Str(s))
+    j.put(o, "groups", groups)
+    if places {
+        let l = j.array(ys)
+        if l is .Obj(p) {
+            let g = j.named_groups(n, p)
+            j.put(p, "groups", g)
+        }
+        j.put(o, "indices", l)
+    }
+    r
+}
+
+fn Js.named_groups(mut j: Js, n: u64, from: u32) -> Val {
+    if j.regexes[n].prog.names.len() == 0 { return .Undef }
+    let g = j.make(.Plain, NONE)
+    for i in 0..j.regexes[n].prog.names.len() {
+        let at = j.regexes[n].prog.names[i].1.to_u64()
+        let k = j.atoms.add(j.regexes[n].prog.names[i].0)
+        let v = j.objs[from.to_u64()].elems[at]
+        j.objs[g.to_u64()].add(k.to_u64(), Slot { v })
+    }
+    .Obj(g)
+}
+
+/// Runs an object's own `exec`, or the built-in one.
+fn Js.regex_exec(mut j: Js, rx: Val, s: Val) -> Val fails { Stop } {
+    let f = j.get(rx, K_exec)?
+    if j.callable(f) && !j.is_native(f, .RegexpExec) {
+        let r = j.call(f, rx, [s])?
+        if !(r is .Obj(_) | .Null) { fail j.type_error("object null is not a function") }
+        return r
+    }
+    if j.regex_of(rx) == NO { fail j.type_error("Receiver is not a RegExp") }
+    if rx is .Obj(o) { if s is .Str(t) { return j.regex_run(o, t)? } }
+    .Null
+}
+
+/// After an empty match, moves `lastIndex` on so that the next search ends.
+fn Js.skip_empty(mut j: Js, rx: Val, s: Val, m: Val, points: bool) fails { Stop } {
+    let v = j.get(m, key_index(0))?
+    let t = j.to_str(v)?
+    if j.str_len(t) > 0 { return }
+    let v = j.get(rx, K_lastIndex)?
+    let at = j.to_length(v)?
+    let n: u64 = 1
+    if points {
+        if s is .Str(x) {
+            j.flat(x)
+            if at < j.str_len(x) { n = code_at(j.strs[x.to_u64()].u, at).1 }
+        }
+    }
+    j.set(rx, K_lastIndex, .Num((at + n).to_f64()), true)?
+}
+
+fn Js.is_regex(mut j: Js, v: Val) -> bool fails { Stop } {
+    let .Obj(o) = v else { return false }
+    let m = j.get_from(o, KEY_SYM | SYM_match, v)?
+    if m is .Undef { j.regex_of(v) != NO } else { j.truthy(m) }
+}
+
+// js class RegExp/2
+fn regexp(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let (body, flags) = (j.arg(a, 0), j.arg(a, 1))
+    let like = j.is_regex(body)?
+    if j.target is .Undef && like && flags is .Undef {
+        let c = j.get(body, K_constructor)?
+        if j.strict_eq(c, cp(j.callee)) { return body }
+    }
+    if like {
+        if flags is .Undef { flags = j.get(body, K_flags)? }
+        body = j.get(body, K_source)?
+        if j.regex_of(j.arg(a, 0)) != NO { body = j.atom_val(j.regexes[j.regex_of(j.arg(a, 0))].source) }
+    }
+    let p = j.new_proto(P_RegExp)?
+    let o = j.make(.Regex(0), p)
+    let e = j.str("")
+    j.set_regex(o, if body is .Undef { e } else { body }, if flags is .Undef { e } else { flags })?
+    .Obj(o)
+}
+
+// js RegExp.prototype.compile/2
+fn regexp_compile(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.regex_of(t) == NO { fail j.type_error("Receiver is not a RegExp") }
+    let e = j.str("")
+    if t is .Obj(o) {
+        let from = j.regex_of(j.arg(a, 0))
+        if from != NO { j.objs[o.to_u64()].kind = .Regex(from.to_u32()) } else { j.set_regex(o, if j.arg(a, 0) is .Undef { e } else { j.arg(a, 0) }, if j.arg(a, 1) is .Undef { e } else { j.arg(a, 1) })? }
+    }
+    t
+}
+
+// js RegExp.prototype.exec/1
+fn regexp_exec(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.regex_of(t) == NO { fail j.type_error("Method RegExp.prototype.exec called on incompatible receiver ${j.show(t)}") }
+    let s = j.to_str(j.arg(a, 0))?
+    if t is .Obj(o) { j.regex_run(o, s)? } else { .Null }
+}
+
+// js RegExp.prototype.test/1
+fn regexp_test(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.to_str(j.arg(a, 0))?
+    let r = j.regex_exec(t, .Str(s))?
+    .Bool(!(r is .Null))
+}
+
+// js RegExp.prototype.toString/0
+fn regexp_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !(t is .Obj(_)) { fail j.type_error("Method RegExp.prototype.toString called on incompatible receiver ${j.show(t)}") }
+    let s = j.get(t, K_source)?
+    let f = j.get(t, K_flags)?
+    let u: Vec<u16> = ['/']
+    u.append_copy(j.to_units(s)?)
+    u.push('/')
+    u.append_copy(j.to_units(f)?)
+    j.str16(u)
+}
+
+// js get RegExp.prototype.source
+fn regexp_source(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let n = j.regex_of(t)
+    if n == NO {
+        if j.strict_eq(t, .Obj(j.protos[P_RegExp])) { return j.str("(?:)") }
+        fail j.type_error("RegExp.prototype.source getter called on non-RegExp object")
+    }
+    let u = j.atoms.text[j.regexes[n].source.to_u64()].clone()
+    if u.len() == 0 { return j.str("(?:)") }
+    let out: Vec<u16> = []
+    let in_set = false
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i]
+        if c == '\\' && i + 1 < u.len() {
+            out.push(c)
+            i += 1
+            c = u[i]
+        } else if c == '[' { in_set = true } else if c == ']' { in_set = false } else if c == '/' && !in_set { out.push('\\') }
+        if c == 10 { out.append_copy([if i > 0 && u[i - 1] == '\\' { 'n' } else { '\\' }]) } else if c == 13 { out.push('\\') } else { out.push(c) }
+        if c == 10 && !(i > 0 && u[i - 1] == '\\') { out.push('n') }
+        if c == 13 { out.push('r') }
+        i += 1
+    }
+    j.str16(out)
+}
+
+// js get RegExp.prototype.flags
+fn regexp_flags(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !(t is .Obj(_)) { fail j.type_error("RegExp.prototype.flags getter called on non-object ${j.show(t)}") }
+    let s: str = ""
+    for p in [("hasIndices", "d"), ("global", "g"), ("ignoreCase", "i"), ("multiline", "m"), ("dotAll", "s"), ("unicode", "u"), ("unicodeSets", "v"), ("sticky", "y")] {
+        let v = j.get(t, j.intern(p.0).to_u64())?
+        if j.truthy(v) { s.push(p.1) }
+    }
+    j.str(s)
+}
+
+fn Js.regex_flag(mut j: Js, t: Val, bit: u32, name: str) -> Val fails { Stop } {
+    let n = j.regex_of(t)
+    if n == NO {
+        if j.strict_eq(t, .Obj(j.protos[P_RegExp])) { return .Undef }
+        fail j.type_error("RegExp.prototype.$name getter called on non-RegExp object")
+    }
+    .Bool(j.regexes[n].flags & bit != 0)
+}
+
+// js get RegExp.prototype.hasIndices
+fn regexp_has_indices(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.regex_flag(t, 1, "hasIndices")? }
+
+// js get RegExp.prototype.global
+fn regexp_global(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.regex_flag(t, 2, "global")? }
+
+// js get RegExp.prototype.ignoreCase
+fn regexp_ignore_case(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.regex_flag(t, 4, "ignoreCase")? }
+
+// js get RegExp.prototype.multiline
+fn regexp_multiline(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.regex_flag(t, 8, "multiline")? }
+
+// js get RegExp.prototype.dotAll
+fn regexp_dot_all(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.regex_flag(t, 16, "dotAll")? }
+
+// js get RegExp.prototype.unicode
+fn regexp_unicode(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.regex_flag(t, 32, "unicode")? }
+
+// js get RegExp.prototype.unicodeSets
+fn regexp_unicode_sets(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.regex_flag(t, 64, "unicodeSets")? }
+
+// js get RegExp.prototype.sticky
+fn regexp_sticky(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.regex_flag(t, 128, "sticky")? }
+
+/// What the last match found, by the name of the property asked for.
+// js get RegExp.$1
+// js get RegExp.$2
+// js get RegExp.$3
+// js get RegExp.$4
+// js get RegExp.$5
+// js get RegExp.$6
+// js get RegExp.$7
+// js get RegExp.$8
+// js get RegExp.$9
+// js get RegExp.lastMatch
+// js get RegExp.$&
+// js get RegExp.lastParen
+// js get RegExp.$+
+// js get RegExp.leftContext
+// js get RegExp.$`
+// js get RegExp.rightContext
+// js get RegExp.$'
+// js get RegExp.input
+// js get RegExp.$_
+fn regexp_last(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let name = j.to_text(j.get(cp(j.callee), K_name)?)?
+    let .Str(s) = j.last_input else { return j.str("") }
+    let c = j.last_caps.clone()
+    let (x, y): (u64, u64) = match name {
+        "get lastMatch" | "get $$&" => (c[0], c[1])
+        "get leftContext" | "get $$`" => (0, c[0])
+        "get rightContext" | "get $$'" => (c[1], j.str_len(s))
+        "get input" | "get $$_" => (0, j.str_len(s))
+        "get lastParen" | "get $$+" => if c.len() > 2 { (c[c.len() - 2], c[c.len() - 1]) } else { (0, 0) }
+        _ => {
+            let b: [u8] = name
+            let n = (b[b.len() - 1] - '0').to_u64()
+            if n * 2 + 1 < c.len() { (c[n * 2], c[n * 2 + 1]) } else { (0, 0) }
+        }
+    }
+    if x == NO || y == NO { j.str("") } else { j.piece(s, x, y) }
+}
+
+fn Js.need_object(mut j: Js, t: Val, what: str) fails { Stop } { if !(t is .Obj(_)) { fail j.type_error("$what called on incompatible receiver ${j.show(t)}") } }
+
+// js RegExp.prototype.@@match/1
+fn regexp_match(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    j.need_object(t, "RegExp.prototype.@@match")?
+    let s: Val = .Str(j.to_str(j.arg(a, 0))?)
+    let f = j.to_units(j.get(t, K_flags)?)?
+    if !f.contains('g') { return j.regex_exec(t, s)? }
+    j.set(t, K_lastIndex, .Num(0.0), true)?
+    let out: Vec<Val> = []
+    while true {
+        let m = j.regex_exec(t, s)?
+        if m is .Null { break }
+        let v = j.get(m, key_index(0))?
+        out.push(.Str(j.to_str(v)?))
+        j.skip_empty(t, s, m, f.contains('u') || f.contains('v'))?
+    }
+    if out.len() == 0 { .Null } else { j.array(out) }
+}
+
+// js RegExp.prototype.@@matchAll/1
+fn regexp_match_all(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    j.need_object(t, "RegExp.prototype.@@matchAll")?
+    let s: Val = .Str(j.to_str(j.arg(a, 0))?)
+    let c = j.species(t, P_RegExp)?
+    let f = j.get(t, K_flags)?
+    let fl = j.to_units(f)?
+    let rx = j.construct(c, [t, f], c)?
+    let last = j.get(t, K_lastIndex)?
+    j.set(rx, K_lastIndex, .Num(j.to_length(last)?.to_f64()), true)?
+    let it = j.new_iter(ITER_REGEX, P_RegExpStringIterator, rx)
+    if it is .Obj(o) { j.objs[o.to_u64()].elems = [rx, s, .Bool(fl.contains('g')), .Bool(fl.contains('u') || fl.contains('v'))] }
+    it
+}
+
+// js RegExp.prototype.@@search/1
+fn regexp_search(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    j.need_object(t, "RegExp.prototype.@@search")?
+    let s: Val = .Str(j.to_str(j.arg(a, 0))?)
+    let was = j.get(t, K_lastIndex)?
+    if !j.same_value(was, .Num(0.0)) { j.set(t, K_lastIndex, .Num(0.0), true)? }
+    let m = j.regex_exec(t, s)?
+    let now = j.get(t, K_lastIndex)?
+    if !j.same_value(now, was) { j.set(t, K_lastIndex, was, true)? }
+    if m is .Null { .Num(-1.0) } else { j.get(m, K_index)? }
+}
+
+/// Puts what was matched into a replacement text with `$1` and the like.
+fn Js.expand(mut j: Js, to: [u16], s: u32, at: u64, len: u64, caps: [Val], names: Val, mut out: Vec<u16>) fails { Stop } {
+    let i: u64 = 0
+    while i < to.len() {
+        let c = to[i]
+        if c != '$' || i + 1 >= to.len() {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let k = to[i + 1]
+        if k == '$' {
+            out.push('$')
+            i += 2
+        } else if k == '&' || k == '`' || k == '\'' {
+            j.flat(s)
+            let all: [u16] = j.strs[s.to_u64()].u
+            let (x, y): (u64, u64) = if k == '&' { (at, at + len) } else if k == '`' { (0, at) } else { (std.num.min(at + len, all.len()), all.len()) }
+            more(mut out, all[x..y])
+            i += 2
+        } else if is_digit(k) {
+            let n = digit_of(k).to_u64()
+            let used: u64 = 2
+            if i + 2 < to.len() && is_digit(to[i + 2]) {
+                let m = n * 10 + digit_of(to[i + 2]).to_u64()
+                if m >= 1 && m <= caps.len() {
+                    n = m
+                    used = 3
+                }
+            }
+            if n >= 1 && n <= caps.len() { if caps[n - 1] is .Str(t) { out.append_copy(j.units(t)) } } else { for x in i..i + used { out.push(to[x]) } }
+            i += used
+        } else if k == '<' && !(names is .Undef) {
+            let end = i + 2
+            while end < to.len() && to[end] != '>' { end += 1 }
+            if end >= to.len() {
+                out.push('$')
+                i += 1
+                continue
+            }
+            let name = j.str16(to[i + 2..end].to_vec())
+            let key = j.to_key(name)?
+            let v = j.get(names, key)?
+            if !(v is .Undef) { out.append_copy(j.to_units(v)?) }
+            i = end + 1
+        } else {
+            out.push('$')
+            i += 1
+        }
+    }
+}
+
+// js RegExp.prototype.@@replace/2
+fn regexp_replace(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    j.need_object(t, "RegExp.prototype.@@replace")?
+    let s = j.to_str(j.arg(a, 0))?
+    let to = j.arg(a, 1)
+    let run = j.callable(to)
+    let text: Vec<u16> = if run { [] } else { j.to_units(to)? }
+    let f = j.to_units(j.get(t, K_flags)?)?
+    let all = f.contains('g')
+    if all { j.set(t, K_lastIndex, .Num(0.0), true)? }
+    let found: Vec<Val> = []
+    while true {
+        let m = j.regex_exec(t, .Str(s))?
+        if m is .Null { break }
+        found.push(m)
+        if !all { break }
+        j.skip_empty(t, .Str(s), m, f.contains('u') || f.contains('v'))?
+    }
+    let out: Vec<u16> = []
+    let next: u64 = 0
+    let len = j.str_len(s)
+    for m in found {
+        let .Obj(o) = m else { continue }
+        let n = std.num.max(j.length_of(o)?, 1)
+        let hit: Val = .Str(j.to_str(j.item(o, 0)?)?)
+        let size = if hit is .Str(h) { j.str_len(h) } else { 0 }
+        let x = j.to_int(j.get(m, K_index)?)?
+        let at = std.f64.clamp(x, 0.0, len.to_f64()).to_u64()
+        let caps: Vec<Val> = []
+        for i in 1..n {
+            let v = j.item(o, i)?
+            caps.push(if v is .Undef { v } else { .Str(j.to_str(v)?) })
+        }
+        let names = j.get(m, K_groups)?
+        let piece: Vec<u16> = []
+        if run {
+            let args: Vec<Val> = [hit]
+            args.append_copy(caps)
+            args.push(.Num(at.to_f64()))
+            args.push(.Str(s))
+            if !(names is .Undef) { args.push(names) }
+            let r = j.call(to, .Undef, args)?
+            piece = j.to_units(r)?
+        } else {
+            if !(names is .Undef) { names = .Obj(j.to_obj(names)?) }
+            j.expand(text, s, at, size, caps, names, mut piece)?
+        }
+        if at >= next {
+            j.flat(s)
+            more(mut out, j.strs[s.to_u64()].u.view_of()[next..at])
+            out.append_copy(piece)
+            next = at + size
+        }
+    }
+    if next == 0 && out.len() == 0 && found.len() == 0 { return .Str(s) }
+    j.flat(s)
+    if next < len { more(mut out, j.strs[s.to_u64()].u.view_of()[next..]) }
+    j.str16(out)
+}
+
+// js RegExp.prototype.@@split/2
+fn regexp_split(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    j.need_object(t, "RegExp.prototype.@@split")?
+    let s = j.to_str(j.arg(a, 0))?
+    let c = j.species(t, P_RegExp)?
+    let f = j.to_units(j.get(t, K_flags)?)?
+    let points = f.contains('u') || f.contains('v')
+    if !f.contains('y') { f.push('y') }
+    let fv = j.str16(f)
+    let rx = j.construct(c, [t, fv], c)?
+    let most: u32 = if j.arg(a, 1) is .Undef { 0xFFFF_FFFF } else { j.to_u32(j.arg(a, 1))? }
+    let out: Vec<Val> = []
+    if most == 0 { return j.array(out) }
+    let len = j.str_len(s)
+    if len == 0 {
+        let m = j.regex_exec(rx, .Str(s))?
+        return if m is .Null { j.array([.Str(s)]) } else { j.array([]) }
+    }
+    let (p, q): (u64, u64) = (0, 0)
+    while q < len {
+        j.set(rx, K_lastIndex, .Num(q.to_f64()), true)?
+        let m = j.regex_exec(rx, .Str(s))?
+        let e: u64 = 0
+        if !(m is .Null) { e = std.num.min(j.to_length(j.get(rx, K_lastIndex)?)?, len) }
+        if m is .Null || e == p {
+            j.flat(s)
+            q += if points { code_at(j.strs[s.to_u64()].u, q).1 } else { 1 }
+            continue
+        }
+        out.push(j.piece(s, p, q))
+        if out.len() == most.to_u64() { return j.array(out) }
+        p = e
+        if m is .Obj(o) {
+            for i in 1..std.num.max(j.length_of(o)?, 1) {
+                out.push(j.item(o, i)?)
+                if out.len() == most.to_u64() { return j.array(out) }
+            }
+        }
+        q = p
+    }
+    out.push(j.piece(s, p, len))
+    j.array(out)
+}

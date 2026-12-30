@@ -1,0 +1,1796 @@
+/// JavaScript: instructions for the stack machine, and the compiler that makes them.
+namespace bloodpdf.js
+
+/// One instruction. Comments give the stack before and after.
+@derive(Copy)
+pub enum Op {
+    Undef
+    Null
+    Bool(bool)
+    /// The mark of a variable that isn't set up yet.
+    Hole
+    Num(f64)
+    Str(u32)
+    Big(u32)
+    Pop
+    Dup
+    /// a b -> a b a b
+    Dup2
+    Swap
+    /// a b c -> c a b
+    Rot3
+    /// a b c d -> d a b c
+    Rot4
+    /// a b -> b
+    Nip
+    This
+    NewTarget
+    Home
+    Arguments
+    RestArgs(u32)
+    // Variables. The `T` forms fail on a variable that isn't set up yet.
+    Get(u32)
+    Set(u32)
+    TGet { slot: u32, name: u32 }
+    TSet { slot: u32, name: u32 }
+    GetEnv { up: u32, slot: u32 }
+    SetEnv { up: u32, slot: u32 }
+    TGetEnv { up: u16, slot: u16, name: u32 }
+    TSetEnv { up: u16, slot: u16, name: u32 }
+    GetGlobal(u32)
+    TypeGlobal(u32)
+    SetGlobal { name: u32, strict: bool }
+    InitGlobal(u32)
+    DeleteGlobal(u32)
+    DynGet(u32)
+    DynType(u32)
+    DynSet { name: u32, strict: bool }
+    DynDelete(u32)
+    /// -> this f
+    DynCallee(u32)
+    ConstError(u32)
+    // Declarations of scripts and of eval.
+    DeclareLet { name: u32, fixed: bool }
+    DeclareVar { name: u32, func: bool }
+    PushEnv { scope: u32, block: bool }
+    PopEnv
+    FreshEnv
+    PushWith(u32)
+    // Properties.
+    GetProp(u32)
+    GetAt
+    /// o v -> v
+    SetProp { name: u32, strict: bool }
+    /// o k v -> v
+    SetAt(bool)
+    /// o -> o f
+    Method(u32)
+    /// o k -> o f
+    MethodAt
+    Delete { name: u32, strict: bool }
+    DeleteAt(bool)
+    /// this home k -> v
+    SuperGet
+    /// this home k v -> v
+    SuperSet(bool)
+    /// o s -> v
+    PrivateGet
+    /// o s v -> v
+    PrivateSet
+    /// s o -> bool
+    PrivateIn
+    // Literals.
+    NewObject
+    NewArray
+    /// a v -> a
+    Push
+    PushHole
+    PushAll
+    /// o v -> o
+    Define(u32)
+    /// o k v -> o
+    DefineAt
+    /// o k f -> o
+    DefineGetter
+    DefineSetter
+    /// o v -> o
+    SetProto
+    /// o v -> o
+    CopyProps
+    /// v keys -> v rest
+    RestProps
+    /// Gives the method on top the object `n` places below as its home.
+    SetHome(u32)
+    /// k f -> k f, giving the function its name.
+    NameFn(PropKind)
+    ToKey
+    Closure(u32)
+    /// body flags -> regex
+    NewRegex
+    TemplateObject(u32)
+    /// base -> ctor proto
+    Class { code: u32, derived: bool, start: u32 }
+    /// ctor proto k f -> ctor proto
+    ClassMethod { fixed: bool, private: bool, kind: PropKind }
+    ClassField { fixed: bool, private: bool, block: bool }
+    /// ctor ->, running what is static
+    ClassStatics
+    /// v ->, failing when `this` is there already
+    CheckThis
+    /// this home -> this, setting the fields of the class
+    InitFields
+    PrivateName(u32)
+    // Calls. this f args -> v
+    Call(u32)
+    /// this f array -> v
+    CallAll
+    EvalCall { n: u32, scope: u32 }
+    /// f args -> v
+    New(u32)
+    NewAll
+    /// home newtarget args -> this
+    Super(u32)
+    SuperAll
+    Return
+    ReturnUndef
+    /// v this -> result of a derived constructor
+    DerivedReturn
+    // Operators.
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    UShr
+    Eq
+    Ne
+    Same
+    Differ
+    Lt
+    Gt
+    Le
+    Ge
+    In
+    InstanceOf
+    Not
+    BitNot
+    Neg
+    ToNumber
+    ToNumeric
+    Inc
+    Dec
+    TypeOf
+    /// text v -> text + String(v)
+    Append
+    // Jumps.
+    Jump(u32)
+    JumpF(u32)
+    JumpT(u32)
+    /// Jumps and keeps the value, or drops it.
+    KeepF(u32)
+    KeepT(u32)
+    KeepSome(u32)
+    /// Drops `drop` values and jumps when the top one is null or undefined.
+    JumpNone { to: u32, drop: u32 }
+    /// Replaces undefined by going on; otherwise jumps and keeps the value.
+    KeepDefined(u32)
+    /// x cond -> (jump) or x
+    CaseIf(u32)
+    // Exceptions.
+    Try(u32)
+    EndTry
+    Throw
+    /// v kind -> v, jumping when the kind is `k`
+    IfKind { k: u32, to: u32 }
+    /// v kind ->, throwing v when the kind is 1
+    EndFinally
+    // Iteration. An iterator takes two places: the object and its `next`.
+    Iter
+    AsyncIter
+    IterNext(u32)
+    IterStep
+    IterRest
+    IterClose
+    /// it next e -> throws e
+    IterAbort
+    /// it next -> it next promise
+    AsyncNext
+    /// it next result -> it next v
+    AsyncUnpack(u32)
+    /// it next -> promise, or undefined
+    AsyncClose
+    ForIn
+    ForInNext(u32)
+    // Generators.
+    Start
+    Yield
+    /// v mode -> v, jumping on a plain resume, throwing, or going on to return
+    Resumed(u32)
+    /// it next v mode -> v
+    YieldAll
+    Await
+}
+
+pub struct Code {
+    pub ops: Vec<Op>
+    pub name: u32
+    pub kind: FnKind
+    pub is_async: bool
+    pub is_gen: bool
+    pub strict: bool
+    pub simple: bool
+    pub params: u32
+    pub locals: u32
+    pub length: u32
+    pub source: u32
+    pub start: u64
+    pub end: u64
+    pub scope: u32
+    /// What each call calls, for messages.
+    pub calls: Vec<(u32, u32)>
+    /// Text positions of instructions.
+    pub lines: Vec<(u32, u32)>
+}
+
+priv enum Ctl {
+    /// Something `break` and `continue` can name.
+    Loop { labels: Vec<u32>, loops: bool, plain: bool, breaks: Vec<u64>, continues: Vec<u64> }
+    Env
+    Try
+    /// An iterator on the stack, with its handler.
+    Iter(bool)
+    /// One value on the stack.
+    Item
+    Finally { enters: Vec<u64>, exits: Vec<Exit> }
+    /// Running a `finally` body, with the value and kind below.
+    Final
+}
+
+/// Where control goes on after a `finally`: a return, or a jump out to a loop.
+@derive(Copy, Eq)
+priv enum Exit { Return, Break(u64), Continue(u64) }
+
+@derive(Copy)
+priv enum Place { Local(u32), Env(u32, u32), Global, Dyn }
+
+priv struct Compiler {
+    p: Parsed
+    base: u32
+    source: u32
+    codes: Vec<Code>
+    // The function being compiled.
+    f: u64
+    ops: Vec<Op>
+    calls: Vec<(u32, u32)>
+    lines: Vec<(u32, u32)>
+    scope: u32
+    locals: u32
+    ctl: Vec<Ctl>
+    ret: u32
+    strict: bool
+    labels: Vec<u32>
+    chain: Vec<u64>
+    extra: u32
+}
+
+/// Compiles a parsed script. Code numbers count from `base`; the script itself comes first.
+pub fn compile(move p: Parsed, base: u32, source: u32) -> (Vec<Code>, Atoms, Vec<Scope>) {
+    let c = Compiler {
+        p, base, source, codes: [], f: 0, ops: [], calls: [], lines: [], scope: 0, locals: 0, ctl: [], ret: NONE, strict: false, labels: [], chain: [], extra: 0
+    }
+    for i in 0..c.p.funcs.len() { c.function(i) }
+    let Compiler { p, codes, .. } = c
+    let Parsed { atoms, scopes, .. } = p
+    (codes, atoms, scopes)
+}
+
+fn Compiler.emit(mut c: Compiler, op: Op) { c.ops.push(op) }
+fn Compiler.here(c: Compiler) -> u32 { c.ops.len().to_u32() }
+
+/// Emits a jump to be aimed later.
+fn Compiler.jump(mut c: Compiler, op: Op) -> u64 {
+    c.ops.push(op)
+    c.ops.len() - 1
+}
+
+fn Compiler.aim(mut c: Compiler, at: u64) { c.aim_at(at, c.here()) }
+
+fn Compiler.aim_at(mut c: Compiler, at: u64, to: u32) {
+    c.ops[at] = match c.ops[at] {
+        .Jump(_) => .Jump(to)
+        .JumpF(_) => .JumpF(to)
+        .JumpT(_) => .JumpT(to)
+        .KeepF(_) => .KeepF(to)
+        .KeepT(_) => .KeepT(to)
+        .KeepSome(_) => .KeepSome(to)
+        .KeepDefined(_) => .KeepDefined(to)
+        .JumpNone { drop, .. } => .JumpNone { to, drop }
+        .CaseIf(_) => .CaseIf(to)
+        .Try(_) => .Try(to)
+        .IfKind { k, .. } => .IfKind { k, to }
+        .IterNext(_) => .IterNext(to)
+        .AsyncUnpack(_) => .AsyncUnpack(to)
+        .ForInNext(_) => .ForInNext(to)
+        .Resumed(_) => .Resumed(to)
+        other => other
+    }
+}
+
+fn Compiler.node(c: Compiler, n: u32) -> N { c.p.nodes[n.to_u64()] }
+fn Compiler.items(c: Compiler, l: u32) -> Vec<u32> { c.p.lists[l.to_u64()].clone() }
+fn Compiler.line(mut c: Compiler, n: u32) { c.lines.push((c.here(), c.p.pos[n.to_u64()])) }
+
+fn Compiler.new_local(mut c: Compiler) -> u32 {
+    c.locals += 1
+    c.locals - 1
+}
+
+fn Compiler.function(mut c: Compiler, i: u64) {
+    c.f = i
+    c.ops = []
+    c.calls = []
+    c.lines = []
+    c.ctl = []
+    c.labels = []
+    c.ret = NONE
+    c.extra = 0
+    let s = c.p.funcs[i].scope
+    c.scope = s
+    c.strict = c.p.funcs[i].strict
+    let params = c.p.funcs[i].params.clone()
+    let simple = c.p.funcs[i].simple
+    let kind = c.p.funcs[i].kind
+    let is_async = c.p.funcs[i].is_async
+    let is_gen = c.p.funcs[i].is_gen
+    let count: u32 = 0
+    for x in params { if !(c.node(x) is .Rest(_)) { count += 1 } }
+    c.locals = count
+    if is_async && !is_gen { c.emit(.Start) }
+    if i == 0 { c.enter_script(s) } else {
+        let k = s.to_u64()
+        // Plain parameters are already in their places.
+        if simple { for j in 0..params.len() { if c.node(params[j]) is .Id(a) { if c.p.scopes[k].find(a) is .Some(n) { if !c.p.scopes[k].names[n].captured { c.p.scopes[k].names[n].slot = j.to_u32() } } } } }
+        c.enter_scope(s, simple)
+        for a in [A_this, A_arguments, A_newtarget, A_home] {
+            if c.p.scopes[k].find(a) is .Some(n) {
+                if !(c.p.scopes[k].names[n].kind is .Special) { continue }
+                c.emit(if a == A_this { if kind is .Derived { .Hole } else { .This } } else if a == A_arguments { .Arguments } else if a == A_newtarget { .NewTarget } else { .Home })
+                c.init(a)
+            }
+        }
+        for j in 0..params.len() {
+            match c.node(params[j]) {
+                .Rest(to) => {
+                    c.emit(.RestArgs(j.to_u32()))
+                    c.store(to, true)
+                }
+                .Id(a) => {
+                    if c.p.scopes[k].find(a) is .Some(n) {
+                        if !simple || c.p.scopes[k].names[n].captured {
+                            c.emit(.Get(j.to_u32()))
+                            c.init(a)
+                        }
+                    }
+                }
+                _ => {
+                    c.emit(.Get(j.to_u32()))
+                    c.store(params[j], true)
+                }
+            }
+        }
+        if is_gen { c.emit(.Start) }
+    }
+    let body = c.p.funcs[i].body
+    if c.p.funcs[i].is_expr {
+        c.line(body)
+        c.expr(body)
+        c.emit(.Return)
+    } else {
+        c.hoist(body)
+        if i == 0 { c.script_body(body) } else { for x in c.items(body) { c.statement(x) } }
+        if kind is .Derived {
+            c.emit(.Undef)
+            c.raw_this(0)
+            c.emit(.DerivedReturn)
+        } else { c.emit(if i == 0 { .Return } else { .ReturnUndef }) }
+    }
+    c.codes.push(Code {
+        ops: std.mem.replace(mut c.ops, []), name: c.p.funcs[i].name, kind, is_async, is_gen, strict: c.strict, simple, params: count, locals: c.locals
+        length: c.p.funcs[i].length, source: c.source, start: c.p.funcs[i].start, end: c.p.funcs[i].end, scope: s
+        calls: std.mem.replace(mut c.calls, []), lines: std.mem.replace(mut c.lines, [])
+    })
+}
+
+/// A script's value is that of its last expression statement, which `eval` answers.
+fn Compiler.script_body(mut c: Compiler, body: u32) {
+    c.ret = c.new_local()
+    for x in c.items(body) { c.statement(x) }
+    c.emit(.Get(c.ret))
+}
+
+fn Compiler.enter_script(mut c: Compiler, s: u32) {
+    let k = s.to_u64()
+    if c.p.scopes[k].kind is .Eval {
+        c.emit(.PushEnv { scope: s, block: true })
+        for n in c.p.scopes[k].names.clone() {
+            if n.kind is .Let | .Const | .Class { continue }
+            c.emit(.Undef)
+            c.init(n.atom)
+        }
+        for n in c.p.vars.clone() { c.emit(.DeclareVar { name: n.atom, func: n.kind is .Func }) }
+        return
+    }
+    for n in c.p.scopes[k].names.clone() {
+        c.emit(match n.kind {
+            .Let | .Class => .DeclareLet { name: n.atom, fixed: false }
+            .Const => .DeclareLet { name: n.atom, fixed: true }
+            _ => .DeclareVar { name: n.atom, func: n.kind is .Func }
+        })
+    }
+}
+
+/// Makes room for a scope's names and marks the ones that need a value first.
+fn Compiler.enter_scope(mut c: Compiler, s: u32, params_done: bool) {
+    let k = s.to_u64()
+    c.scope = s
+    let block = c.p.scopes[k].kind is .Block
+    if c.p.scopes[k].heap { c.emit(.PushEnv { scope: s, block }) }
+    for i in 0..c.p.scopes[k].names.len() {
+        let n = c.p.scopes[k].names[i]
+        let late = n.kind is .Let | .Const | .Class
+        if n.captured {
+            if late && !block {
+                c.emit(.Hole)
+                c.emit(.SetEnv { up: 0, slot: n.slot })
+            } else if !late && block {
+                c.emit(.Undef)
+                c.emit(.SetEnv { up: 0, slot: n.slot })
+            }
+            continue
+        }
+        if n.kind is .Param && params_done { continue }
+        let slot = c.new_local()
+        c.p.scopes[k].names[i].slot = slot
+        if late {
+            c.emit(.Hole)
+            c.emit(.Set(slot))
+        } else if block {
+            c.emit(.Undef)
+            c.emit(.Set(slot))
+        }
+    }
+    if block && c.p.scopes[k].heap { c.ctl.push(.Env) }
+}
+
+/// Leaves a block.
+fn Compiler.leave_scope(mut c: Compiler) {
+    let k = c.scope.to_u64()
+    if c.p.scopes[k].heap {
+        c.emit(.PopEnv)
+        c.ctl.truncate(c.ctl.len() - 1)
+    }
+    c.scope = c.p.scopes[k].parent
+}
+
+/// Sets up the functions declared directly in a list of statements.
+fn Compiler.hoist(mut c: Compiler, list: u32) {
+    for x in c.items(list) {
+        let n = c.node(x)
+        while n is .Labeled { body, .. } { n = c.node(body) }
+        if n is .FuncDecl { f, .. } {
+            c.emit(.Closure(c.base + f))
+            c.init(c.p.funcs[f.to_u64()].name)
+        }
+    }
+}
+
+// Variables.
+
+fn Compiler.find(c: Compiler, a: u32) -> (Place, VarKind) {
+    let s = c.scope
+    let up: u32 = 0
+    while s != NONE {
+        let k = s.to_u64()
+        if c.p.scopes[k].kind is .Global { return (.Global, .Var) }
+        if c.p.scopes[k].find(a) is .Some(i) {
+            let n = c.p.scopes[k].names[i]
+            return (if n.captured { Place.Env(up, n.slot) } else { Place.Local(n.slot) }, n.kind)
+        }
+        if c.p.scopes[k].kind is .With || c.p.scopes[k].open { return (.Dyn, .Var) }
+        if c.p.scopes[k].heap { up += 1 }
+        s = c.p.scopes[k].parent
+    }
+    (.Global, .Var)
+}
+
+fn is_late(k: VarKind) -> bool { k is .Let | .Const | .Class | .Special }
+
+fn Compiler.load(mut c: Compiler, a: u32) {
+    let (at, kind) = c.find(a)
+    c.emit(match at {
+        .Local(slot) => if is_late(kind) { .TGet { slot, name: a } } else { .Get(slot) }
+        .Env(up, slot) => if is_late(kind) { .TGetEnv { up: up.to_u16(), slot: slot.to_u16(), name: a } } else { .GetEnv { up, slot } }
+        .Global => if a == A_this { .This } else if a == A_newtarget { .Undef } else { .GetGlobal(a) }
+        .Dyn => if a == A_this { .This } else { .DynGet(a) }
+    })
+}
+
+/// Gives a variable its first value.
+fn Compiler.init(mut c: Compiler, a: u32) {
+    let (at, _) = c.find(a)
+    c.emit(match at {
+        .Local(slot) => .Set(slot)
+        .Env(up, slot) => .SetEnv { up, slot }
+        .Global => .InitGlobal(a)
+        .Dyn => .DynSet { name: a, strict: false }
+    })
+}
+
+/// Assigns to a variable, using up the value.
+fn Compiler.assign(mut c: Compiler, a: u32) {
+    let (at, kind) = c.find(a)
+    if kind is .Const {
+        c.emit(.ConstError(a))
+        return
+    }
+    if kind is .FnName {
+        c.emit(if c.strict { .ConstError(a) } else { .Pop })
+        return
+    }
+    c.emit(match at {
+        .Local(slot) => if is_late(kind) { .TSet { slot, name: a } } else { .Set(slot) }
+        .Env(up, slot) => if is_late(kind) { .TSetEnv { up: up.to_u16(), slot: slot.to_u16(), name: a } } else { .SetEnv { up, slot } }
+        .Global => .SetGlobal { name: a, strict: c.strict }
+        .Dyn => .DynSet { name: a, strict: c.strict }
+    })
+}
+
+/// Stores the value on top into a target or pattern. `fresh` means a declaration.
+fn Compiler.store(mut c: Compiler, to: u32, fresh: bool) {
+    match c.node(to) {
+        .Id(a) => if fresh { c.init(a) } else { c.assign(a) }
+        .Paren(x) => c.store(x, fresh)
+        .Default { to: inner, x } => {
+            let j = c.jump(.KeepDefined(0))
+            c.expr(x)
+            c.aim(j)
+            c.store(inner, fresh)
+        }
+        .Dot { o, name, .. } => {
+            c.expr(o)
+            c.emit(.Swap)
+            c.emit(.SetProp { name, strict: c.strict })
+            c.emit(.Pop)
+        }
+        .At { o, i, .. } => {
+            c.expr(o)
+            c.expr(i)
+            c.emit(.Rot3)
+            c.emit(.Rot3)
+            // v o i -> o i v
+            c.emit(.SetAt(c.strict))
+            c.emit(.Pop)
+        }
+        .Private { o, name, .. } => {
+            c.expr(o)
+            c.load(name)
+            c.emit(.Rot3)
+            c.emit(.Rot3)
+            c.emit(.PrivateSet)
+            c.emit(.Pop)
+        }
+        .SuperDot(a) => {
+            c.super_base()
+            c.emit(.Str(a))
+            c.emit(.Rot4)
+            c.emit(.Rot4)
+            c.emit(.Rot4)
+            c.emit(.SuperSet(c.strict))
+            c.emit(.Pop)
+        }
+        .SuperAt(i) => {
+            c.super_base()
+            c.expr(i)
+            c.emit(.Rot4)
+            c.emit(.Rot4)
+            c.emit(.Rot4)
+            c.emit(.SuperSet(c.strict))
+            c.emit(.Pop)
+        }
+        .ArrayPat(l) => {
+            c.emit(.Iter)
+            let t = c.jump(.Try(0))
+            c.ctl.push(.Iter(true))
+            for x in c.items(l) {
+                match c.node(x) {
+                    .Hole => {
+                        c.emit(.IterStep)
+                        c.emit(.Pop)
+                    }
+                    .Rest(y) => {
+                        c.emit(.IterRest)
+                        c.store(y, fresh)
+                    }
+                    _ => {
+                        c.emit(.IterStep)
+                        c.store(x, fresh)
+                    }
+                }
+            }
+            c.ctl.truncate(c.ctl.len() - 1)
+            c.emit(.EndTry)
+            c.emit(.IterClose)
+            let over = c.jump(.Jump(0))
+            c.aim(t)
+            c.emit(.IterAbort)
+            c.aim(over)
+        }
+        .ObjectPat(l) => {
+            let xs = c.items(l)
+            let rest = false
+            for x in xs { if c.node(x) is .Rest(_) { rest = true } }
+            // `keys` collects what the rest leaves out.
+            let keys: u32 = 0
+            if rest {
+                keys = c.new_local()
+                c.emit(.NewArray)
+                c.emit(.Set(keys))
+            }
+            if xs.len() == 0 || rest {
+                // Null and undefined can't be taken apart, even into nothing.
+                c.emit(.Dup)
+                c.emit(.GetProp(A_empty))
+                c.emit(.Pop)
+            }
+            for x in xs {
+                match c.node(x) {
+                    .Prop { computed, key, value, .. } => {
+                        c.emit(.Dup)
+                        if !computed && !rest {
+                            if c.node(key) is .Str(a) {
+                                if array_index(c.p.atoms.text[a.to_u64()]) is .None {
+                                    c.emit(.GetProp(a))
+                                    c.store(value, fresh)
+                                    continue
+                                }
+                            }
+                        }
+                        c.expr(key)
+                        if rest {
+                            c.emit(.ToKey)
+                            c.emit(.Dup)
+                            c.emit(.Get(keys))
+                            c.emit(.Swap)
+                            c.emit(.Push)
+                            c.emit(.Pop)
+                        }
+                        c.emit(.GetAt)
+                        c.store(value, fresh)
+                    }
+                    .Rest(y) => {
+                        c.emit(.Get(keys))
+                        c.emit(.RestProps)
+                        c.store(y, fresh)
+                    }
+                    _ => {}
+                }
+            }
+            c.emit(.Pop)
+        }
+        .Call { .. } => {
+            c.expr(to)
+            c.emit(.Pop)
+            c.emit(.Pop)
+            c.emit(.ConstError(NONE))
+        }
+        _ => c.emit(.Pop)
+    }
+}
+
+/// Pushes `this` and the object that `super` starts from.
+fn Compiler.super_base(mut c: Compiler) {
+    c.load(A_this)
+    c.load(A_home)
+}
+
+// Statements.
+
+fn Compiler.statement(mut c: Compiler, n: u32) {
+    let labels = std.mem.replace(mut c.labels, [])
+    let named = labels.len() > 0
+    c.line(n)
+    match c.node(n) {
+        .Expr(x) => {
+            c.expr(x)
+            if c.f == 0 { c.emit(.Set(c.ret)) } else { c.emit(.Pop) }
+        }
+        .Var { decls, kind } => {
+            for d in c.items(decls) {
+                if c.node(d) is .Decl { to, x } {
+                    if x == 0 {
+                        if kind is .Var { continue }
+                        c.emit(.Undef)
+                    } else { c.expr(x) }
+                    // `var x = 1` assigns, and so may reach the object of a `with`.
+                    c.store(to, !(kind is .Var))
+                }
+            }
+        }
+        .Block { list, scope } => {
+            if named { c.ctl.push(.Loop { labels, loops: false, plain: false, breaks: [], continues: [] }) }
+            c.enter_scope(scope, false)
+            c.hoist(list)
+            for x in c.items(list) { c.statement(x) }
+            c.leave_scope()
+            if named { c.end_loop(0) }
+        }
+        .FuncDecl { name, .. } => {
+            if name != NONE {
+                c.load(name)
+                let s = c.scope
+                c.scope = c.p.scopes[s.to_u64()].parent
+                // The block's own record is still on the chain.
+                let (at, _) = c.find(name)
+                let up: u32 = if c.p.scopes[s.to_u64()].heap { 1 } else { 0 }
+                c.emit(match at {
+                    .Local(slot) => .Set(slot)
+                    .Env(u, slot) => .SetEnv { up: u + up, slot }
+                    .Global => .SetGlobal { name, strict: false }
+                    .Dyn => .DynSet { name, strict: false }
+                })
+                c.scope = s
+            }
+        }
+        .If { cond, a, b } => {
+            if named { c.ctl.push(.Loop { labels, loops: false, plain: false, breaks: [], continues: [] }) }
+            c.expr(cond)
+            let j = c.jump(.JumpF(0))
+            c.statement(a)
+            if b != 0 {
+                let k = c.jump(.Jump(0))
+                c.aim(j)
+                c.statement(b)
+                c.aim(k)
+            } else { c.aim(j) }
+            if named { c.end_loop(0) }
+        }
+        .For { init, cond, step, body, scope } => {
+            c.enter_scope(scope, false)
+            if init != 0 { if c.node(init) is .Var { .. } { c.statement(init) } else {
+                c.expr(init)
+                c.emit(.Pop)
+            } }
+            let top = c.here()
+            let out: u64 = 0
+            if cond != 0 {
+                c.expr(cond)
+                out = c.jump(.JumpF(0))
+            }
+            c.ctl.push(.Loop { labels, loops: true, plain: true, breaks: [], continues: [] })
+            c.statement(body)
+            let next = c.here()
+            if c.p.scopes[scope.to_u64()].heap { c.emit(.FreshEnv) }
+            if step != 0 {
+                c.expr(step)
+                c.emit(.Pop)
+            }
+            c.emit(.Jump(top))
+            if cond != 0 { c.aim(out) }
+            c.end_loop(next)
+            c.leave_scope()
+        }
+        .While { cond, body } => {
+            let top = c.here()
+            c.expr(cond)
+            let out = c.jump(.JumpF(0))
+            c.ctl.push(.Loop { labels, loops: true, plain: true, breaks: [], continues: [] })
+            c.statement(body)
+            c.emit(.Jump(top))
+            c.aim(out)
+            c.end_loop(top)
+        }
+        .DoWhile { body, cond } => {
+            let top = c.here()
+            c.ctl.push(.Loop { labels, loops: true, plain: true, breaks: [], continues: [] })
+            c.statement(body)
+            let next = c.here()
+            c.expr(cond)
+            c.emit(.JumpT(top))
+            c.end_loop(next)
+        }
+        .ForIn { to, x, body, scope } => {
+            // `for (var i = 0 in o)`
+            if c.node(to) is .Var { decls, kind } {
+                if kind is .Var {
+                    if c.node(c.items(decls)[0]) is .Decl { to: t, x: first } {
+                        if first != 0 {
+                            c.expr(first)
+                            c.store(t, false)
+                        }
+                    }
+                }
+            }
+            c.enter_scope(scope, false)
+            c.expr(x)
+            c.leave_scope()
+            c.emit(.ForIn)
+            c.ctl.push(.Loop { labels, loops: true, plain: true, breaks: [], continues: [] })
+            c.ctl.push(.Item)
+            let top = c.here()
+            let out = c.jump(.ForInNext(0))
+            c.enter_scope(scope, false)
+            c.loop_target(to)
+            c.statement(body)
+            c.leave_scope()
+            c.emit(.Jump(top))
+            c.aim(out)
+            c.emit(.Pop)
+            c.ctl.truncate(c.ctl.len() - 1)
+            c.end_loop(top)
+        }
+        .ForOf { to, x, body, scope, wait } => {
+            c.enter_scope(scope, false)
+            c.expr(x)
+            c.leave_scope()
+            c.emit(if wait { .AsyncIter } else { .Iter })
+            c.ctl.push(.Loop { labels, loops: true, plain: true, breaks: [], continues: [] })
+            let t = c.jump(.Try(0))
+            c.ctl.push(.Iter(!wait))
+            let top = c.here()
+            let out: u64 = 0
+            if wait {
+                c.emit(.AsyncNext)
+                c.emit(.Await)
+                out = c.jump(.AsyncUnpack(0))
+            } else { out = c.jump(.IterNext(0)) }
+            c.enter_scope(scope, false)
+            c.loop_target(to)
+            c.statement(body)
+            c.leave_scope()
+            c.emit(.Jump(top))
+            c.aim(t)
+            c.emit(.IterAbort)
+            c.aim(out)
+            c.emit(.EndTry)
+            c.emit(.Pop)
+            c.emit(.Pop)
+            c.ctl.truncate(c.ctl.len() - 1)
+            c.end_loop(top)
+        }
+        .Return(x) => {
+            if x == 0 { c.emit(.Undef) } else {
+                c.expr(x)
+                if c.p.funcs[c.f].is_async && c.p.funcs[c.f].is_gen { c.emit(.Await) }
+            }
+            c.leave(.Return)
+        }
+        .Break(l) => c.leave(.Break(c.target(l, false)))
+        .Continue(l) => c.leave(.Continue(c.target(l, true)))
+        .Throw(x) => {
+            c.expr(x)
+            c.line(n)
+            c.emit(.Throw)
+        }
+        .Try { body, param, handler, scope, last } => {
+            if named { c.ctl.push(.Loop { labels, loops: false, plain: false, breaks: [], continues: [] }) }
+            c.try_statement(body, param, handler, scope, last)
+            if named { c.end_loop(0) }
+        }
+        .Switch { x, cases, scope } => {
+            c.expr(x)
+            c.ctl.push(.Loop { labels, loops: false, plain: true, breaks: [], continues: [] })
+            // The value stays below only while the cases are compared.
+            let val = c.new_local()
+            c.emit(.Set(val))
+            c.enter_scope(scope, false)
+            let cs = c.items(cases)
+            for y in cs { if c.node(y) is .Case { body, .. } { c.hoist(body) } }
+            let jumps: Vec<u64> = []
+            for y in cs {
+                if c.node(y) is .Case { cond, .. } {
+                    if cond == 0 {
+                        jumps.push(0)
+                        continue
+                    }
+                    c.emit(.Get(val))
+                    c.expr(cond)
+                    c.emit(.Same)
+                    jumps.push(c.jump(.JumpT(0)))
+                }
+            }
+            let other = c.jump(.Jump(0))
+            let hit = false
+            for i in 0..cs.len() {
+                if c.node(cs[i]) is .Case { cond, body } {
+                    if cond == 0 {
+                        c.aim(other)
+                        hit = true
+                    } else { c.aim(jumps[i]) }
+                    for z in c.items(body) { c.statement(z) }
+                }
+            }
+            if !hit { c.aim(other) }
+            c.leave_scope()
+            c.end_loop(0)
+        }
+        .Labeled { name, body } => {
+            labels.push(name)
+            c.labels = labels
+            match c.node(body) {
+                .Block { .. } | .If { .. } | .For { .. } | .ForIn { .. } | .ForOf { .. } | .While { .. } | .DoWhile { .. } | .Switch { .. } | .Try { .. } | .Labeled { .. } => c.statement(body)
+                _ => {
+                    c.ctl.push(.Loop { labels: std.mem.replace(mut c.labels, []), loops: false, plain: false, breaks: [], continues: [] })
+                    c.statement(body)
+                    c.end_loop(0)
+                }
+            }
+        }
+        .With { x, body, scope } => {
+            c.expr(x)
+            c.emit(.PushWith(scope))
+            c.ctl.push(.Env)
+            c.scope = scope
+            c.statement(body)
+            c.scope = c.p.scopes[scope.to_u64()].parent
+            c.emit(.PopEnv)
+            c.ctl.truncate(c.ctl.len() - 1)
+        }
+        _ => {}
+    }
+}
+
+/// Binds the value of one round of `for ... in` or `for ... of`.
+fn Compiler.loop_target(mut c: Compiler, to: u32) {
+    if c.node(to) is .Var { decls, kind } {
+        if c.node(c.items(decls)[0]) is .Decl { to: t, .. } { c.store(t, !(kind is .Var)) }
+        return
+    }
+    c.store(to, false)
+}
+
+/// Aims the breaks of the innermost loop here and its continues at `next`.
+fn Compiler.end_loop(mut c: Compiler, next: u32) {
+    let k = c.ctl.len() - 1
+    let (bs, cs): (Vec<u64>, Vec<u64>) = match c.ctl[k] {
+        .Loop { breaks, continues, .. } => (breaks.clone(), continues.clone())
+        _ => ([], [])
+    }
+    for b in bs { c.aim(b) }
+    for x in cs { c.aim_at(x, next) }
+    c.ctl.truncate(k)
+}
+
+/// The place in `ctl` of what `break` or `continue` names.
+fn Compiler.target(c: Compiler, label: u32, loops_only: bool) -> u64 {
+    let i = c.ctl.len()
+    while i > 0 {
+        i -= 1
+        if c.ctl[i] is .Loop { labels, loops, plain, .. } {
+            if label == NONE { if plain && (loops || !loops_only) { return i } } else if labels.contains(label) { return i }
+        }
+    }
+    0
+}
+
+/// Leaves everything between here and where `to` leads. For a return the value is on the stack.
+fn Compiler.leave(mut c: Compiler, to: Exit) {
+    let stop: u64 = match to {
+        .Return => 0
+        .Break(i) => i + 1
+        // The loop's own iterator stays.
+        .Continue(i) => if i + 1 < c.ctl.len() && c.ctl[i + 1] is .Iter(_) | .Item { i + 2 } else { i + 1 }
+    }
+    let i = c.ctl.len()
+    let kept = false
+    let up: u32 = 0
+    if to is .Return {
+        for x in c.ctl { if !(x is .Loop { .. } | .Env | .Try) { kept = true } }
+        if kept {
+            if c.ret == NONE { c.ret = c.new_local() }
+            c.emit(.Set(c.ret))
+        }
+    }
+    while i > stop {
+        i -= 1
+        match c.ctl[i] {
+            .Loop { .. } => {}
+            .Env => {
+                if !(to is .Return) || kept {
+                    c.emit(.PopEnv)
+                    up += 1
+                }
+            }
+            .Try => c.emit(.EndTry)
+            .Item => c.emit(.Pop)
+            .Final => {
+                c.emit(.Pop)
+                c.emit(.Pop)
+            }
+            .Iter(sync) => {
+                c.emit(.EndTry)
+                if sync { c.emit(.IterClose) } else {
+                    c.emit(.AsyncClose)
+                    c.emit(.Await)
+                    c.emit(.Pop)
+                }
+            }
+            .Finally { .. } => {
+                // The handler goes first, then the body runs with what to do next.
+                c.emit(.EndTry)
+                c.emit(if kept { Op.Get(c.ret) } else { Op.Undef })
+                let k: u64 = 0
+                if c.ctl[i] is .Finally { exits, enters } {
+                    k = exits.len()
+                    for j in 0..exits.len() { if exits[j] == to { k = j } }
+                    let more = exits.clone()
+                    if k == exits.len() { more.push(to) }
+                    let ins = enters.clone()
+                    c.emit(.Num((k + 2).to_f64()))
+                    ins.push(c.jump(.Jump(0)))
+                    c.ctl[i] = .Finally { enters: ins, exits: more }
+                }
+                return
+            }
+        }
+    }
+    if kept { c.emit(.Get(c.ret)) }
+    match to {
+        .Return => {
+            if c.p.funcs[c.f].kind is .Derived {
+                c.raw_this(up)
+                c.emit(.DerivedReturn)
+            } else { c.emit(.Return) }
+        }
+        .Break(k) => {
+            let j = c.jump(.Jump(0))
+            if c.ctl[k] is .Loop { labels, loops, plain, breaks, continues } {
+                let bs = breaks.clone()
+                bs.push(j)
+                c.ctl[k] = .Loop { labels: labels.clone(), loops, plain, breaks: bs, continues: continues.clone() }
+            }
+        }
+        .Continue(k) => {
+            let j = c.jump(.Jump(0))
+            if c.ctl[k] is .Loop { labels, loops, plain, breaks, continues } {
+                let cs = continues.clone()
+                cs.push(j)
+                c.ctl[k] = .Loop { labels: labels.clone(), loops, plain, breaks: breaks.clone(), continues: cs }
+            }
+        }
+    }
+}
+
+/// Loads `this` even when it isn't set up. `popped` records are already off the chain.
+fn Compiler.raw_this(mut c: Compiler, popped: u32) {
+    let (at, _) = c.find(A_this)
+    c.emit(match at {
+        .Local(slot) => .Get(slot)
+        .Env(up, slot) => .GetEnv { up: up - popped, slot }
+        _ => .Hole
+    })
+}
+
+fn Compiler.try_statement(mut c: Compiler, body: u32, param: u32, handler: u32, scope: u32, last: u32) {
+    let guard: u64 = 0
+    if last != 0 {
+        guard = c.jump(.Try(0))
+        c.ctl.push(.Finally { enters: [], exits: [] })
+    }
+    if handler != 0 {
+        let t = c.jump(.Try(0))
+        c.ctl.push(.Try)
+        c.statement(body)
+        c.ctl.truncate(c.ctl.len() - 1)
+        c.emit(.EndTry)
+        let over = c.jump(.Jump(0))
+        c.aim(t)
+        c.enter_scope(scope, false)
+        if param != 0 { c.store(param, true) } else { c.emit(.Pop) }
+        c.statement(handler)
+        c.leave_scope()
+        c.aim(over)
+    } else { c.statement(body) }
+    if last == 0 { return }
+    let k = c.ctl.len() - 1
+    let (enters, exits): (Vec<u64>, Vec<Exit>) = match c.ctl[k] {
+        .Finally { enters, exits } => (enters.clone(), exits.clone())
+        _ => ([], [])
+    }
+    c.ctl.truncate(k)
+    c.emit(.EndTry)
+    c.emit(.Undef)
+    c.emit(.Num(0.0))
+    let go = c.jump(.Jump(0))
+    c.aim(guard)
+    c.emit(.Num(1.0))
+    c.aim(go)
+    for e in enters { c.aim(e) }
+    c.ctl.push(.Final)
+    c.statement(last)
+    c.ctl.truncate(c.ctl.len() - 1)
+    let outs: Vec<u64> = []
+    for i in 0..exits.len() { outs.push(c.jump(.IfKind { k: (i + 2).to_u32(), to: 0 })) }
+    c.emit(.EndFinally)
+    let done = c.jump(.Jump(0))
+    for i in 0..exits.len() {
+        c.aim(outs[i])
+        if !(exits[i] is .Return) { c.emit(.Pop) }
+        c.leave(exits[i])
+    }
+    c.aim(done)
+}
+
+// Expressions. Each leaves one value.
+
+fn Compiler.callee_text(c: Compiler, n: u32) -> str {
+    match c.node(n) {
+        .Id(a) => c.p.atoms.str(a)
+        .This => "this"
+        .Dot { o, name, .. } => "${c.callee_text(o)}.${c.p.atoms.str(name)}"
+        .At { o, i, .. } => match c.node(i) {
+            .Num(_) | .Str(_) | .Id(_) => "${c.callee_text(o)}[${if c.node(i) is .Num(x) { num_text(x) } else { "..." }}]"
+            _ => "${c.callee_text(o)}[...]"
+        }
+        .Private { o, name, .. } => "${c.callee_text(o)}.${c.p.atoms.str(name)}"
+        .Paren(x) | .Chain(x) => c.callee_text(x)
+        .SuperDot(a) => "(intermediate value).${c.p.atoms.str(a)}"
+        .Call { f, .. } => "${c.callee_text(f)}(...)"
+        _ => "(intermediate value)"
+    }
+}
+
+fn Compiler.args(mut c: Compiler, l: u32) -> Option<u32> {
+    let xs = c.items(l)
+    let spread = false
+    for x in xs { if c.node(x) is .Spread(_) { spread = true } }
+    if !spread {
+        for x in xs { c.expr(x) }
+        return .Some(xs.len().to_u32())
+    }
+    c.emit(.NewArray)
+    c.elements(xs)
+    .None
+}
+
+/// Pushes elements onto the array on top.
+fn Compiler.elements(mut c: Compiler, xs: Vec<u32>) {
+    for x in xs {
+        match c.node(x) {
+            .Hole => c.emit(.PushHole)
+            .Spread(y) => {
+                c.expr(y)
+                c.emit(.PushAll)
+            }
+            _ => {
+                c.expr(x)
+                c.emit(.Push)
+            }
+        }
+    }
+}
+
+fn Compiler.call_op(mut c: Compiler, f: u32, op: Op) {
+    let text = c.callee_text(f)
+    c.calls.push((c.here(), c.p.atoms.add(utf16(text))))
+    c.line(f)
+    c.emit(op)
+}
+
+fn Compiler.expr(mut c: Compiler, n: u32) {
+    match c.node(n) {
+        .Num(x) => c.emit(.Num(x))
+        .Str(a) => c.emit(.Str(a))
+        .Big(a) => c.emit(.Big(a))
+        .Undef | .Nil => c.emit(.Undef)
+        .Null => c.emit(.Null)
+        .Bool(b) => c.emit(.Bool(b))
+        .This => c.load(A_this)
+        .NewTarget => c.load(A_newtarget)
+        .Paren(x) => c.expr(x)
+        .Id(a) => if a == A_undefined && c.find(a).0 is .Global { c.emit(.Undef) } else {
+            c.line(n)
+            c.load(a)
+        }
+        .Regex { body, flags } => {
+            c.emit(.Str(body))
+            c.emit(.Str(flags))
+            c.emit(.NewRegex)
+        }
+        .Template { parts, exprs } => {
+            let ps = c.items(parts)
+            let es = c.items(exprs)
+            c.emit(.Str(ps[0]))
+            for i in 0..es.len() {
+                c.expr(es[i])
+                c.emit(.Append)
+                if ps[i * 2 + 2] != A_empty {
+                    c.emit(.Str(ps[i * 2 + 2]))
+                    c.emit(.Append)
+                }
+            }
+        }
+        .Tagged { tag, parts, exprs } => {
+            c.callee(tag)
+            // The parts, then their raw forms, make the frozen object once.
+            let slot = c.here()
+            for a in c.items(parts) { c.emit(if a == NONE { .Undef } else { .Str(a) }) }
+            c.emit(.TemplateObject((c.here() - slot) / 2))
+            let es = c.items(exprs)
+            for x in es { c.expr(x) }
+            c.call_op(tag, .Call(es.len().to_u32() + 1))
+        }
+        .Array(l) => {
+            c.emit(.NewArray)
+            c.elements(c.items(l))
+        }
+        .Object(l) => c.object(l)
+        .Func(f) => c.closure(f)
+        .Class { name, base, members, scope, span } => c.class(name, base, members, scope, span)
+        .Unary { op, x } => c.unary(op, x)
+        .Update { op, prefix, x } => c.update(op, prefix, x)
+        .Binary { op, a, b } => {
+            c.expr(a)
+            c.expr(b)
+            c.line(n)
+            c.binary(op)
+        }
+        .Logical { op, a, b } => {
+            c.expr(a)
+            let j = c.jump(if op == pack("&&") { .KeepF(0) } else if op == pack("||") { .KeepT(0) } else { .KeepSome(0) })
+            c.expr(b)
+            c.aim(j)
+        }
+        .Assign { op, to, x } => c.assignment(op, to, x)
+        .Cond { cond, a, b } => {
+            c.expr(cond)
+            let j = c.jump(.JumpF(0))
+            c.expr(a)
+            let k = c.jump(.Jump(0))
+            c.aim(j)
+            c.expr(b)
+            c.aim(k)
+        }
+        .Call { f, args, opt } => {
+            c.callee(f)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 2 + c.extra })) }
+            let keep = c.extra
+            c.extra = 0
+            let n = c.args(args)
+            c.extra = keep
+            match n {
+                .Some(k) => {
+                    let direct = false
+                    if c.node(f) is .Id(a) { direct = a == A_eval }
+                    c.call_op(f, if direct { .EvalCall { n: k, scope: c.scope } } else { .Call(k) })
+                }
+                .None => c.call_op(f, .CallAll)
+            }
+        }
+        .New { f, args } => {
+            c.expr(f)
+            match c.args(args) {
+                .Some(k) => c.call_op(f, .New(k))
+                .None => c.call_op(f, .NewAll)
+            }
+        }
+        .SuperCall(l) => {
+            c.load(A_home)
+            c.load(A_newtarget)
+            match c.args(l) {
+                .Some(k) => c.emit(.Super(k))
+                .None => c.emit(.SuperAll)
+            }
+            // Fails if `this` is there already, then runs the field initialisers.
+            c.raw_this(0)
+            c.emit(.CheckThis)
+            c.emit(.Dup)
+            c.init(A_this)
+            c.load(A_home)
+            c.emit(.InitFields)
+        }
+        .SuperDot(a) => {
+            c.super_base()
+            c.emit(.Str(a))
+            c.emit(.SuperGet)
+        }
+        .SuperAt(i) => {
+            c.super_base()
+            c.expr(i)
+            c.emit(.SuperGet)
+        }
+        .Dot { o, name, opt } => {
+            c.expr(o)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 1 + c.extra })) }
+            c.line(n)
+            c.emit(.GetProp(name))
+        }
+        .At { o, i, opt } => {
+            c.expr(o)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 1 + c.extra })) }
+            c.expr(i)
+            c.line(n)
+            c.emit(.GetAt)
+        }
+        .Private { o, name, opt } => {
+            c.expr(o)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 1 + c.extra })) }
+            c.load(name)
+            c.emit(.PrivateGet)
+        }
+        .PrivateIn { name, o } => {
+            c.load(name)
+            c.expr(o)
+            c.emit(.PrivateIn)
+        }
+        .Chain(x) => {
+            let keep = std.mem.replace(mut c.chain, [])
+            let extra = c.extra
+            c.extra = 0
+            c.expr(x)
+            c.end_chain()
+            c.chain = keep
+            c.extra = extra
+        }
+        .Seq(l) => {
+            let xs = c.items(l)
+            for i in 0..xs.len() {
+                c.expr(xs[i])
+                if i + 1 < xs.len() { c.emit(.Pop) }
+            }
+        }
+        .Yield { x, star } => {
+            if x == 0 { c.emit(.Undef) } else { c.expr(x) }
+            let waits = c.p.funcs[c.f].is_async
+            if star {
+                c.emit(if waits { .AsyncIter } else { .Iter })
+                c.emit(.Undef)
+                c.emit(.Num(0.0))
+                c.emit(.YieldAll)
+            } else {
+                if waits { c.emit(.Await) }
+                c.emit(.Yield)
+            }
+            let on = c.jump(.Resumed(0))
+            if waits { c.emit(.Await) }
+            c.leave(.Return)
+            c.aim(on)
+        }
+        .Await(x) => {
+            c.expr(x)
+            c.emit(.Await)
+        }
+        .Default { x, .. } => c.expr(x)
+        _ => c.emit(.Undef)
+    }
+}
+
+/// Lands the jumps of an optional chain on `undefined`.
+fn Compiler.end_chain(mut c: Compiler) {
+    let over = c.jump(.Jump(0))
+    for j in c.chain.clone() { c.aim(j) }
+    c.emit(.Undef)
+    c.aim(over)
+}
+
+/// Pushes `this` and the function for a call.
+fn Compiler.callee(mut c: Compiler, f: u32) {
+    match c.node(f) {
+        .Paren(x) if c.node(x) is .Dot { .. } | .At { .. } => c.callee(x)
+        .Dot { o, name, opt } => {
+            c.expr(o)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 1 + c.extra })) }
+            c.line(f)
+            c.emit(.Method(name))
+        }
+        .At { o, i, opt } => {
+            c.expr(o)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 1 + c.extra })) }
+            c.expr(i)
+            c.line(f)
+            c.emit(.MethodAt)
+        }
+        .Private { o, name, opt } => {
+            c.expr(o)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 1 + c.extra })) }
+            c.emit(.Dup)
+            c.load(name)
+            c.emit(.PrivateGet)
+        }
+        .SuperDot(_) | .SuperAt(_) => {
+            c.load(A_this)
+            c.extra += 1
+            c.expr(f)
+            c.extra -= 1
+        }
+        .Id(a) if c.find(a).0 is .Dyn => c.emit(.DynCallee(a))
+        _ => {
+            c.emit(.Undef)
+            c.extra += 1
+            c.expr(f)
+            c.extra -= 1
+        }
+    }
+}
+
+fn Compiler.closure(mut c: Compiler, f: u32) {
+    let s = c.p.funcs[f.to_u64()].self_scope
+    if s == NONE {
+        c.emit(.Closure(c.base + f))
+        return
+    }
+    let outer = c.scope
+    c.enter_scope(s, false)
+    c.emit(.Closure(c.base + f))
+    c.emit(.Dup)
+    c.init(c.p.funcs[f.to_u64()].name)
+    c.leave_scope()
+    c.scope = outer
+}
+
+fn Compiler.key(mut c: Compiler, key: u32, computed: bool) {
+    c.expr(key)
+    if computed { c.emit(.ToKey) }
+}
+
+fn Compiler.object(mut c: Compiler, l: u32) {
+    c.emit(.NewObject)
+    for x in c.items(l) {
+        if c.node(x) is .Prop { kind, computed, key, value } {
+            match kind {
+                .Spread => {
+                    c.expr(value)
+                    c.emit(.CopyProps)
+                }
+                .Proto => {
+                    c.expr(value)
+                    c.emit(.SetProto)
+                }
+                .Value => {
+                    let method = false
+                    if c.node(value) is .Func(f) { method = c.p.funcs[f.to_u64()].kind is .Method }
+                    let plain: Option<u32> = .None
+                    if !computed { if c.node(key) is .Str(a) { if array_index(c.p.atoms.text[a.to_u64()]) is .None { plain = .Some(a) } } }
+                    if plain is .Some(a) {
+                        c.expr(value)
+                        if method { c.emit(.SetHome(1)) }
+                        c.emit(.Define(a))
+                        continue
+                    }
+                    c.key(key, computed)
+                    c.expr(value)
+                    if computed && (c.node(value) is .Func(_) | .Class { .. }) { c.emit(.NameFn(.Value)) }
+                    if method { c.emit(.SetHome(2)) }
+                    c.emit(.DefineAt)
+                }
+                _ => {
+                    c.key(key, computed)
+                    c.expr(value)
+                    if computed { c.emit(.NameFn(kind)) }
+                    c.emit(if kind is .Get { .DefineGetter } else { .DefineSetter })
+                }
+            }
+        }
+    }
+}
+
+fn Compiler.class(mut c: Compiler, name: u32, base: u32, members: u32, scope: u32, span: u32) {
+    let outer = c.scope
+    c.enter_scope(scope, false)
+    // Private names are new symbols each time the class is made.
+    for n in c.p.scopes[scope.to_u64()].names.clone() {
+        if n.kind is .Special {
+            c.emit(.PrivateName(n.atom))
+            c.init(n.atom)
+        }
+    }
+    if base != 0 { c.expr(base) } else { c.emit(.Undef) }
+    let head = c.items(span)
+    let start: u32 = 0
+    if c.node(head[1]) is .Num(x) { start = x.to_u32() }
+    if c.node(head[0]) is .Func(f) {
+        c.p.funcs[f.to_u64()].name = name
+        if c.node(head[2]) is .Num(x) { c.p.funcs[f.to_u64()].end = x.to_u64() }
+        c.p.funcs[f.to_u64()].start = start.to_u64()
+        c.emit(.Class { code: c.base + f, derived: base != 0, start })
+    }
+    for m in c.items(members) {
+        if c.node(m) is .Member { computed, fixed, private, key, value, kind } {
+            if kind is .Spread { c.emit(.Undef) } else if private { if c.node(key) is .Str(a) { c.load(a) } } else { c.key(key, computed) }
+            if value == 0 { c.emit(.Undef) } else { c.expr(value) }
+            if computed && !(kind is .Proto | .Spread) { c.emit(.NameFn(kind)) }
+            c.emit(if kind is .Proto { .ClassField { fixed, private, block: false } } else if kind is .Spread { .ClassField { fixed: true, private: false, block: true } } else { .ClassMethod { fixed, private, kind } })
+        }
+    }
+    c.emit(.Pop)
+    if c.p.scopes[scope.to_u64()].find(name) is .Some(_) {
+        c.emit(.Dup)
+        c.init(name)
+    }
+    c.emit(.Dup)
+    c.emit(.ClassStatics)
+    c.leave_scope()
+    c.scope = outer
+}
+
+fn Compiler.unary(mut c: Compiler, op: u32, x: u32) {
+    if op == 0x8000_0000 | A_typeof {
+        if c.node(x) is .Id(a) {
+            match c.find(a).0 {
+                .Global => {
+                    c.emit(.TypeGlobal(a))
+                    return
+                }
+                .Dyn => {
+                    c.emit(.DynType(a))
+                    return
+                }
+                _ => {}
+            }
+        }
+        c.expr(x)
+        c.emit(.TypeOf)
+        return
+    }
+    if op == 0x8000_0000 | A_void {
+        c.expr(x)
+        c.emit(.Pop)
+        c.emit(.Undef)
+        return
+    }
+    if op == 0x8000_0000 | A_delete {
+        c.delete(x)
+        return
+    }
+    c.expr(x)
+    c.emit(if op == '!' { .Not } else if op == '~' { .BitNot } else if op == '-' { .Neg } else { .ToNumber })
+}
+
+fn Compiler.delete(mut c: Compiler, x: u32) {
+    match c.node(x) {
+        .Paren(y) => c.delete(y)
+        .Dot { o, name, opt } => {
+            c.expr(o)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 1 + c.extra })) }
+            c.emit(.Delete { name, strict: c.strict })
+        }
+        .At { o, i, opt } => {
+            c.expr(o)
+            if opt { c.chain.push(c.jump(.JumpNone { to: 0, drop: 1 + c.extra })) }
+            c.expr(i)
+            c.emit(.DeleteAt(c.strict))
+        }
+        .Chain(y) => {
+            let keep = std.mem.replace(mut c.chain, [])
+            c.delete(y)
+            let over = c.jump(.Jump(0))
+            for j in c.chain.clone() { c.aim(j) }
+            c.emit(.Bool(true))
+            c.aim(over)
+            c.chain = keep
+        }
+        .Id(a) => match c.find(a).0 {
+            .Global => c.emit(.DeleteGlobal(a))
+            .Dyn => c.emit(.DynDelete(a))
+            _ => c.emit(.Bool(false))
+        }
+        _ => {
+            c.expr(x)
+            c.emit(.Pop)
+            c.emit(.Bool(true))
+        }
+    }
+}
+
+fn Compiler.binary(mut c: Compiler, op: u32) {
+    if op == 0x8000_0000 | A_in {
+        c.emit(.In)
+        return
+    }
+    if op == 0x8000_0000 | A_instanceof {
+        c.emit(.InstanceOf)
+        return
+    }
+    if op < 256 {
+        c.emit(match op.to_u8() {
+            '+' => .Add
+            '-' => .Sub
+            '*' => .Mul
+            '/' => .Div
+            '%' => .Mod
+            '&' => .BitAnd
+            '|' => .BitOr
+            '^' => .BitXor
+            '<' => .Lt
+            _ => .Gt
+        })
+        return
+    }
+    c.emit(if op == pack("==") { .Eq } else if op == pack("!=") { .Ne } else if op == pack("===") { .Same } else if op == pack("!==") { .Differ }
+    else if op == pack("<=") { .Le } else if op == pack(">=") { .Ge } else if op == pack("<<") { .Shl } else if op == pack(">>") { .Shr }
+    else if op == pack(">>>") { .UShr } else { .Pow })
+}
+
+fn Compiler.assignment(mut c: Compiler, op: u32, to: u32, x: u32) {
+    if op == '=' {
+        match c.node(to) {
+            .Dot { o, name, .. } => {
+                c.expr(o)
+                c.expr(x)
+                c.line(to)
+                c.emit(.SetProp { name, strict: c.strict })
+            }
+            .At { o, i, .. } => {
+                c.expr(o)
+                c.expr(i)
+                c.expr(x)
+                c.line(to)
+                c.emit(.SetAt(c.strict))
+            }
+            _ => {
+                c.expr(x)
+                c.emit(.Dup)
+                c.store(to, false)
+            }
+        }
+        return
+    }
+    let cond: Option<Op> = if op == pack("&&") { .Some(.KeepF(0)) } else if op == pack("||") { .Some(.KeepT(0)) } else if op == pack("??") { .Some(.KeepSome(0)) } else { .None }
+    match c.node(to) {
+        .Paren(y) => c.assignment(op, y, x)
+        .Id(a) => {
+            c.load(a)
+            if cond is .Some(t) {
+                let j = c.jump(t)
+                c.expr(x)
+                c.emit(.Dup)
+                c.assign(a)
+                c.aim(j)
+                return
+            }
+            c.expr(x)
+            c.binary(op)
+            c.emit(.Dup)
+            c.assign(a)
+        }
+        .Dot { .. } | .At { .. } | .Private { .. } | .SuperDot(_) | .SuperAt(_) => {
+            c.reference(to)
+            c.fetch(to)
+            if cond is .Some(t) {
+                let j = c.jump(t)
+                c.expr(x)
+                c.put(to)
+                let over = c.jump(.Jump(0))
+                c.aim(j)
+                // Drop the reference from under the value.
+                for _ in 0..c.width(to) { c.emit(.Nip) }
+                c.aim(over)
+                return
+            }
+            c.expr(x)
+            c.binary(op)
+            c.put(to)
+        }
+        _ => {
+            c.expr(to)
+            c.emit(.Pop)
+            c.emit(.ConstError(NONE))
+        }
+    }
+}
+
+/// How many values a member reference takes on the stack.
+fn Compiler.width(c: Compiler, to: u32) -> u32 {
+    match c.node(to) {
+        .Dot { .. } => 1
+        .SuperDot(_) | .SuperAt(_) => 3
+        _ => 2
+    }
+}
+
+fn Compiler.reference(mut c: Compiler, to: u32) {
+    match c.node(to) {
+        .Dot { o, .. } => c.expr(o)
+        .At { o, i, .. } => {
+            c.expr(o)
+            c.expr(i)
+        }
+        .Private { o, name, .. } => {
+            c.expr(o)
+            c.load(name)
+        }
+        .SuperDot(a) => {
+            c.super_base()
+            c.emit(.Str(a))
+        }
+        .SuperAt(i) => {
+            c.super_base()
+            c.expr(i)
+        }
+        _ => {}
+    }
+}
+
+/// Reads through a reference and keeps it.
+fn Compiler.fetch(mut c: Compiler, to: u32) {
+    match c.node(to) {
+        .Dot { name, .. } => {
+            c.emit(.Dup)
+            c.emit(.GetProp(name))
+        }
+        .At { .. } => {
+            c.emit(.Dup2)
+            c.emit(.GetAt)
+        }
+        .Private { .. } => {
+            c.emit(.Dup2)
+            c.emit(.PrivateGet)
+        }
+        .SuperDot(a) => {
+            c.super_base()
+            c.emit(.Str(a))
+            c.emit(.SuperGet)
+        }
+        .SuperAt(i) => {
+            c.super_base()
+            c.expr(i)
+            c.emit(.SuperGet)
+        }
+        _ => {}
+    }
+}
+
+fn Compiler.put(mut c: Compiler, to: u32) {
+    match c.node(to) {
+        .Dot { name, .. } => c.emit(.SetProp { name, strict: c.strict })
+        .At { .. } => c.emit(.SetAt(c.strict))
+        .Private { .. } => c.emit(.PrivateSet)
+        _ => c.emit(.SuperSet(c.strict))
+    }
+}
+
+fn Compiler.update(mut c: Compiler, op: u32, prefix: bool, x: u32) {
+    let step: Op = if op == pack("++") { .Inc } else { .Dec }
+    match c.node(x) {
+        .Paren(y) => c.update(op, prefix, y)
+        .Id(a) => {
+            c.load(a)
+            c.emit(.ToNumeric)
+            if prefix {
+                c.emit(step)
+                c.emit(.Dup)
+            } else {
+                c.emit(.Dup)
+                c.emit(step)
+            }
+            c.assign(a)
+        }
+        .Dot { .. } | .At { .. } | .Private { .. } | .SuperDot(_) | .SuperAt(_) => {
+            // The old value waits in a local when it is the answer.
+            let old: u32 = if prefix { 0 } else { c.new_local() }
+            c.reference(x)
+            c.fetch(x)
+            c.emit(.ToNumeric)
+            if !prefix {
+                c.emit(.Dup)
+                c.emit(.Set(old))
+            }
+            c.emit(step)
+            c.put(x)
+            if !prefix {
+                c.emit(.Pop)
+                c.emit(.Get(old))
+            }
+        }
+        _ => {
+            c.expr(x)
+            c.emit(.Pop)
+            c.emit(.ConstError(NONE))
+        }
+    }
+}

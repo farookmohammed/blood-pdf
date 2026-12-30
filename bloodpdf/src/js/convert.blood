@@ -1,0 +1,704 @@
+/// JavaScript: conversions between types, number text, and the operators.
+namespace bloodpdf.js
+
+pub fn Js.truthy(j: Js, v: Val) -> bool {
+    match v {
+        .Undef | .Null | .Hole => false
+        .Bool(b) => b
+        .Num(x) => !(x == 0.0 || x.is_nan())
+        .Str(s) => j.str_len(s) > 0
+        .Big(n) => !j.bigs[n.to_u64()].is_zero()
+        _ => true
+    }
+}
+
+pub fn is_nothing(v: Val) -> bool { v is .Undef | .Null }
+
+pub fn Js.callable(j: Js, v: Val) -> bool {
+    if v is .Obj(o) {
+        return match j.objs[o.to_u64()].kind {
+            .Func { .. } | .Native(_) | .Bound => true
+            .Proxy { target, .. } => j.callable(.Obj(target))
+            _ => false
+        }
+    }
+    false
+}
+
+pub fn Js.type_name(j: Js, v: Val) -> str {
+    match v {
+        .Undef | .Hole => "undefined"
+        .Null => "object"
+        .Bool(_) => "boolean"
+        .Num(_) => "number"
+        .Str(_) => "string"
+        .Sym(_) => "symbol"
+        .Big(_) => "bigint"
+        .Obj(_) => if j.callable(v) { "function" } else { "object" }
+    }
+}
+
+/// Turns an object into a primitive. `hint` is `default`, `number` or `string`.
+pub fn Js.to_prim(mut j: Js, v: Val, hint: str) -> Val fails { Stop } {
+    let .Obj(o) = v else { return v }
+    let f = j.get_from(o, KEY_SYM | SYM_toPrimitive, v)?
+    if !is_nothing(f) {
+        if !j.callable(f) { fail j.type_error("${j.brief(f)} is not a function") }
+        let h = j.str(hint)
+        let r = j.call(f, v, [h])?
+        if r is .Obj(_) { fail j.type_error("Cannot convert object to primitive value") }
+        return r
+    }
+    let order: [u32; 2] = if hint == "string" { [K_toString.to_u32(), K_valueOf.to_u32()] } else { [K_valueOf.to_u32(), K_toString.to_u32()] }
+    for a in order {
+        let m = j.get_from(o, a.to_u64(), v)?
+        if j.callable(m) {
+            let r = j.call(m, v, [])?
+            if !(r is .Obj(_)) { return r }
+        }
+    }
+    fail j.type_error("Cannot convert object to primitive value")
+}
+
+pub fn Js.to_num(mut j: Js, v: Val) -> f64 fails { Stop } {
+    match v {
+        .Num(x) => x
+        .Undef | .Hole => std.f64.NAN
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Str(s) => {
+            j.flat(s)
+            text_num(j.strs[s.to_u64()].u)
+        }
+        .Sym(_) => fail j.type_error("Cannot convert a Symbol value to a number")
+        .Big(_) => fail j.type_error("Cannot convert a BigInt value to a number")
+        .Obj(_) => {
+            let p = j.to_prim(v, "number")?
+            j.to_num(p)?
+        }
+    }
+}
+
+/// A number or a big integer.
+pub fn Js.to_numeric(mut j: Js, v: Val) -> Val fails { Stop } {
+    if v is .Num(_) | .Big(_) { return v }
+    let p = j.to_prim(v, "number")?
+    if p is .Big(_) { return p }
+    .Num(j.to_num(p)?)
+}
+
+/// The number a whole string spells, or NaN.
+pub fn text_num(u: [u16]) -> f64 {
+    let a: u64 = 0
+    let b = u.len()
+    while a < b && is_js_space(u[a]) { a += 1 }
+    while b > a && is_js_space(u[b - 1]) { b -= 1 }
+    if a == b { return 0.0 }
+    if b - a > 2 && u[a] == '0' && u[a + 1] > '9' {
+        let r: u32 = match u[a + 1] {
+            'x' | 'X' => 16
+            'o' | 'O' => 8
+            'b' | 'B' => 2
+            _ => return std.f64.NAN
+        }
+        let s: str = ""
+        for c in u[a + 2..b] {
+            if digit_of(c) >= r { return std.f64.NAN }
+            s.push_byte(c.to_u8())
+        }
+        return parse_radix(s, r)
+    }
+    let (x, n) = leading_num(u[a..b])
+    if n == b - a { x } else { std.f64.NAN }
+}
+
+/// The decimal number a text starts with, and how many units it takes; 0 units when none.
+pub fn leading_num(u: [u16]) -> (f64, u64) {
+    let i: u64 = 0
+    let neg = false
+    if i < u.len() && (u[i] == '+' || u[i] == '-') {
+        neg = u[i] == '-'
+        i += 1
+    }
+    let word = "Infinity"
+    let w: [u8] = word
+    if i + w.len() <= u.len() && u[i] == 'I' {
+        for k in 0..w.len() { if u[i + k] != w[k].to_u16() { return (std.f64.NAN, 0) } }
+        return (if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }, i + w.len())
+    }
+    let s: str = ""
+    let digits: u64 = 0
+    while i < u.len() && is_digit(u[i]) {
+        s.push_byte(u[i].to_u8())
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { s.push("0") }
+    if i < u.len() && u[i] == '.' && (digits > 0 || (i + 1 < u.len() && is_digit(u[i + 1]))) {
+        i += 1
+        let f: str = ""
+        while i < u.len() && is_digit(u[i]) {
+            f.push_byte(u[i].to_u8())
+            digits += 1
+            i += 1
+        }
+        if f != "" {
+            s.push(".")
+            s.push(f)
+        }
+    }
+    if digits == 0 { return (std.f64.NAN, 0) }
+    if i < u.len() && (u[i] == 'e' || u[i] == 'E') {
+        let k = i + 1
+        let e: str = "e"
+        if k < u.len() && (u[k] == '+' || u[k] == '-') {
+            e.push_byte(u[k].to_u8())
+            k += 1
+        }
+        if k < u.len() && is_digit(u[k]) {
+            while k < u.len() && is_digit(u[k]) {
+                e.push_byte(u[k].to_u8())
+                k += 1
+            }
+            s.push(e)
+            i = k
+        }
+    }
+    let x = std.num.parse_f64(s) ?? std.f64.NAN
+    (if neg { -x } else { x }, i)
+}
+
+/// Whole-number conversion: NaN becomes 0.
+pub fn Js.to_int(mut j: Js, v: Val) -> f64 fails { Stop } {
+    let x = j.to_num(v)?
+    if x.is_nan() { 0.0 } else { x.trunc() + 0.0 }
+}
+
+pub fn int32(x: f64) -> i32 {
+    if x > -2147483649.0 && x < 2147483648.0 { return x.to_i32() }
+    uint32(x).to_i32()
+}
+
+pub fn uint32(x: f64) -> u32 {
+    if x >= 0.0 && x < 4294967296.0 { return x.to_u32() }
+    if !x.is_finite() { return 0 }
+    let t = x.trunc() % 4294967296.0
+    (if t < 0.0 { t + 4294967296.0 } else { t }).to_u32()
+}
+
+pub fn Js.to_i32(mut j: Js, v: Val) -> i32 fails { Stop } {
+    if v is .Num(x) { return int32(x) }
+    int32(j.to_num(v)?)
+}
+
+pub fn Js.to_u32(mut j: Js, v: Val) -> u32 fails { Stop } { uint32(j.to_num(v)?) }
+
+/// A length: from 0 to 2^53 - 1.
+pub fn Js.to_length(mut j: Js, v: Val) -> u64 fails { Stop } {
+    let x = j.to_int(v)?
+    if x <= 0.0 { 0 } else if x > 9007199254740991.0 { 9007199254740991 } else { x.to_u64() }
+}
+
+/// A position counted from the end when negative, kept within `len`.
+pub fn Js.to_place(mut j: Js, v: Val, len: u64, other: u64) -> u64 fails { Stop } {
+    if v is .Undef { return other }
+    let x = j.to_int(v)?
+    if x < 0.0 {
+        let y = len.to_f64() + x
+        return if y < 0.0 { 0 } else { y.to_u64() }
+    }
+    if x > len.to_f64() { len } else { x.to_u64() }
+}
+
+/// String conversion; answers a string's number.
+pub fn Js.to_str(mut j: Js, v: Val) -> u32 fails { Stop } {
+    match v {
+        .Str(s) => s
+        .Undef | .Hole => j.known(A_undefined)
+        .Null => j.known(A_null)
+        .Bool(b) => j.known(if b { A_true } else { A_false })
+        .Num(x) => {
+            if x >= 0.0 && x < 10.0 && x == x.trunc() { return j.known(j.atoms.add([('0' + x.to_u16())])) }
+            j.unit_str(utf16(num_text(x)))
+        }
+        .Big(n) => {
+            let t = j.bigs[n.to_u64()].to_str()
+            j.unit_str(utf16(t))
+        }
+        .Sym(_) => fail j.type_error("Cannot convert a Symbol value to a string")
+        .Obj(_) => {
+            let p = j.to_prim(v, "string")?
+            j.to_str(p)?
+        }
+    }
+}
+
+fn Js.known(mut j: Js, a: u32) -> u32 { if j.atom_val(a) is .Str(s) { s } else { 0 } }
+
+pub fn Js.to_text(mut j: Js, v: Val) -> str fails { Stop } {
+    let s = j.to_str(v)?
+    j.text(s)
+}
+
+pub fn Js.to_units(mut j: Js, v: Val) -> Vec<u16> fails { Stop } {
+    let s = j.to_str(v)?
+    j.units(s)
+}
+
+/// Text for messages, which never runs a script.
+pub fn Js.show(mut j: Js, v: Val) -> str {
+    match v {
+        .Undef | .Hole => "undefined"
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(x) => num_text(x)
+        .Str(s) => j.text(s)
+        .Sym(s) => j.key_text(KEY_SYM | s.to_u64())
+        .Big(n) => j.bigs[n.to_u64()].to_str()
+        .Obj(_) => j.brief(v)
+    }
+}
+
+/// The key a value stands for in `o[v]`.
+pub fn Js.to_key(mut j: Js, v: Val) -> u64 fails { Stop } {
+    match v {
+        .Num(x) => {
+            let n = x.to_u32()
+            if n.to_f64() == x && n != 0xFFFF_FFFF { return key_index(n) }
+            j.intern(num_text(x)).to_u64()
+        }
+        .Str(s) => {
+            if j.str_len(s) <= 10 {
+                j.flat(s)
+                if array_index(j.strs[s.to_u64()].u) is .Some(i) { return key_index(i) }
+            }
+            j.atom_of(s).to_u64()
+        }
+        .Sym(s) => KEY_SYM | s.to_u64()
+        .Obj(_) => {
+            let p = j.to_prim(v, "string")?
+            j.to_key(p)?
+        }
+        _ => {
+            let s = j.to_str(v)?
+            j.to_key(.Str(s))?
+        }
+    }
+}
+
+pub fn Js.to_obj(mut j: Js, v: Val) -> u32 fails { Stop } {
+    match v {
+        .Obj(o) => o
+        .Undef | .Null | .Hole => fail j.type_error("Cannot convert undefined or null to object")
+        _ => j.wrap(v)
+    }
+}
+
+// Numbers as text.
+
+/// The shortest digits that read back as `x`, and the place of the decimal point.
+pub fn shortest(x: f64) -> (str, i64) {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    let digits: str = ""
+    let point: i64 = 0
+    let seen = false
+    let exp: i64 = 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 'e' || c == 'E' {
+            let t: str = s[i + 1..].clone()
+            exp = std.num.parse_i64(if t.starts_with("+") { t[1..].clone() } else { t.clone() }) ?? 0
+            break
+        }
+        if c == '.' { seen = true } else if c != '-' {
+            digits.push_byte(c)
+            if !seen { point += 1 }
+        }
+    }
+    point += exp
+    // Leading zeros move the point; trailing ones say nothing.
+    let d: [u8] = digits
+    let a: u64 = 0
+    while a + 1 < d.len() && d[a] == '0' {
+        a += 1
+        point -= 1
+    }
+    let e = d.len()
+    while e > a + 1 && d[e - 1] == '0' { e -= 1 }
+    let out: str = digits[a..e].clone()
+    (out, point)
+}
+
+pub fn num_text(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x == 0.0 { return "0" }
+    if x < 0.0 { return "-${num_text(-x)}" }
+    if x.is_infinite() { return "Infinity" }
+    if x < 1e15 && x == x.trunc() { return "${x.to_u64()}" }
+    let (d, n) = shortest(x)
+    let k = d.len().to_i64()
+    let s: str = ""
+    if k <= n && n <= 21 {
+        s.push(d)
+        for _ in 0..(n - k) { s.push("0") }
+    } else if n > 0 && n <= 21 {
+        s.push(d[0..n.to_u64()])
+        s.push(".")
+        s.push(d[n.to_u64()..])
+    } else if n > -6 && n <= 0 {
+        s.push("0.")
+        for _ in 0..-n { s.push("0") }
+        s.push(d)
+    } else {
+        s.push(d[0..1])
+        if k > 1 {
+            s.push(".")
+            s.push(d[1..])
+        }
+        s.push(if n - 1 < 0 { "e-" } else { "e+" })
+        s.push_i64(if n - 1 < 0 { 1 - n } else { n - 1 })
+    }
+    s
+}
+
+/// `|x| * 10^places` as a whole number, ties away from zero. `x` must be finite.
+pub fn scaled(x: f64, places: i64) -> std.bigint.BigInt {
+    let bits = x.to_bits()
+    let e = ((bits >> 52) & 0x7FF).to_i64()
+    let m = bits & 0xF_FFFF_FFFF_FFFF
+    if e > 0 { m |= 0x10_0000_0000_0000 } else { e = 1 }
+    let shift = e - 1075
+    let num = std.bigint.BigInt.from_u64(m)
+    let den = std.bigint.BigInt.one()
+    let ten = std.bigint.BigInt.from_u64(10)
+    if places >= 0 { num = num.mul(ten.pow(places.to_u32())) } else { den = den.mul(ten.pow((-places).to_u32())) }
+    if shift >= 0 { num = num.shl(shift.to_u64()) } else { den = den.shl((-shift).to_u64()) }
+    // Round by adding half of the divisor.
+    let two = num.shl(1).add(den)
+    two.div(den.shl(1)) ?? std.bigint.BigInt.zero()
+}
+
+/// `toFixed`: exactly `places` decimals.
+pub fn fixed_text(x: f64, places: u64) -> str {
+    let d = scaled(x, places.to_i64()).to_str()
+    while d.len() <= places { d = "0$d" }
+    let cut = d.len() - places
+    let s: str = if x < 0.0 && d != "0" { "-" } else { "" }
+    s.push(d[0..cut])
+    if places > 0 {
+        s.push(".")
+        s.push(d[cut..])
+    }
+    s
+}
+
+/// The first `n` digits of `x` and its decimal exponent.
+fn lead_digits(x: f64, n: u64) -> (str, i64) {
+    if x == 0.0 {
+        let z: str = ""
+        for _ in 0..n { z.push("0") }
+        return (z, 0)
+    }
+    let e = std.f64.floor(std.f64.log10(x)).to_i64()
+    for tries in [e - 1, e, e + 1, e + 2] {
+        let d = scaled(x, n.to_i64() - 1 - tries).to_str()
+        if d.len() == n { return (d, tries) }
+    }
+    ("1", e)
+}
+
+fn precision_text(x: f64, p: u64) -> str {
+    let sign: str = if x < 0.0 { "-" } else { "" }
+    let (d, e) = lead_digits(if x < 0.0 { -x } else { x }, p)
+    if e < -6 || e >= p.to_i64() { return "$sign${exp_form(d, e)}" }
+    if e == p.to_i64() - 1 { return "$sign$d" }
+    if e >= 0 { return "$sign${d[0..e.to_u64() + 1]}.${d[e.to_u64() + 1..]}" }
+    let z: str = "0."
+    for _ in 0..(-e - 1) { z.push("0") }
+    "$sign$z$d"
+}
+
+fn exp_form(d: str, e: i64) -> str {
+    let s: str = d[0..1].clone()
+    if d.len() > 1 {
+        s.push(".")
+        s.push(d[1..])
+    }
+    s.push(if e < 0 { "e-" } else { "e+" })
+    s.push_i64(if e < 0 { -e } else { e })
+    s
+}
+
+/// `toString(radix)` for a base other than ten.
+pub fn radix_text(x: f64, radix: u32) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x < 0.0 { "-Infinity" } else { "Infinity" } }
+    if x < 0.0 { return "-${radix_text(-x, radix)}" }
+    let whole = x.trunc()
+    let s: str = if whole < 1e19 { std.bigint.BigInt.from_u64(whole.to_u64()).to_str_radix(radix) } else { scaled(whole, 0).to_str_radix(radix) }
+    let f = x - whole
+    if f == 0.0 { return s }
+    s.push(".")
+    // As many digits as it takes to tell the number from its neighbours.
+    let delta = std.f64.max(0.5 * (std.f64.from_bits(x.to_bits() + 1) - x), std.f64.from_bits(1))
+    let r = radix.to_f64()
+    let ds: Vec<u32> = []
+    while true {
+        f *= r
+        delta *= r
+        let d = f.to_u32()
+        ds.push(d)
+        f -= d.to_f64()
+        if f > 0.5 || (f == 0.5 && d & 1 == 1) {
+            if f + delta > 1.0 {
+                // Round up, carrying.
+                let i = ds.len()
+                while i > 0 {
+                    i -= 1
+                    ds[i] += 1
+                    if ds[i] < radix { break }
+                    ds.truncate(i)
+                }
+                break
+            }
+        }
+        if f < delta { break }
+    }
+    for d in ds { s.push_byte(if d < 10 { '0' + d.to_u8() } else { 'a' + (d - 10).to_u8() }) }
+    s
+}
+
+// Operators.
+
+pub fn Js.add(mut j: Js, a: Val, b: Val) -> Val fails { Stop } {
+    if a is .Num(x) { if b is .Num(y) { return .Num(x + y) } }
+    if a is .Str(s) { if b is .Str(t) { return .Str(j.join(s, t)?) } }
+    let p = j.to_prim(a, "default")?
+    let q = j.to_prim(b, "default")?
+    if p is .Str(_) || q is .Str(_) {
+        let s = j.to_str(p)?
+        let t = j.to_str(q)?
+        return .Str(j.join(s, t)?)
+    }
+    j.arith(.Add, p, q)?
+}
+
+pub fn js_pow(x: f64, y: f64) -> f64 {
+    if y.is_nan() { return std.f64.NAN }
+    if y == 0.0 { return 1.0 }
+    if (x == 1.0 || x == -1.0) && y.is_infinite() { return std.f64.NAN }
+    // Small whole powers are exact by multiplying.
+    if y == y.trunc() && y > 0.0 && y <= 64.0 {
+        let r = 1.0
+        let b = x
+        let n = y.to_u64()
+        let safe = true
+        while n > 0 {
+            if n & 1 == 1 { r *= b }
+            n >>= 1
+            if n > 0 { b *= b }
+        }
+        if r.abs() < 9007199254740992.0 && r == r.trunc() { safe = true } else { safe = false }
+        if safe { return r }
+    }
+    if x == 10.0 && y == y.trunc() && y.abs() <= 308.0 { return std.num.parse_f64("1e${y.to_i64()}") ?? 0.0 }
+    std.f64.pow(x, y)
+}
+
+fn js_rem(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 { return std.f64.NAN }
+    if y.is_infinite() || x == 0.0 { return x }
+    let r = x % y
+    if r == 0.0 && std.f64.copysign(1.0, x) < 0.0 { -0.0 } else { r }
+}
+
+/// Every arithmetic and bitwise operator but `+` on text.
+fn Js.arith(mut j: Js, op: Op, a: Val, b: Val) -> Val fails { Stop } {
+    let p = j.to_numeric(a)?
+    let q = j.to_numeric(b)?
+    if p is .Num(x) {
+        if q is .Num(y) {
+            return .Num(match op {
+                .Add => x + y
+                .Sub => x - y
+                .Mul => x * y
+                .Div => x / y
+                .Mod => js_rem(x, y)
+                .Pow => js_pow(x, y)
+                .BitAnd => (int32(x) & int32(y)).to_f64()
+                .BitOr => (int32(x) | int32(y)).to_f64()
+                .BitXor => (int32(x) ^ int32(y)).to_f64()
+                .Shl => (uint32(x) << (uint32(y) & 31)).to_i32().to_f64()
+                .Shr => (int32(x) >> (uint32(y) & 31).to_i32()).to_f64()
+                _ => (uint32(x) >> (uint32(y) & 31)).to_f64()
+            })
+        }
+    }
+    if p is .Big(m) { if q is .Big(n) { return j.big_arith(op, m, n)? } }
+    fail j.type_error("Cannot mix BigInt and other types, use explicit conversions")
+}
+
+fn Js.big_arith(mut j: Js, op: Op, m: u32, n: u32) -> Val fails { Stop } {
+    let a = j.bigs[m.to_u64()].clone()
+    let b = j.bigs[n.to_u64()].clone()
+    if a.bit_len() + b.bit_len() > 1_000_000 { fail j.range_error("Maximum BigInt size exceeded") }
+    let zero = b.is_zero()
+    let r = match op {
+        .Add => a.add(b)
+        .Sub => a.sub(b)
+        .Mul => a.mul(b)
+        .Div | .Mod => {
+            if zero { fail j.range_error("Division by zero") }
+            if op is .Div { a.div(b) ?? std.bigint.BigInt.zero() } else { a.rem(b) ?? std.bigint.BigInt.zero() }
+        }
+        .Pow => {
+            if b.is_neg() { fail j.range_error("Exponent must be non-negative") }
+            let e = b.to_u64_checked() ?? 1_000_001
+            if e > 1_000_000 && a.bit_len() > 1 || a.bit_len() * e > 1_000_000 { fail j.range_error("Maximum BigInt size exceeded") }
+            if e > 1_000_000 { e = e % 2 + 2 }
+            a.pow(e.to_u32())
+        }
+        .BitAnd => a.bit_and(b)
+        .BitOr => a.bit_or(b)
+        .BitXor => a.bit_xor(b)
+        .Shl | .Shr => {
+            let left = (op is .Shl) != b.is_neg()
+            let k = b.abs().to_u64_checked() ?? 1_000_001
+            if left {
+                if k > 1_000_000 && !a.is_zero() { fail j.range_error("Maximum BigInt size exceeded") }
+                if a.is_zero() { a } else { a.shl(k) }
+            } else { floor_shift(a, k) }
+        }
+        _ => fail j.type_error("BigInts have no unsigned right shift, use >> instead")
+    }
+    j.big(r)
+}
+
+/// Right shift that rounds down, as for two's complement.
+fn floor_shift(a: std.bigint.BigInt, k: u64) -> std.bigint.BigInt {
+    if !a.is_neg() { return a.shr(k) }
+    a.bit_not().shr(k).bit_not()
+}
+
+pub fn Js.strict_eq(mut j: Js, a: Val, b: Val) -> bool {
+    match a {
+        .Num(x) => if b is .Num(y) { x == y } else { false }
+        .Str(s) => if b is .Str(t) { j.same_text(s, t) } else { false }
+        .Undef | .Hole => b is .Undef | .Hole
+        .Null => b is .Null
+        .Bool(p) => if b is .Bool(q) { p == q } else { false }
+        .Sym(p) => if b is .Sym(q) { p == q } else { false }
+        .Obj(p) => if b is .Obj(q) { p == q } else { false }
+        .Big(p) => if b is .Big(q) { j.bigs[p.to_u64()] == j.bigs[q.to_u64()] } else { false }
+    }
+}
+
+pub fn Js.loose_eq(mut j: Js, a: Val, b: Val) -> bool fails { Stop } {
+    if is_nothing(a) || is_nothing(b) { return is_nothing(a) && is_nothing(b) }
+    match a {
+        .Num(_) => if b is .Num(_) { return j.strict_eq(a, b) }
+        .Str(_) => if b is .Str(_) { return j.strict_eq(a, b) }
+        .Bool(_) => if b is .Bool(_) { return j.strict_eq(a, b) }
+        .Obj(_) => if b is .Obj(_) { return j.strict_eq(a, b) }
+        .Sym(_) => if b is .Sym(_) { return j.strict_eq(a, b) }
+        .Big(_) => if b is .Big(_) { return j.strict_eq(a, b) }
+        _ => {}
+    }
+    if a is .Bool(p) { return j.loose_eq(.Num(if p { 1.0 } else { 0.0 }), b)? }
+    if b is .Bool(q) { return j.loose_eq(a, .Num(if q { 1.0 } else { 0.0 }))? }
+    if a is .Obj(_) {
+        let p = j.to_prim(a, "default")?
+        return j.loose_eq(p, b)?
+    }
+    if b is .Obj(_) {
+        let q = j.to_prim(b, "default")?
+        return j.loose_eq(a, q)?
+    }
+    if a is .Sym(_) || b is .Sym(_) { return false }
+    if a is .Big(_) || b is .Big(_) { return j.compare_big(a, b)? == .Some(0) }
+    j.to_num(a)? == j.to_num(b)?
+}
+
+/// Compares when one side is a big integer: -1, 0, 1, or nothing for NaN.
+fn Js.compare_big(mut j: Js, a: Val, b: Val) -> Option<i32> fails { Stop } {
+    if a is .Big(m) {
+        let x = j.bigs[m.to_u64()].clone()
+        let y: Option<std.bigint.BigInt> = .None
+        match b {
+            .Big(n) => y = .Some(j.bigs[n.to_u64()].clone())
+            .Str(s) => {
+                let t = j.text(s).trim()
+                y = if t == "" { .Some(std.bigint.BigInt.zero()) } else { (try parse_big(t)).ok() }
+                if y is .None { return .None }
+            }
+            _ => {}
+        }
+        if y is .Some(z) { return .Some(match x.cmp(z) { .Less => -1, .Equal => 0, .Greater => 1 }) }
+        let f = j.to_num(b)?
+        if f.is_nan() { return .None }
+        if f.is_infinite() { return .Some(if f > 0.0 { -1 } else { 1 }) }
+        let whole = scaled(f.trunc(), 0)
+        if f < 0.0 { whole = whole.neg() }
+        let c: i32 = match x.cmp(whole) { .Less => -1, .Equal => 0, .Greater => 1 }
+        if c == 0 && f != f.trunc() { c = if f > 0.0 { -1 } else { 1 } }
+        return .Some(c)
+    }
+    if j.compare_big(b, a)? is .Some(c) { .Some(-c) } else { .None }
+}
+
+/// `a < b`, or nothing when a side is NaN.
+fn Js.less(mut j: Js, a: Val, b: Val, left_first: bool) -> Option<bool> fails { Stop } {
+    let (p, q) = (a, b)
+    if left_first {
+        p = j.to_prim(a, "number")?
+        q = j.to_prim(b, "number")?
+    } else {
+        q = j.to_prim(b, "number")?
+        p = j.to_prim(a, "number")?
+    }
+    if p is .Str(s) { if q is .Str(t) { return .Some(j.text_less(s, t)) } }
+    if p is .Big(_) || q is .Big(_) { return if j.compare_big(p, q)? is .Some(c) { .Some(c < 0) } else { .None } }
+    let x = j.to_num(p)?
+    let y = j.to_num(q)?
+    if x.is_nan() || y.is_nan() { .None } else { .Some(x < y) }
+}
+
+/// Equality as `Object.is` has it.
+pub fn Js.same_value(mut j: Js, a: Val, b: Val) -> bool {
+    if a is .Num(x) { if b is .Num(y) { return (x.is_nan() && y.is_nan()) || (x == y && x.to_bits() == y.to_bits()) } }
+    j.strict_eq(a, b)
+}
+
+pub fn Js.instance_of(mut j: Js, v: Val, c: Val) -> bool fails { Stop } {
+    let .Obj(o) = c else { fail j.type_error("Right-hand side of 'instanceof' is not an object") }
+    let h = j.get_from(o, KEY_SYM | SYM_hasInstance, c)?
+    if !is_nothing(h) {
+        let same = if h is .Obj(f) { j.objs[f.to_u64()].kind is .Native(n) && n is .FunctionHasInstance } else { false }
+        if !same {
+            let r = j.call(h, c, [v])?
+            return j.truthy(r)
+        }
+    }
+    if !j.callable(c) { fail j.type_error("Right-hand side of 'instanceof' is not callable") }
+    j.has_instance(c, v)?
+}
+
+pub fn Js.has_instance(mut j: Js, c: Val, v: Val) -> bool fails { Stop } {
+    let .Obj(o) = c else { return false }
+    if j.objs[o.to_u64()].kind is .Bound { return j.instance_of(v, j.objs[o.to_u64()].elems[0])? }
+    let .Obj(x) = v else { return false }
+    let .Obj(p) = j.get_from(o, K_prototype, c)? else { fail j.type_error("Function has non-object prototype '${j.show(.Undef)}' in instanceof check") }
+    let at = j.proto_of(x)?
+    while at != NONE {
+        if at == p { return true }
+        at = j.proto_of(at)?
+    }
+    false
+}
+
+pub fn Js.proto_of(mut j: Js, o: u32) -> u32 fails { Stop } {
+    if j.objs[o.to_u64()].kind is .Proxy { .. } { return j.proxy_proto(o)? }
+    j.objs[o.to_u64()].proto
+}

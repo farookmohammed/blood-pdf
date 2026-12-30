@@ -1,0 +1,1079 @@
+/// JavaScript: String, Number, BigInt, Math and the global functions.
+namespace bloodpdf.js
+
+/// Says if a number is a character, and not half of a pair.
+fn is_char(c: u32) -> bool { c < 0xD800 || (c > 0xDFFF && c < 0x110000) }
+fn is_letter(c: u32) -> bool { if c < 1114112 && (c < 55296 || c > 57343) { std.text.is_alphabetic(std.text.Char(c)) } else { false } }
+pub fn lower_code(c: u32) -> u32 { if c < 1114112 && (c < 55296 || c > 57343) { std.text.lower_char(std.text.Char(c)) } else { c } }
+pub fn upper_code(c: u32) -> u32 { if c < 1114112 && (c < 55296 || c > 57343) { std.text.upper_char(std.text.Char(c)) } else { c } }
+pub fn fold_code(c: u32) -> u32 { if c < 1114112 && (c < 55296 || c > 57343) { std.text.fold_char(std.text.Char(c)) } else { c } }
+
+// js class String/1
+fn string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let v = j.arg(a, 0)
+    if j.target is .Undef { if v is .Sym(s) { return j.str(j.key_text(KEY_SYM | s.to_u64())) } }
+    let s: Val = if a.n == 0 { j.str("") } else { .Str(j.to_str(v)?) }
+    if j.target is .Undef { return s }
+    j.boxed(s, P_String)?
+}
+
+// js String.fromCharCode/1
+fn string_from_char_code(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let u: Vec<u16> = []
+    for i in 0..a.n { u.push((j.to_u32(j.arg(a, i))? & 0xFFFF).to_u16()) }
+    if u.len() == 1 { j.unit_val(u[0]) } else { j.str16(u) }
+}
+
+// js String.fromCodePoint/1
+fn string_from_code_point(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let u: Vec<u16> = []
+    for i in 0..a.n {
+        let x = j.to_num(j.arg(a, i))?
+        if !(x >= 0.0 && x <= 1114111.0 && x == x.trunc()) { fail j.range_error("Invalid code point ${j.show(j.arg(a, i))}") }
+        push_code(mut u, x.to_u32())
+    }
+    j.str16(u)
+}
+
+// js String.raw/1
+fn string_raw(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let c = j.to_obj(j.arg(a, 0))?
+    let r = j.to_obj(j.get_from(c, K_raw, .Obj(c))?)?
+    let n = j.length_of(r)?
+    let out: Vec<u16> = []
+    for i in 0..n {
+        out.append_copy(j.to_units(j.item(r, i)?)?)
+        if i + 1 < n && i + 1 < a.n { out.append_copy(j.to_units(j.arg(a, i + 1))?) }
+    }
+    j.str16(out)
+}
+
+/// The string a method was called on.
+fn Js.this_text(mut j: Js, t: Val, what: str) -> u32 fails { Stop } {
+    if t is .Str(s) { return s }
+    if is_nothing(t) { fail j.type_error("String.prototype.$what called on null or undefined") }
+    j.to_str(t)?
+}
+
+// js String.prototype.toString/0
+// js String.prototype.valueOf/0
+fn string_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let v = j.unwrap(t)
+    if !(v is .Str(_)) { fail j.type_error("String.prototype.toString requires that 'this' be a String") }
+    v
+}
+
+// js String.prototype.charAt/1
+fn string_char_at(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "charAt")?
+    let x = j.to_int(j.arg(a, 0))?
+    if x < 0.0 || x >= j.str_len(s).to_f64() { j.str("") } else { j.char_at(s, x.to_u64()) }
+}
+
+// js String.prototype.charCodeAt/1
+fn string_char_code_at(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "charCodeAt")?
+    let x = j.to_int(j.arg(a, 0))?
+    if x < 0.0 || x >= j.str_len(s).to_f64() { return .Num(std.f64.NAN) }
+    j.flat(s)
+    .Num(j.strs[s.to_u64()].u[x.to_u64()].to_f64())
+}
+
+// js String.prototype.codePointAt/1
+fn string_code_point_at(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "codePointAt")?
+    let x = j.to_int(j.arg(a, 0))?
+    if x < 0.0 || x >= j.str_len(s).to_f64() { return .Undef }
+    j.flat(s)
+    .Num(code_at(j.strs[s.to_u64()].u, x.to_u64()).0.to_f64())
+}
+
+// js String.prototype.at/1
+fn string_at(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "at")?
+    let x = j.to_int(j.arg(a, 0))?
+    if x < 0.0 { x += j.str_len(s).to_f64() }
+    if x < 0.0 || x >= j.str_len(s).to_f64() { .Undef } else { j.char_at(s, x.to_u64()) }
+}
+
+/// The first place of `x` in `u` from `at` on, or `NO`.
+pub fn find_units(u: [u16], x: [u16], at: u64) -> u64 {
+    if x.len() == 0 { return if at <= u.len() { at } else { NO } }
+    let i = at
+    while i + x.len() <= u.len() {
+        if u[i] == x[0] {
+            let k: u64 = 1
+            while k < x.len() && u[i + k] == x[k] { k += 1 }
+            if k == x.len() { return i }
+        }
+        i += 1
+    }
+    NO
+}
+
+fn Js.not_regex(mut j: Js, v: Val, what: str) fails { Stop } { if j.is_regex(v)? { fail j.type_error("First argument to String.prototype.$what must not be a regular expression") } }
+
+// js String.prototype.indexOf/1
+fn string_index_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.units(j.this_text(t, "indexOf")?)
+    let x = j.to_units(j.arg(a, 0))?
+    let at = std.f64.clamp(j.to_int(j.arg(a, 1))?, 0.0, s.len().to_f64()).to_u64()
+    let r = find_units(s, x, at)
+    .Num(if r == NO { -1.0 } else { r.to_f64() })
+}
+
+// js String.prototype.lastIndexOf/1
+fn string_last_index_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.units(j.this_text(t, "lastIndexOf")?)
+    let x = j.to_units(j.arg(a, 0))?
+    let p = j.to_num(j.arg(a, 1))?
+    if x.len() > s.len() { return .Num(-1.0) }
+    let at = s.len() - x.len()
+    if !p.is_nan() { at = std.f64.clamp(p.trunc(), 0.0, at.to_f64()).to_u64() }
+    while true {
+        if s.view_of()[at..at + x.len()] == x.view_of() { return .Num(at.to_f64()) }
+        if at == 0 { break }
+        at -= 1
+    }
+    .Num(-1.0)
+}
+
+// js String.prototype.includes/1
+fn string_includes(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.units(j.this_text(t, "includes")?)
+    j.not_regex(j.arg(a, 0), "includes")?
+    let x = j.to_units(j.arg(a, 0))?
+    let at = std.f64.clamp(j.to_int(j.arg(a, 1))?, 0.0, s.len().to_f64()).to_u64()
+    .Bool(find_units(s, x, at) != NO)
+}
+
+// js String.prototype.startsWith/1
+fn string_starts_with(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.units(j.this_text(t, "startsWith")?)
+    j.not_regex(j.arg(a, 0), "startsWith")?
+    let x = j.to_units(j.arg(a, 0))?
+    let at = std.f64.clamp(j.to_int(j.arg(a, 1))?, 0.0, s.len().to_f64()).to_u64()
+    .Bool(at + x.len() <= s.len() && s.view_of()[at..at + x.len()] == x.view_of())
+}
+
+// js String.prototype.endsWith/1
+fn string_ends_with(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.units(j.this_text(t, "endsWith")?)
+    j.not_regex(j.arg(a, 0), "endsWith")?
+    let x = j.to_units(j.arg(a, 0))?
+    let end = if j.arg(a, 1) is .Undef { s.len() } else { std.f64.clamp(j.to_int(j.arg(a, 1))?, 0.0, s.len().to_f64()).to_u64() }
+    .Bool(x.len() <= end && s.view_of()[end - x.len()..end] == x.view_of())
+}
+
+// js String.prototype.slice/2
+fn string_slice(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "slice")?
+    let n = j.str_len(s)
+    let from = j.to_place(j.arg(a, 0), n, 0)?
+    let to = j.to_place(j.arg(a, 1), n, n)?
+    if from >= to { j.str("") } else { j.piece(s, from, to) }
+}
+
+// js String.prototype.substring/2
+fn string_substring(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "substring")?
+    let n = j.str_len(s)
+    let x = std.f64.clamp(j.to_int(j.arg(a, 0))?, 0.0, n.to_f64()).to_u64()
+    let y = if j.arg(a, 1) is .Undef { n } else { std.f64.clamp(j.to_int(j.arg(a, 1))?, 0.0, n.to_f64()).to_u64() }
+    if x == y { j.str("") } else { j.piece(s, std.num.min(x, y), std.num.max(x, y)) }
+}
+
+// js String.prototype.substr/2
+fn string_substr(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "substr")?
+    let n = j.str_len(s)
+    let from = j.to_place(j.arg(a, 0), n, 0)?
+    let len = if j.arg(a, 1) is .Undef { n - from } else { std.f64.clamp(j.to_int(j.arg(a, 1))?, 0.0, (n - from).to_f64()).to_u64() }
+    if len == 0 { j.str("") } else { j.piece(s, from, from + len) }
+}
+
+fn change_case(u: [u16], up: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < u.len() {
+        let (c, n) = code_at(u, i)
+        i += n
+        if up {
+            // The few characters whose capital is more than one letter.
+            let many: [u16] = match c {
+                0xDF => ['S', 'S']
+                0xFB00 => ['F', 'F']
+                0xFB01 => ['F', 'I']
+                0xFB02 => ['F', 'L']
+                0xFB03 => ['F', 'F', 'I']
+                0xFB04 => ['F', 'F', 'L']
+                0x149 => [0x2BC, 'N']
+                _ => []
+            }
+            if many.len() > 0 { more(mut out, many) } else { push_code(mut out, upper_code(c)) }
+        } else if c == 0x130 { out.append_copy(['i', 0x307]) } else if c == 0x3A3 {
+            // Sigma at the end of a word has a form of its own.
+            let before = i >= 2 && is_letter(u[i - 2].to_u32())
+            let after = i < u.len() && is_letter(u[i].to_u32())
+            out.push(if before && !after { 0x3C2 } else { 0x3C3 })
+        } else { push_code(mut out, lower_code(c)) }
+    }
+    out
+}
+
+// js String.prototype.toLowerCase/0
+// js String.prototype.toLocaleLowerCase/0
+fn string_to_lower_case(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.str16(change_case(j.units(j.this_text(t, "toLowerCase")?), false)) }
+
+// js String.prototype.toUpperCase/0
+// js String.prototype.toLocaleUpperCase/0
+fn string_to_upper_case(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.str16(change_case(j.units(j.this_text(t, "toUpperCase")?), true)) }
+
+fn Js.trimmed(mut j: Js, t: Val, front: bool, back: bool) -> Val fails { Stop } {
+    let s = j.this_text(t, "trim")?
+    let u = j.units(s)
+    let x: u64 = 0
+    let y = u.len()
+    if front { while x < y && is_js_space(u[x]) { x += 1 } }
+    if back { while y > x && is_js_space(u[y - 1]) { y -= 1 } }
+    if x == y { j.str("") } else { j.piece(s, x, y) }
+}
+
+// js String.prototype.trim/0
+fn string_trim(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.trimmed(t, true, true)? }
+
+// js String.prototype.trimStart/0
+// js String.prototype.trimLeft/0
+fn string_trim_start(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.trimmed(t, true, false)? }
+
+// js String.prototype.trimEnd/0
+// js String.prototype.trimRight/0
+fn string_trim_end(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.trimmed(t, false, true)? }
+
+fn Js.padded(mut j: Js, t: Val, a: Args, front: bool) -> Val fails { Stop } {
+    let s = j.this_text(t, "padStart")?
+    let want = j.to_length(j.arg(a, 0))?
+    let have = j.str_len(s)
+    let fill: Vec<u16> = if j.arg(a, 1) is .Undef { [' '] } else { j.to_units(j.arg(a, 1))? }
+    if want <= have || fill.len() == 0 { return .Str(s) }
+    if want > 0x1FFF_FFE8 { fail j.range_error("Invalid string length") }
+    let pad: Vec<u16> = []
+    for i in 0..want - have { pad.push(fill[i % fill.len()]) }
+    let u = j.units(s)
+    if front {
+        pad.append_copy(u)
+        return j.str16(pad)
+    }
+    u.append_copy(pad)
+    j.str16(u)
+}
+
+// js String.prototype.padStart/1
+fn string_pad_start(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.padded(t, a, true)? }
+
+// js String.prototype.padEnd/1
+fn string_pad_end(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.padded(t, a, false)? }
+
+// js String.prototype.repeat/1
+fn string_repeat(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "repeat")?
+    let n = j.to_int(j.arg(a, 0))?
+    if n < 0.0 || n.is_infinite() { fail j.range_error("Invalid count value: ${j.show(j.arg(a, 0))}") }
+    if n * j.str_len(s).to_f64() > 536870888.0 { fail j.range_error("Invalid string length") }
+    let u = j.units(s)
+    let out: Vec<u16> = []
+    if u.len() > 0 { for _ in 0..n.to_u64() { out.append_copy(u) } }
+    j.str16(out)
+}
+
+// js String.prototype.concat/1
+fn string_concat(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "concat")?
+    for i in 0..a.n {
+        let x = j.to_str(j.arg(a, i))?
+        s = j.join(s, x)?
+    }
+    .Str(s)
+}
+
+/// Words sort by letters first, with case and accents only breaking ties.
+fn compare_words(a: [u16], b: [u16]) -> f64 {
+    for way in 0u32..3 {
+        for i in 0..std.num.min(a.len(), b.len()) {
+            let (x, y) = (sort_place(a[i].to_u32(), way), sort_place(b[i].to_u32(), way))
+            if x != y { return if x < y { -1.0 } else { 1.0 } }
+        }
+        if a.len() != b.len() { return if a.len() < b.len() { -1.0 } else { 1.0 } }
+    }
+    0.0
+}
+
+fn sort_place(c: u32, way: u32) -> u32 {
+    let base = plain_letter(c)
+    if way == 0 {
+        let l = lower_code(base)
+        // Spaces and signs, then digits, then letters.
+        return if is_letter(l) { l + 0x20000 } else if l >= '0' && l <= '9' { l + 0x10000 } else { l }
+    }
+    if way == 1 { return if base == c { 0 } else { lower_code(c) } }
+    if lower_code(c) == c { 0 } else { 1 }
+}
+
+/// A Latin letter without its accent.
+fn plain_letter(c: u32) -> u32 {
+    if c < 0xC0 || c > 0x17F { return c }
+    let t = "AAAAAAACEEEEIIIIDNOOOOO*OUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuytyAaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs"
+    let b: [u8] = t
+    b[(c - 0xC0).to_u64()].to_u32()
+}
+
+// js String.prototype.localeCompare/1
+fn string_locale_compare(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.units(j.this_text(t, "localeCompare")?)
+    .Num(compare_words(s, j.to_units(j.arg(a, 0))?))
+}
+
+// js String.prototype.normalize/0
+fn string_normalize(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "normalize")?
+    let form: str = if j.arg(a, 0) is .Undef { "NFC" } else { j.to_text(j.arg(a, 0))? }
+    if form != "NFC" && form != "NFD" && form != "NFKC" && form != "NFKD" { fail j.range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
+    j.str16(normal_form(j.units(s), form == "NFC" || form == "NFKC", form == "NFKC" || form == "NFKD"))
+}
+
+// js String.prototype.isWellFormed/0
+fn string_is_well_formed(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let u = j.units(j.this_text(t, "isWellFormed")?)
+    let i: u64 = 0
+    while i < u.len() {
+        let (c, n) = code_at(u, i)
+        if !is_char(c) { return .Bool(false) }
+        i += n
+    }
+    .Bool(true)
+}
+
+// js String.prototype.toWellFormed/0
+fn string_to_well_formed(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.str(utf8(j.units(j.this_text(t, "toWellFormed")?))) }
+
+// js String.prototype.@@iterator/0
+fn string_iterator(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_text(t, "[Symbol.iterator]")?
+    j.new_iter(ITER_TEXT, P_StringIterator, .Str(s))
+}
+
+/// The method a pattern brings with it, such as `RegExp.prototype[Symbol.replace]`.
+fn Js.pattern_method(mut j: Js, v: Val, k: u64) -> Val fails { Stop } {
+    if !(v is .Obj(_)) { return .Undef }
+    let f = j.get(v, k)?
+    if is_nothing(f) { return .Undef }
+    if !j.callable(f) { fail j.type_error("${j.show(f)} is not a function") }
+    f
+}
+
+fn Js.match_by(mut j: Js, t: Val, a: Args, k: u64, flags: str, what: str) -> Val fails { Stop } {
+    if is_nothing(t) { fail j.type_error("String.prototype.$what called on null or undefined") }
+    let v = j.arg(a, 0)
+    let f = j.pattern_method(v, k)?
+    if !(f is .Undef) { return j.call(f, v, [t])? }
+    let s = j.to_str(t)?
+    let fl = j.str(flags)
+    let e = j.str("")
+    let rx = j.new_regex(if v is .Undef { e } else { v }, fl)?
+    j.invoke(rx, k, [.Str(s)])?
+}
+
+// js String.prototype.match/1
+fn string_match(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.match_by(t, a, KEY_SYM | SYM_match, "", "match")? }
+
+// js String.prototype.matchAll/1
+fn string_match_all(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.is_regex(j.arg(a, 0))? {
+        let f = j.to_units(j.get(j.arg(a, 0), K_flags)?)?
+        if !f.contains('g') { fail j.type_error("String.prototype.matchAll called with a non-global RegExp argument") }
+    }
+    j.match_by(t, a, KEY_SYM | SYM_matchAll, "g", "matchAll")?
+}
+
+// js String.prototype.search/1
+fn string_search(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.match_by(t, a, KEY_SYM | SYM_search, "", "search")? }
+
+fn Js.replace_text(mut j: Js, t: Val, a: Args, all: bool) -> Val fails { Stop } {
+    let name = if all { "replaceAll" } else { "replace" }
+    if is_nothing(t) { fail j.type_error("String.prototype.$name called on null or undefined") }
+    let (v, to) = (j.arg(a, 0), j.arg(a, 1))
+    if all {
+        if j.is_regex(v)? {
+            let f = j.to_units(j.get(v, K_flags)?)?
+            if !f.contains('g') { fail j.type_error("replaceAll must be called with a global RegExp") }
+        }
+    }
+    let f = j.pattern_method(v, KEY_SYM | SYM_replace)?
+    if !(f is .Undef) { return j.call(f, v, [t, to])? }
+    let s = j.to_str(t)?
+    let u = j.units(s)
+    let x = j.to_units(v)?
+    let hit = j.str16(x.clone())
+    let run = j.callable(to)
+    let text: Vec<u16> = if run { [] } else { j.to_units(to)? }
+    let out: Vec<u16> = []
+    let (from, at): (u64, u64) = (0, 0)
+    while true {
+        let i = find_units(u, x, at)
+        if i == NO { break }
+        more(mut out, u.view_of()[from..i])
+        if run {
+            let r = j.call(to, .Undef, [hit, .Num(i.to_f64()), .Str(s)])?
+            out.append_copy(j.to_units(r)?)
+        } else { j.expand(text, s, i, x.len(), [], .Undef, mut out)? }
+        from = i + x.len()
+        at = i + std.num.max(x.len(), 1)
+        if !all { break }
+    }
+    more(mut out, u.view_of()[from..])
+    j.str16(out)
+}
+
+// js String.prototype.replace/2
+fn string_replace(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.replace_text(t, a, false)? }
+
+// js String.prototype.replaceAll/2
+fn string_replace_all(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.replace_text(t, a, true)? }
+
+// js String.prototype.split/2
+fn string_split(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if is_nothing(t) { fail j.type_error("String.prototype.split called on null or undefined") }
+    let v = j.arg(a, 0)
+    let f = j.pattern_method(v, KEY_SYM | SYM_split)?
+    if !(f is .Undef) { return j.call(f, v, [t, j.arg(a, 1)])? }
+    let s = j.to_str(t)?
+    let most: u64 = if j.arg(a, 1) is .Undef { 0xFFFF_FFFF } else { j.to_u32(j.arg(a, 1))?.to_u64() }
+    let x = j.to_units(v)?
+    if most == 0 { return j.array([]) }
+    if v is .Undef { return j.array([.Str(s)]) }
+    let out: Vec<Val> = []
+    let n = j.str_len(s)
+    if x.len() == 0 {
+        for i in 0..std.num.min(n, most) { out.push(j.char_at(s, i)) }
+        return j.array(out)
+    }
+    let u = j.units(s)
+    let from: u64 = 0
+    while true {
+        let i = find_units(u, x, from)
+        if i == NO { break }
+        out.push(j.str16(u.view_of()[from..i].to_vec()))
+        if out.len() == most { return j.array(out) }
+        from = i + x.len()
+    }
+    out.push(j.str16(u.view_of()[from..].to_vec()))
+    j.array(out)
+}
+
+fn Js.html(mut j: Js, t: Val, tag: str, attr: str, v: Val) -> Val fails { Stop } {
+    let s = j.text(j.this_text(t, tag)?)
+    let more: str = ""
+    if attr != "" { more = " $attr=\"${j.to_text(v)?.replace("\"", "&quot;")}\"" }
+    j.str("<$tag$more>$s</$tag>")
+}
+
+// js String.prototype.anchor/1
+fn string_anchor(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "a", "name", j.arg(a, 0))? }
+
+// js String.prototype.big/0
+fn string_big(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "big", "", .Undef)? }
+
+// js String.prototype.bold/0
+fn string_bold(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "b", "", .Undef)? }
+
+// js String.prototype.fontcolor/1
+fn string_fontcolor(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "font", "color", j.arg(a, 0))? }
+
+// js String.prototype.fontsize/1
+fn string_fontsize(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "font", "size", j.arg(a, 0))? }
+
+// js String.prototype.italics/0
+fn string_italics(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "i", "", .Undef)? }
+
+// js String.prototype.link/1
+fn string_link(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "a", "href", j.arg(a, 0))? }
+
+// js String.prototype.small/0
+fn string_small(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "small", "", .Undef)? }
+
+// js String.prototype.sub/0
+fn string_sub(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "sub", "", .Undef)? }
+
+// js String.prototype.sup/0
+fn string_sup(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.html(t, "sup", "", .Undef)? }
+
+// Numbers.
+
+// js class Number/1
+fn number(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let x = 0.0
+    if a.n > 0 {
+        let v = j.to_numeric(j.arg(a, 0))?
+        x = if v is .Num(y) { y } else if v is .Big(n) { big_to_f64(j.bigs[n.to_u64()]) } else { 0.0 }
+    }
+    if j.target is .Undef { return .Num(x) }
+    j.boxed(.Num(x), P_Number)?
+}
+
+fn Js.this_num(mut j: Js, t: Val, what: str) -> f64 fails { Stop } {
+    if j.unwrap(t) is .Num(x) { return x }
+    fail j.type_error("Number.prototype.$what requires that 'this' be a Number")
+}
+
+// js Number.prototype.toString/1
+fn number_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let x = j.this_num(t, "toString")?
+    let r = if j.arg(a, 0) is .Undef { 10.0 } else { j.to_int(j.arg(a, 0))? }
+    if r < 2.0 || r > 36.0 { fail j.range_error("toString() radix must be between 2 and 36") }
+    j.str(if r == 10.0 { num_text(x) } else { radix_text(x, r.to_u32()) })
+}
+
+// js Number.prototype.valueOf/0
+fn number_value_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Num(j.this_num(t, "valueOf")?) }
+
+// js Number.prototype.toFixed/1
+fn number_to_fixed(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let x = j.this_num(t, "toFixed")?
+    let n = j.to_int(j.arg(a, 0))?
+    if n < 0.0 || n > 100.0 { fail j.range_error("toFixed() digits argument must be between 0 and 100") }
+    if !x.is_finite() || x.abs() >= 1e21 { return j.str(num_text(x)) }
+    let s = fixed_text(x, n.to_u64())
+    // Keeps the sign of what rounded to zero, as the language does.
+    if x < 0.0 && !s.starts_with("-") { s = "-$s" }
+    j.str(s)
+}
+
+// js Number.prototype.toPrecision/1
+fn number_to_precision(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let x = j.this_num(t, "toPrecision")?
+    if j.arg(a, 0) is .Undef { return j.str(num_text(x)) }
+    let n = j.to_int(j.arg(a, 0))?
+    if !x.is_finite() { return j.str(num_text(x)) }
+    if n < 1.0 || n > 100.0 { fail j.range_error("toPrecision() argument must be between 1 and 100") }
+    j.str(precision_text(x, n.to_u64()))
+}
+
+// js Number.prototype.toExponential/1
+fn number_to_exponential(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let x = j.this_num(t, "toExponential")?
+    let n = j.to_int(j.arg(a, 0))?
+    if !x.is_finite() { return j.str(num_text(x)) }
+    if n < 0.0 || n > 100.0 { fail j.range_error("toExponential() argument must be between 0 and 100") }
+    let y = x.abs()
+    let sign: str = if x < 0.0 { "-" } else { "" }
+    if j.arg(a, 0) is .Undef {
+        if y == 0.0 { return j.str("0e+0") }
+        let (d, e) = shortest(y)
+        return j.str("$sign${exp_form(d, e - 1)}")
+    }
+    let (d, e) = lead_digits(y, n.to_u64() + 1)
+    j.str("$sign${exp_form(d, e)}")
+}
+
+/// A number with commas between thousands.
+pub fn grouped(x: f64, least: u64, most: u64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x < 0.0 { "-∞" } else { "∞" } }
+    let s = fixed_text(x.abs(), most)
+    let dot = s.find(".") ?? s.len()
+    let end = s.len()
+    let b: [u8] = s
+    while end > dot + 1 + least && b[end - 1] == '0' { end -= 1 }
+    if end == dot + 1 { end = dot }
+    let out: str = if x < 0.0 { "-" } else { "" }
+    for i in 0..end {
+        if i > 0 && i < dot && (dot - i) % 3 == 0 { out.push(",") }
+        out.push_byte(b[i])
+    }
+    out
+}
+
+// js Number.prototype.toLocaleString/0
+fn number_to_locale_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let x = j.this_num(t, "toLocaleString")?
+    let (least, most): (f64, f64) = (0.0, 3.0)
+    if j.arg(a, 1) is .Obj(o) {
+        let p = j.at(o, "minimumFractionDigits")?
+        let q = j.at(o, "maximumFractionDigits")?
+        if !(p is .Undef) {
+            least = j.to_int(p)?
+            most = std.f64.max(most, least)
+        }
+        if !(q is .Undef) { most = j.to_int(q)? }
+        if least < 0.0 || least > 100.0 { fail j.range_error("minimumFractionDigits value is out of range.") }
+        if most < least || most > 100.0 { fail j.range_error("maximumFractionDigits value is out of range.") }
+    }
+    j.str(grouped(x, least.to_u64(), most.to_u64()))
+}
+
+// js Number.isFinite/1
+fn number_is_finite(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(if j.arg(a, 0) is .Num(x) { x.is_finite() } else { false }) }
+
+// js Number.isNaN/1
+fn number_is_nan(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(if j.arg(a, 0) is .Num(x) { x.is_nan() } else { false }) }
+
+// js Number.isInteger/1
+fn number_is_integer(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(if j.arg(a, 0) is .Num(x) { x.is_finite() && x == x.trunc() } else { false }) }
+
+// js Number.isSafeInteger/1
+fn number_is_safe_integer(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(if j.arg(a, 0) is .Num(x) { x == x.trunc() && x.abs() <= 9007199254740991.0 } else { false }) }
+
+// BigInt.
+
+// js class BigInt/1
+fn bigint(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !(j.target is .Undef) { fail j.type_error("BigInt is not a constructor") }
+    let v = j.to_prim(j.arg(a, 0), "number")?
+    if v is .Num(x) {
+        if !x.is_finite() || x != x.trunc() { fail j.range_error("The number ${num_text(x)} cannot be converted to a BigInt because it is not an integer") }
+        let n = scaled(x.abs(), 0)
+        return j.big(if x < 0.0 { n.neg() } else { n })
+    }
+    j.to_big(v)?
+}
+
+fn Js.to_big(mut j: Js, v: Val) -> Val fails { Stop } {
+    let p = j.to_prim(v, "number")?
+    match p {
+        .Big(_) => p
+        .Bool(b) => j.big(std.bigint.BigInt.from_u64(if b { 1 } else { 0 }))
+        .Str(s) => {
+            let t = j.text(s).trim()
+            if t == "" { return j.big(std.bigint.BigInt.zero()) }
+            let r: Option<std.bigint.BigInt> = (try big_from_text(t)).ok()
+            if move r is .Some(n) { return j.big(move n) }
+            fail j.syntax_error("Cannot convert $t to a BigInt")
+        }
+        _ => fail j.type_error("Cannot convert ${j.show(p)} to a BigInt")
+    }
+}
+
+fn big_from_text(s: str) -> std.bigint.BigInt fails { std.Malformed } {
+    if s.starts_with("-") { return parse_big(s[1..])?.neg() }
+    parse_big(if s.starts_with("+") { s[1..] } else { s })?
+}
+
+fn Js.this_big(mut j: Js, t: Val, what: str) -> u32 fails { Stop } {
+    if j.unwrap(t) is .Big(n) { return n }
+    fail j.type_error("BigInt.prototype.$what requires that 'this' be a BigInt")
+}
+
+// js BigInt.prototype.toString/0
+fn bigint_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let n = j.this_big(t, "toString")?
+    let r = if j.arg(a, 0) is .Undef { 10.0 } else { j.to_int(j.arg(a, 0))? }
+    if r < 2.0 || r > 36.0 { fail j.range_error("toString() radix must be between 2 and 36") }
+    let radix = r.to_u32()
+    j.str(if radix >= 2 && radix <= 36 { j.bigs[n.to_u64()].to_str_radix(radix) } else { "" })
+}
+
+// js BigInt.prototype.toLocaleString/0
+fn bigint_to_locale_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let n = j.this_big(t, "toLocaleString")?
+    let s = j.bigs[n.to_u64()].abs().to_str()
+    let out: str = if j.bigs[n.to_u64()].is_neg() { "-" } else { "" }
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if i > 0 && (b.len() - i) % 3 == 0 { out.push(",") }
+        out.push_byte(b[i])
+    }
+    j.str(out)
+}
+
+// js BigInt.prototype.valueOf/0
+fn bigint_value_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Big(j.this_big(t, "valueOf")?) }
+
+fn Js.big_cut(mut j: Js, a: Args, signed: bool) -> Val fails { Stop } {
+    let bits = j.to_int(j.arg(a, 0))?
+    if bits < 0.0 || bits > 9007199254740991.0 { fail j.range_error("Invalid value: not (convertible to) a safe integer") }
+    let v = j.to_big(j.arg(a, 1))?
+    let .Big(m) = v else { return v }
+    if bits > 1_000_000.0 { return v }
+    let n = j.bigs[m.to_u64()].clone()
+    let one = std.bigint.BigInt.one().shl(bits.to_u64())
+    let r = n.rem(one) ?? std.bigint.BigInt.zero()
+    if r.is_neg() { r = r.add(one) }
+    if signed && bits > 0.0 && r.bit_len() == bits.to_u64() { r = r.sub(one) }
+    j.big(r)
+}
+
+// js BigInt.asIntN/2
+fn bigint_as_int_n(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.big_cut(a, true)? }
+
+// js BigInt.asUintN/2
+fn bigint_as_uint_n(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.big_cut(a, false)? }
+
+// Math.
+
+// js object Math "Math"
+
+fn Js.math(mut j: Js, a: Args, f: u32) -> Val fails { Stop } {
+    let x = j.to_num(j.arg(a, 0))?
+    .Num(match f {
+        0 => x.abs()
+        1 => std.f64.acos(x)
+        2 => if x < 1.0 { std.f64.NAN } else if x > 1e150 { std.f64.ln(x) + 0.6931471805599453 } else { std.f64.ln(x + std.f64.sqrt(x * x - 1.0)) }
+        3 => std.f64.asin(x)
+        4 => if x == 0.0 || x.is_infinite() { x } else {
+            let y = x.abs()
+            let r = if y > 1e150 { std.f64.ln(y) + 0.6931471805599453 } else { std.f64.log1p(y + y * y / (1.0 + std.f64.sqrt(1.0 + y * y))) }
+            std.f64.copysign(r, x)
+        }
+        5 => std.f64.atan(x)
+        6 => if x == 0.0 { x } else { 0.5 * std.f64.log1p(2.0 * x / (1.0 - x)) }
+        7 => std.f64.cbrt(x)
+        8 => std.f64.ceil(x)
+        9 => std.f64.cos(x)
+        10 => std.f64.cosh(x)
+        11 => std.f64.exp(x)
+        12 => std.f64.expm1(x)
+        13 => std.f64.floor(x)
+        14 => x.to_f32().to_f64()
+        15 => std.f64.ln(x)
+        16 => std.f64.log1p(x)
+        17 => std.f64.log10(x)
+        18 => std.f64.log2(x)
+        19 => js_round(x)
+        20 => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+        21 => std.f64.sin(x)
+        22 => std.f64.sinh(x)
+        23 => std.f64.sqrt(x)
+        24 => std.f64.tan(x)
+        25 => std.f64.tanh(x)
+        26 => std.f64.trunc(x)
+        _ => uint32(x).leading_zeros().to_f64()
+    })
+}
+
+/// Rounds half up, keeping the sign of zero.
+pub fn js_round(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 || x.abs() >= 4503599627370496.0 { return x }
+    let f = std.f64.floor(x)
+    let r = if x - f >= 0.5 { f + 1.0 } else { f }
+    if r == 0.0 && x < 0.0 { -0.0 } else { r }
+}
+
+// js Math.abs/1
+fn math_abs(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 0)? }
+
+// js Math.acos/1
+fn math_acos(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 1)? }
+
+// js Math.acosh/1
+fn math_acosh(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 2)? }
+
+// js Math.asin/1
+fn math_asin(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 3)? }
+
+// js Math.asinh/1
+fn math_asinh(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 4)? }
+
+// js Math.atan/1
+fn math_atan(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 5)? }
+
+// js Math.atanh/1
+fn math_atanh(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 6)? }
+
+// js Math.cbrt/1
+fn math_cbrt(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 7)? }
+
+// js Math.ceil/1
+fn math_ceil(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 8)? }
+
+// js Math.cos/1
+fn math_cos(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 9)? }
+
+// js Math.cosh/1
+fn math_cosh(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 10)? }
+
+// js Math.exp/1
+fn math_exp(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 11)? }
+
+// js Math.expm1/1
+fn math_expm1(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 12)? }
+
+// js Math.floor/1
+fn math_floor(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 13)? }
+
+// js Math.fround/1
+fn math_fround(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 14)? }
+
+// js Math.log/1
+fn math_log(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 15)? }
+
+// js Math.log1p/1
+fn math_log1p(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 16)? }
+
+// js Math.log10/1
+fn math_log10(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 17)? }
+
+// js Math.log2/1
+fn math_log2(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 18)? }
+
+// js Math.round/1
+fn math_round(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 19)? }
+
+// js Math.sign/1
+fn math_sign(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 20)? }
+
+// js Math.sin/1
+fn math_sin(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 21)? }
+
+// js Math.sinh/1
+fn math_sinh(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 22)? }
+
+// js Math.sqrt/1
+fn math_sqrt(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 23)? }
+
+// js Math.tan/1
+fn math_tan(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 24)? }
+
+// js Math.tanh/1
+fn math_tanh(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 25)? }
+
+// js Math.trunc/1
+fn math_trunc(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 26)? }
+
+// js Math.clz32/1
+fn math_clz32(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.math(a, 27)? }
+
+fn Js.extreme(mut j: Js, a: Args, most: bool) -> Val fails { Stop } {
+    let r = if most { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    for i in 0..a.n {
+        let x = j.to_num(j.arg(a, i))?
+        if x.is_nan() || r.is_nan() { r = std.f64.NAN } else if x == 0.0 && r == 0.0 {
+            let neg = std.f64.copysign(1.0, x) < 0.0
+            if neg != most { r = x }
+        } else if (x > r) == most && x != r { r = x }
+    }
+    .Num(r)
+}
+
+// js Math.max/2
+fn math_max(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.extreme(a, true)? }
+
+// js Math.min/2
+fn math_min(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.extreme(a, false)? }
+
+// js Math.atan2/2
+fn math_atan2(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let y = j.to_num(j.arg(a, 0))?
+    .Num(std.f64.atan2(y, j.to_num(j.arg(a, 1))?))
+}
+
+// js Math.pow/2
+fn math_pow(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let x = j.to_num(j.arg(a, 0))?
+    .Num(js_pow(x, j.to_num(j.arg(a, 1))?))
+}
+
+// js Math.imul/2
+fn math_imul(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let x = j.to_u32(j.arg(a, 0))?
+    .Num(x.wrapping_mul(j.to_u32(j.arg(a, 1))?).to_i32().to_f64())
+}
+
+// js Math.hypot/2
+fn math_hypot(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let r = 0.0
+    let wide = false
+    for i in 0..a.n {
+        let x = j.to_num(j.arg(a, i))?
+        if x.is_infinite() { wide = true }
+        r = std.f64.hypot(r, x)
+    }
+    .Num(if wide { std.f64.INFINITY } else { r })
+}
+
+// js Math.random/0
+fn math_random(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.seed
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    j.seed = s
+    .Num((s >> 11).to_f64() / 9007199254740992.0)
+}
+
+// Global functions.
+
+// js eval/1
+fn global_eval(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let v = j.arg(a, 0)
+    let .Str(s) = v else { return v }
+    let c = j.load(j.units(s), Entry { scope: NONE, strict: false, eval: true })?
+    let was = j.env
+    let r = try j.start_script(c, NONE, .Obj(cp(j.global)), j.protos[P_Function])
+    if j.frames.len() == 0 { j.env = was }
+    r?
+}
+
+// js parseInt/2
+// js Number.parseInt/2
+fn global_parse_int(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let u = j.to_units(j.arg(a, 0))?
+    let r = j.to_i32(j.arg(a, 1))?
+    let i: u64 = 0
+    while i < u.len() && is_js_space(u[i]) { i += 1 }
+    let neg = i < u.len() && u[i] == '-'
+    if i < u.len() && (u[i] == '-' || u[i] == '+') { i += 1 }
+    if r != 0 && (r < 2 || r > 36) { return .Num(std.f64.NAN) }
+    if (r == 0 || r == 16) && i + 1 < u.len() && u[i] == '0' && (u[i + 1] == 'x' || u[i + 1] == 'X') {
+        r = 16
+        i += 2
+    }
+    if r == 0 { r = 10 }
+    let radix = r.to_u32()
+    let d: str = ""
+    while i < u.len() && digit_of(u[i]) < radix {
+        d.push_byte(u[i].to_u8())
+        i += 1
+    }
+    if d == "" { return .Num(std.f64.NAN) }
+    let x = if radix == 10 { std.num.parse_f64(d) ?? 0.0 } else { parse_radix(d, radix) }
+    .Num(if neg { -x } else { x })
+}
+
+// js parseFloat/1
+// js Number.parseFloat/1
+fn global_parse_float(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let u = j.to_units(j.arg(a, 0))?
+    let i: u64 = 0
+    while i < u.len() && is_js_space(u[i]) { i += 1 }
+    .Num(leading_num(u.view_of()[i..]).0)
+}
+
+// js isNaN/1
+fn global_is_nan(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(j.to_num(j.arg(a, 0))?.is_nan()) }
+
+// js isFinite/1
+fn global_is_finite(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(j.to_num(j.arg(a, 0))?.is_finite()) }
+
+fn Js.encode(mut j: Js, v: Val, keep: str) -> Val fails { Stop } {
+    let u = j.to_units(v)?
+    let safe = utf16(keep)
+    let out: str = ""
+    let i: u64 = 0
+    while i < u.len() {
+        let (c, n) = code_at(u, i)
+        i += n
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c < 128 && safe.contains(c.to_u16())) {
+            out.push_byte(c.to_u8())
+            continue
+        }
+        if !is_char(c) { fail j.error(P_URIError, "URI malformed") }
+        let one: str = ""
+        bloodpdf.push_cp(mut one, c)
+        let b: [u8] = one
+        for x in b {
+            out.push("%")
+            push_hex2(mut out, x, true)
+        }
+    }
+    j.str(out)
+}
+
+pub fn push_hex2(mut s: str, x: u8, up: bool) {
+    for d in [x >> 4, x & 15] { s.push_byte(if d < 10 { '0' + d } else if up { 'A' + (d - 10) } else { 'a' + (d - 10) }) }
+}
+
+// js encodeURIComponent/1
+fn global_encode_uri_component(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.encode(j.arg(a, 0), "-_.!~*'()")? }
+
+// js encodeURI/1
+fn global_encode_uri(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.encode(j.arg(a, 0), "-_.!~*'();/?:@&=+$$,#")? }
+
+fn Js.decode_uri(mut j: Js, v: Val, keep: str) -> Val fails { Stop } {
+    let u = j.to_units(v)?
+    let stay = utf16(keep)
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < u.len() {
+        if u[i] != '%' {
+            out.push(u[i])
+            i += 1
+            continue
+        }
+        let from = i
+        let b = hex_pair(u, i)
+        if b > 255 { fail j.error(P_URIError, "URI malformed") }
+        i += 3
+        if b < 128 {
+            if stay.contains(b.to_u16()) { more(mut out, u.view_of()[from..i]) } else { out.push(b.to_u16()) }
+            continue
+        }
+        let n: u32 = if b >= 0xF0 && b < 0xF8 { 3 } else if b >= 0xE0 && b < 0xF0 { 2 } else if b >= 0xC2 && b < 0xE0 { 1 } else { 0 }
+        if n == 0 { fail j.error(P_URIError, "URI malformed") }
+        let c = b & (0x3F >> n)
+        for _ in 0..n {
+            let k = hex_pair(u, i)
+            if k > 255 || k & 0xC0 != 0x80 { fail j.error(P_URIError, "URI malformed") }
+            c = c << 6 | (k & 0x3F)
+            i += 3
+        }
+        if !is_char(c) || (n == 2 && c < 0x800) || (n == 3 && c < 0x10000) { fail j.error(P_URIError, "URI malformed") }
+        push_code(mut out, c)
+    }
+    j.str16(out)
+}
+
+/// The byte of `%xx` at `i`, or 256.
+fn hex_pair(u: [u16], i: u64) -> u32 {
+    if i + 2 >= u.len() || u[i] != '%' { return 256 }
+    let (a, b) = (digit_of(u[i + 1]), digit_of(u[i + 2]))
+    if a > 15 || b > 15 { 256 } else { a * 16 + b }
+}
+
+// js decodeURIComponent/1
+fn global_decode_uri_component(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.decode_uri(j.arg(a, 0), "")? }
+
+// js decodeURI/1
+fn global_decode_uri(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.decode_uri(j.arg(a, 0), ";/?:@&=+$$,#")? }
+
+// js escape/1
+fn global_escape(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let safe = utf16("@*_+-./")
+    let out: str = ""
+    for c in j.to_units(j.arg(a, 0))? {
+        if is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || safe.contains(c) { out.push_byte(c.to_u8()) } else {
+            out.push(if c > 255 { "%u" } else { "%" })
+            if c > 255 { push_hex2(mut out, (c >> 8).to_u8(), true) }
+            push_hex2(mut out, (c & 255).to_u8(), true)
+        }
+    }
+    j.str(out)
+}
+
+// js unescape/1
+fn global_unescape(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let u = j.to_units(j.arg(a, 0))?
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < u.len() {
+        if u[i] == '%' {
+            let b = hex_pair(u, i)
+            if b < 256 {
+                out.push(b.to_u16())
+                i += 3
+                continue
+            }
+            if i + 5 < u.len() && u[i + 1] == 'u' {
+                let n: u32 = 0
+                for k in 2u64..6 { n = if digit_of(u[i + k]) > 15 || n > 0xFFFF { 0x10_0000 } else { n * 16 + digit_of(u[i + k]) } }
+                if n < 0x10000 {
+                    out.push(n.to_u16())
+                    i += 6
+                    continue
+                }
+            }
+        }
+        out.push(u[i])
+        i += 1
+    }
+    j.str16(out)
+}

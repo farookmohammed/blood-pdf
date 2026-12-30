@@ -1,0 +1,1151 @@
+/// JavaScript: values, objects and the machine's state.
+///
+/// Objects, strings and variable records live in tables and refer to each other by number, so
+/// the collector can follow and free them. `gc` runs only between instructions of the outermost
+/// script, when every live value is on the machine's own stack or reachable from it.
+namespace bloodpdf.js
+
+@derive(Copy)
+pub enum Val {
+    Undef
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(u32)
+    Sym(u32)
+    Big(u32)
+    Obj(u32)
+    /// No value at all: a gap in an array, or a variable that isn't set up yet.
+    Hole
+}
+
+/// Why running stopped.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    /// An exception; its value is in `Js.exc`.
+    Throw
+    /// A limit was reached; `Js.halted` says which. Scripts can't catch it.
+    Halt
+}
+
+/// The arguments of a native call, on the machine's stack.
+@derive(Copy)
+pub struct Args { pub at: u64, pub n: u64 }
+
+/// A property key: an atom, an array index or a symbol, told apart by the high bits.
+pub const KEY_INDEX: u64 = 0x1_0000_0000
+pub const KEY_SYM: u64 = 0x2_0000_0000
+
+pub const WRITE: u8 = 1
+pub const ENUM: u8 = 2
+pub const CONFIG: u8 = 4
+/// `v` is a getter and `set` a setter.
+pub const ACCESS: u8 = 8
+pub const PLAIN: u8 = 7
+/// Writable and configurable, but not listed: what built-in methods are.
+pub const HIDDEN: u8 = 5
+
+@derive(Copy)
+pub struct Slot { pub v: Val, pub set: u32 = 0xFFFF_FFFF, pub flags: u8 = 7 }
+
+@derive(Copy)
+pub enum Kind {
+    Plain
+    /// Its length. Elements are in `elems`, or among the properties once `SPARSE` is set.
+    Array(u32)
+    Arguments
+    Func { code: u32, env: u32, home: u32 }
+    /// `elems` may hold values that belong to it.
+    Native(Native)
+    /// `elems`: the function, `this`, and the first arguments.
+    Bound
+    /// `elems`: the primitive it wraps.
+    Wrap
+    Error
+    Date(f64)
+    Regex(u32)
+    Map(u32)
+    Set(u32)
+    WeakMap(u32)
+    WeakSet(u32)
+    WeakRef
+    Promise(u32)
+    Generator(u32)
+    /// A built-in iterator over `elems[0]`.
+    Iter { way: u8, at: u32 }
+    Proxy { target: u32, handler: u32 }
+    Buffer(u32)
+    View { of: u8, buffer: u32, at: u32, len: u32 }
+    /// Something of the document: what it is, and which one.
+    Host { what: u8, id: u32 }
+}
+
+/// Bits of `JObj.flags`.
+pub const FIXED: u8 = 1
+pub const SPARSE: u8 = 2
+/// A function whose `name`, `length` and `prototype` haven't been made yet.
+pub const LAZY: u8 = 4
+pub const CLASS_CTOR: u8 = 8
+pub const MARK: u8 = 16
+pub const LENGTH_FIXED: u8 = 32
+pub const FREE: u8 = 64
+
+pub struct JObj {
+    pub proto: u32
+    pub kind: Kind
+    pub flags: u8
+    pub keys: Vec<u64>
+    pub slots: Vec<Slot>
+    /// Open-addressed places in `keys`, plus one, once there are many.
+    pub hash: Vec<u32>
+    pub elems: Vec<Val>
+}
+
+/// Text: units, or two texts not joined yet.
+pub struct Str { u: Vec<u16>, a: u32, b: u32, len: u64, atom: u32, mark: bool }
+
+pub struct Env { parent: u32, scope: u32, vals: Vec<Val>, with: u32, more: u32, mark: bool }
+
+@derive(Copy)
+pub struct Handler { pc: u32, sp: u32, env: u32 }
+
+pub struct Frame {
+    code: u32
+    func: u32
+    env: u32
+    this: Val
+    target: Val
+    /// Where `this`, the function and the arguments begin on the stack.
+    start: u64
+    args: u32
+    base: u64
+    pc: u32
+    tries: Vec<Handler>
+    /// Called by `new`: a result that isn't an object is replaced by `this`.
+    made: bool
+    gen: u32
+}
+
+pub struct Symbol { pub text: Val, pub private: bool }
+
+pub struct Regex { pub source: u32, pub flags: u32, pub prog: Program }
+
+pub struct Table { pub keys: Vec<Val>, pub vals: Vec<Val>, pub index: Map<u64, u32>, pub live: u64 }
+
+@derive(Copy)
+pub struct Reaction { ok: Val, bad: Val, next: Val, resolve: Val, reject: Val }
+
+pub struct Promise { state: u8, value: Val, waits: Vec<Reaction>, handled: bool }
+
+pub struct Gen {
+    /// 0 new, 1 waiting, 2 running, 3 finished.
+    state: u8
+    frame: Option<Frame>
+    saved: Vec<Val>
+    /// An async function: its promise's resolve and reject. An async generator: its queue.
+    resolve: Val
+    reject: Val
+    is_async: bool
+    stream: bool
+    queue: Vec<(u8, Val, Val, Val)>
+}
+
+@derive(Copy)
+pub struct Job { f: Val, this: Val, a: Val, b: Val, c: Val }
+
+pub struct Field { key: Val, f: Val, private: bool, block: bool }
+
+pub struct ClassInfo { fields: Vec<Field>, statics: Vec<Field>, privates: Vec<(Val, Slot)>, ctor: u32, proto: u32 }
+
+pub struct Js {
+    pub atoms: Atoms
+    atom_str: Vec<u32>
+    strs: Vec<Str>
+    free_strs: Vec<u32>
+    pub objs: Vec<JObj>
+    free_objs: Vec<u32>
+    envs: Vec<Env>
+    free_envs: Vec<u32>
+    free_gens: Vec<u32>
+    free_promises: Vec<u32>
+    free_tables: Vec<u32>
+    free_buffers: Vec<u32>
+    bigs: Vec<std.bigint.BigInt>
+    syms: Vec<Symbol>
+    codes: Vec<Code>
+    sources: Vec<Vec<u16>>
+    scopes: Vec<Scope>
+    pub regexes: Vec<Regex>
+    pub tables: Vec<Table>
+    promises: Vec<Promise>
+    gens: Vec<Gen>
+    pub buffers: Vec<Vec<u8>>
+    classes: Vec<ClassInfo>
+    homes: Map<u32, u32>
+    pub stack: Vec<Val>
+    frames: Vec<Frame>
+    pc: u64
+    base: u64
+    code: u64
+    env: u32
+    pub global: u32
+    /// Top-level `let`, `const` and `class`: the value, and if it is constant.
+    lets: Map<u32, (Val, bool)>
+    pub protos: Vec<u32>
+    pub ctors: Vec<u32>
+    pub exc: Val
+    pub halted: str
+    /// How deep native code and scripts have called each other.
+    nested: u64
+    /// `new.target` for the native function being called.
+    target: Val
+    /// The native function being called.
+    callee: Val
+    /// Set when a generator's frame returned, and what suspended it: 1 yield, 2 await, 3 a
+    /// result passed on by `yield*`.
+    finished: bool
+    suspended: u8
+    /// The line of the last syntax error.
+    pub bad_line: u64
+    jobs: std.VecDeque<Job>
+    registry: Map<u32, u32>
+    templates: Map<u64, u32>
+    regex_cache: Map<u64, u32>
+    /// What the last match found, for `RegExp.$1` and the like.
+    last_input: Val
+    last_caps: Vec<u64>
+    /// Arrays being joined, to stop at one that holds itself.
+    joining: Vec<u32>
+    /// Values only the host refers to.
+    pub roots: Vec<Val>
+    made: u64
+    room: u64
+    pub steps: u64
+    pub now: f64
+    pub zone: f64
+    seed: u64
+    pub host: Host
+}
+
+fn key_index(i: u32) -> u64 { KEY_INDEX | i.to_u64() }
+fn is_index(k: u64) -> bool { k & KEY_INDEX != 0 }
+fn is_sym(k: u64) -> bool { k & KEY_SYM != 0 }
+
+// Strings.
+
+pub fn Js.unit_str(mut j: Js, move u: Vec<u16>) -> u32 {
+    let len = u.len()
+    j.made += 1 + len / 32
+    let s = Str { u, a: NONE, b: NONE, len, atom: NONE, mark: false }
+    match j.free_strs.pop() ?? NONE {
+        NONE => {
+            j.strs.push(s)
+            j.strs.len().to_u32() - 1
+        }
+        n => {
+            j.strs[n.to_u64()] = s
+            n
+        }
+    }
+}
+
+pub fn Js.str(mut j: Js, s: str) -> Val { .Str(j.unit_str(utf16(s))) }
+pub fn Js.str16(mut j: Js, move u: Vec<u16>) -> Val { .Str(j.unit_str(move u)) }
+
+/// The string of an atom. It is never freed.
+pub fn Js.atom_val(mut j: Js, a: u32) -> Val {
+    let k = a.to_u64()
+    while j.atom_str.len() <= k { j.atom_str.push(NONE) }
+    if j.atom_str[k] == NONE {
+        let s = j.unit_str(j.atoms.text[k].clone())
+        j.strs[s.to_u64()].atom = a
+        j.atom_str[k] = s
+    }
+    .Str(j.atom_str[k])
+}
+
+pub fn Js.str_len(j: Js, s: u32) -> u64 { j.strs[s.to_u64()].len }
+
+/// Joins the pieces of a string in place.
+fn Js.flat(mut j: Js, s: u32) {
+    if j.strs[s.to_u64()].a == NONE { return }
+    let out: Vec<u16> = Vec.with_capacity<u16>(j.strs[s.to_u64()].len)
+    let todo: Vec<u32> = [s]
+    while todo.len() > 0 {
+        let n = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let k = n.to_u64()
+        if j.strs[k].a == NONE { out.append_copy(j.strs[k].u) } else {
+            todo.push(j.strs[k].b)
+            todo.push(j.strs[k].a)
+        }
+    }
+    j.strs[s.to_u64()].u = move out
+    j.strs[s.to_u64()].a = NONE
+    j.strs[s.to_u64()].b = NONE
+}
+
+/// A copy of a string's units.
+pub fn Js.units(mut j: Js, s: u32) -> Vec<u16> {
+    j.flat(s)
+    j.strs[s.to_u64()].u.clone()
+}
+
+pub fn Js.text(mut j: Js, s: u32) -> str {
+    j.flat(s)
+    utf8(j.strs[s.to_u64()].u)
+}
+
+fn Js.join(mut j: Js, a: u32, b: u32) -> u32 fails { Stop } {
+    let (la, lb) = (j.str_len(a), j.str_len(b))
+    if la == 0 { return b }
+    if lb == 0 { return a }
+    if la + lb > 0x1FFF_FFE8 { fail j.range_error("Invalid string length") }
+    if la + lb < 24 {
+        let u = j.units(a)
+        j.flat(b)
+        u.append_copy(j.strs[b.to_u64()].u)
+        return j.unit_str(u)
+    }
+    let s = j.unit_str([])
+    let k = s.to_u64()
+    j.strs[k].a = a
+    j.strs[k].b = b
+    j.strs[k].len = la + lb
+    s
+}
+
+pub fn Js.atom_of(mut j: Js, s: u32) -> u32 {
+    let k = s.to_u64()
+    if j.strs[k].atom != NONE { return j.strs[k].atom }
+    j.flat(s)
+    let a = j.atoms.add(j.strs[k].u)
+    j.strs[k].atom = a
+    a
+}
+
+pub fn Js.intern(mut j: Js, s: str) -> u32 { j.atoms.add(utf16(s)) }
+
+fn Js.same_text(mut j: Js, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if j.str_len(a) != j.str_len(b) { return false }
+    let (x, y) = (j.strs[a.to_u64()].atom, j.strs[b.to_u64()].atom)
+    if x != NONE && y != NONE { return x == y }
+    j.flat(a)
+    j.flat(b)
+    j.strs[a.to_u64()].u.view_of() == j.strs[b.to_u64()].u.view_of()
+}
+
+fn Js.text_less(mut j: Js, a: u32, b: u32) -> bool {
+    j.flat(a)
+    j.flat(b)
+    units_less(j.strs[a.to_u64()].u, j.strs[b.to_u64()].u)
+}
+
+pub fn units_less(a: [u16], b: [u16]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+pub fn Js.big(mut j: Js, move n: std.bigint.BigInt) -> Val {
+    j.bigs.push(move n)
+    .Big(j.bigs.len().to_u32() - 1)
+}
+
+pub fn Js.symbol(mut j: Js, text: Val, private: bool) -> u32 {
+    j.syms.push(Symbol { text, private })
+    j.syms.len().to_u32() - 1
+}
+
+// Objects.
+
+pub fn Js.make(mut j: Js, kind: Kind, proto: u32) -> u32 {
+    j.made += 2
+    let o = JObj { proto, kind, flags: 0, keys: [], slots: [], hash: [], elems: [] }
+    match j.free_objs.pop() ?? NONE {
+        NONE => {
+            j.objs.push(o)
+            j.objs.len().to_u32() - 1
+        }
+        n => {
+            j.objs[n.to_u64()] = o
+            n
+        }
+    }
+}
+
+pub fn Js.plain(mut j: Js) -> u32 { j.make(.Plain, j.protos[P_Object]) }
+
+pub fn Js.array(mut j: Js, move v: Vec<Val>) -> Val {
+    let o = j.make(.Array(v.len().to_u32()), j.protos[P_Array])
+    j.objs[o.to_u64()].elems = move v
+    .Obj(o)
+}
+
+pub fn Js.wrap(mut j: Js, v: Val) -> u32 {
+    let p = match v {
+        .Num(_) => P_Number
+        .Str(_) => P_String
+        .Bool(_) => P_Boolean
+        .Sym(_) => P_Symbol
+        _ => P_BigInt
+    }
+    let o = j.make(.Wrap, j.protos[p])
+    j.objs[o.to_u64()].elems = [v]
+    o
+}
+
+/// A native function that isn't part of the global set-up; `with` is what it remembers.
+pub fn Js.native_fn(mut j: Js, f: Native, move with: Vec<Val>) -> Val {
+    let o = j.make(.Native(f), j.protos[P_Function])
+    j.objs[o.to_u64()].flags = LAZY
+    j.objs[o.to_u64()].elems = move with
+    .Obj(o)
+}
+
+fn hash_key(k: u64) -> u64 {
+    let h = k.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    h ^ (h >> 29)
+}
+
+/// The place of a key among an object's own named properties, or `NO`.
+const NO: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn JObj.find(o: JObj, k: u64) -> u64 {
+    if o.hash.len() == 0 {
+        for i in 0..o.keys.len() { if o.keys[i] == k { return i } }
+        return NO
+    }
+    let m = o.hash.len() - 1
+    let i = hash_key(k) & m
+    while true {
+        let e = o.hash[i]
+        if e == 0 { return NO }
+        if o.keys[e.to_u64() - 1] == k { return e.to_u64() - 1 }
+        i = (i + 1) & m
+    }
+    NO
+}
+
+fn JObj.rehash(mut o: JObj) {
+    if o.keys.len() <= 8 {
+        o.hash = []
+        return
+    }
+    let size: u64 = 32
+    while size < o.keys.len() * 2 { size *= 2 }
+    size *= 2
+    let h: Vec<u32> = Vec.filled(size, 0)
+    for n in 0..o.keys.len() {
+        let i = hash_key(o.keys[n]) & (size - 1)
+        while h[i] != 0 { i = (i + 1) & (size - 1) }
+        h[i] = n.to_u32() + 1
+    }
+    o.hash = move h
+}
+
+fn JObj.add(mut o: JObj, k: u64, s: Slot) {
+    o.keys.push(k)
+    o.slots.push(s)
+    let n = o.keys.len()
+    if o.hash.len() == 0 {
+        if n > 8 { o.rehash() }
+        return
+    }
+    if n * 2 > o.hash.len() {
+        o.rehash()
+        return
+    }
+    let m = o.hash.len() - 1
+    let i = hash_key(k) & m
+    while o.hash[i] != 0 { i = (i + 1) & m }
+    o.hash[i] = n.to_u32()
+}
+
+fn JObj.drop_at(mut o: JObj, i: u64) {
+    let _ = o.keys.remove(i) ?? 0
+    let _ = o.slots.remove(i) ?? Slot { v: .Undef }
+    if o.hash.len() > 0 { o.rehash() }
+}
+
+/// Makes the properties that every function has, the first time someone looks.
+fn Js.settle(mut j: Js, o: u32) {
+    let k = o.to_u64()
+    if j.objs[k].flags & LAZY == 0 { return }
+    j.objs[k].flags = j.objs[k].flags & ~LAZY
+    match j.objs[k].kind {
+        .Func { code, .. } => {
+            let c = code.to_u64()
+            let n = j.atom_val(j.codes[c].name)
+            let len = j.codes[c].length.to_f64()
+            j.objs[k].add(K_length, Slot { v: .Num(len), flags: CONFIG })
+            if j.objs[k].find(K_name) == NO { j.objs[k].add(K_name, Slot { v: n, flags: CONFIG }) }
+            if j.codes[c].is_gen {
+                let p = j.make(.Plain, j.protos[if j.codes[c].is_async { P_AsyncGenerator } else { P_Generator }])
+                j.objs[k].add(K_prototype, Slot { v: .Obj(p), flags: WRITE })
+            } else if j.codes[c].kind is .Normal && !j.codes[c].is_async {
+                let p = j.plain()
+                j.objs[p.to_u64()].add(K_constructor, Slot { v: .Obj(o), flags: HIDDEN })
+                j.objs[k].add(K_prototype, Slot { v: .Obj(p), flags: WRITE })
+            }
+        }
+        .Native(f) => {
+            let len = native_length(f)
+            let n = j.str("")
+            j.objs[k].add(K_length, Slot { v: .Num(len.to_f64()), flags: CONFIG })
+            j.objs[k].add(K_name, Slot { v: n, flags: CONFIG })
+        }
+        _ => {}
+    }
+}
+
+/// An object's own property.
+pub fn Js.own(mut j: Js, o: u32, k: u64) -> Option<Slot> fails { Stop } {
+    let n = o.to_u64()
+    if j.objs[n].flags & LAZY != 0 { j.settle(o) }
+    match j.objs[n].kind {
+        .Plain | .Func { .. } | .Native(_) => {}
+        .Array(len) => {
+            if is_index(k) {
+                let i = k & 0xFFFF_FFFF
+                if i < j.objs[n].elems.len() {
+                    let v = j.objs[n].elems[i]
+                    return if v is .Hole { .None } else { .Some(Slot { v }) }
+                }
+                if j.objs[n].flags & SPARSE == 0 { return .None }
+            } else if k == K_length { return .Some(Slot { v: .Num(len.to_f64()), flags: if j.objs[n].flags & LENGTH_FIXED != 0 { 0 } else { WRITE } }) }
+        }
+        .Wrap => {
+            if j.objs[n].elems[0] is .Str(s) {
+                if k == K_length { return .Some(Slot { v: .Num(j.str_len(s).to_f64()), flags: 0 }) }
+                if is_index(k) {
+                    let i = k & 0xFFFF_FFFF
+                    if i < j.str_len(s) { return .Some(Slot { v: j.char_at(s, i), flags: ENUM }) }
+                }
+            }
+        }
+        .View { of, .. } => {
+            if is_index(k) {
+                if of != VIEW_DATA { return j.view_get(o, k & 0xFFFF_FFFF) }
+            }
+        }
+        .Proxy { .. } => return j.proxy_own(o, k)?
+        .Host { what, id } => {
+            if j.host_own(what, id, o, k)? is .Some(s) { return .Some(s) }
+        }
+        _ => {}
+    }
+    let i = j.objs[n].find(k)
+    if i == NO { .None } else { .Some(j.objs[n].slots[i]) }
+}
+
+fn Js.char_at(mut j: Js, s: u32, i: u64) -> Val {
+    j.flat(s)
+    let c = j.strs[s.to_u64()].u[i]
+    j.unit_val(c)
+}
+
+/// A one-unit string. Those of ASCII are shared.
+pub fn Js.unit_val(mut j: Js, c: u16) -> Val {
+    if c < 128 { j.atom_val(j.atoms.add([c])) } else { j.str16([c]) }
+}
+
+/// Follows the prototypes to a property.
+pub fn Js.lookup(mut j: Js, o: u32, k: u64) -> Option<Slot> fails { Stop } {
+    let at = o
+    let hops: u64 = 0
+    while at != NONE {
+        if j.own(at, k)? is .Some(s) { return .Some(s) }
+        if j.objs[at.to_u64()].kind is .Proxy { .. } { return if j.proxy_has(at, k)? { .Some(Slot { v: j.proxy_get(at, k, .Obj(at))? }) } else { .None } }
+        // An index past the end of a typed array ends the search.
+        if is_index(k) && j.objs[at.to_u64()].kind is .View { of, .. } { if of != VIEW_DATA { return .None } }
+        at = j.objs[at.to_u64()].proto
+        hops += 1
+        if hops > 100_000 { return .None }
+    }
+    .None
+}
+
+pub fn Js.has(mut j: Js, o: u32, k: u64) -> bool fails { Stop } {
+    let at = o
+    while at != NONE {
+        if j.objs[at.to_u64()].kind is .Proxy { .. } { return j.proxy_has(at, k)? }
+        if j.own(at, k)? is .Some(_) { return true }
+        at = j.objs[at.to_u64()].proto
+    }
+    false
+}
+
+pub fn Js.get_from(mut j: Js, o: u32, k: u64, this: Val) -> Val fails { Stop } {
+    let at = o
+    while at != NONE {
+        let n = at.to_u64()
+        // The common cases, without building a slot.
+        if j.objs[n].kind is .Plain | .Func { .. } && j.objs[n].flags & LAZY == 0 {
+            let i = j.objs[n].find(k)
+            if i != NO {
+                let s = j.objs[n].slots[i]
+                if s.flags & ACCESS == 0 { return s.v }
+                return if s.v is .Undef { .Undef } else { j.call(s.v, this, [])? }
+            }
+            at = j.objs[n].proto
+            continue
+        }
+        if j.objs[n].kind is .Proxy { .. } { return j.proxy_get(at, k, this)? }
+        if j.own(at, k)? is .Some(s) {
+            if s.flags & ACCESS == 0 { return s.v }
+            return if s.v is .Undef { .Undef } else { j.call(s.v, this, [])? }
+        }
+        if is_index(k) && j.objs[n].kind is .View { of, .. } { if of != VIEW_DATA { return .Undef } }
+        at = j.objs[n].proto
+    }
+    .Undef
+}
+
+/// `v[k]` for any value.
+pub fn Js.get(mut j: Js, v: Val, k: u64) -> Val fails { Stop } {
+    match v {
+        .Obj(o) => j.get_from(o, k, v)?
+        .Str(s) => {
+            if k == K_length { return .Num(j.str_len(s).to_f64()) }
+            if is_index(k) && (k & 0xFFFF_FFFF) < j.str_len(s) { return j.char_at(s, k & 0xFFFF_FFFF) }
+            j.get_from(j.protos[P_String], k, v)?
+        }
+        .Num(_) => j.get_from(j.protos[P_Number], k, v)?
+        .Bool(_) => j.get_from(j.protos[P_Boolean], k, v)?
+        .Sym(_) => j.get_from(j.protos[P_Symbol], k, v)?
+        .Big(_) => j.get_from(j.protos[P_BigInt], k, v)?
+        _ => fail j.type_error("Cannot read properties of ${nothing_name(v)}${if k == K_empty { "" } else { " (reading '${j.key_text(k)}')" }}")
+    }
+}
+
+fn nothing_name(v: Val) -> str { if v is .Null { "null" } else { "undefined" } }
+
+pub fn Js.at(mut j: Js, o: u32, name: str) -> Val fails { Stop } { j.get_from(o, j.intern(name).to_u64(), .Obj(o))? }
+
+pub fn Js.key_text(mut j: Js, k: u64) -> str {
+    if is_index(k) { return "${k & 0xFFFF_FFFF}" }
+    if is_sym(k) {
+        let s = k & 0xFFFF_FFFF
+        return if j.syms[s].text is .Str(t) { "Symbol(${j.text(t)})" } else { "Symbol()" }
+    }
+    j.atoms.str(k.to_u32())
+}
+
+/// The value a key stands for: a string or a symbol.
+pub fn Js.key_val(mut j: Js, k: u64) -> Val {
+    if is_sym(k) { return .Sym((k & 0xFFFF_FFFF).to_u32()) }
+    if is_index(k) { return j.str("${k & 0xFFFF_FFFF}") }
+    j.atom_val(k.to_u32())
+}
+
+/// Assignment. Answers false when the property refuses it.
+pub fn Js.set_on(mut j: Js, o: u32, k: u64, v: Val, this: Val) -> bool fails { Stop } {
+    let n = o.to_u64()
+    if this is .Obj(r) {
+        if r == o {
+            match j.objs[n].kind {
+                .Plain | .Func { .. } => {
+                    let i = j.objs[n].find(k)
+                    if i != NO && j.objs[n].slots[i].flags & (ACCESS | WRITE) == WRITE {
+                        j.objs[n].slots[i].v = v
+                        return true
+                    }
+                }
+                .Array(len) => {
+                    if is_index(k) {
+                        let i = k & 0xFFFF_FFFF
+                        if i < j.objs[n].elems.len() {
+                            if !(j.objs[n].elems[i] is .Hole) {
+                                j.objs[n].elems[i] = v
+                                return true
+                            }
+                        } else if i == len.to_u64() && i == j.objs[n].elems.len() && j.objs[n].flags & (FIXED | SPARSE | LENGTH_FIXED) == 0 && i < 0xFFFF_FFFE {
+                            j.objs[n].elems.push(v)
+                            j.objs[n].kind = .Array(len + 1)
+                            return true
+                        }
+                    }
+                }
+                .Host { what, id } => {
+                    if j.host_set(what, id, o, k, v)? { return true }
+                }
+                _ => {}
+            }
+        }
+    }
+    let at = o
+    while at != NONE {
+        if j.objs[at.to_u64()].kind is .Proxy { .. } { return j.proxy_set(at, k, v, this)? }
+        if j.own(at, k)? is .Some(s) {
+            if s.flags & ACCESS != 0 {
+                if s.set == NONE { return false }
+                let _ = j.call(.Obj(s.set), this, [v])?
+                return true
+            }
+            if s.flags & WRITE == 0 { return false }
+            break
+        }
+        at = j.objs[at.to_u64()].proto
+    }
+    let .Obj(r) = this else { return false }
+    if j.own(r, k)? is .Some(s) {
+        if s.flags & ACCESS != 0 || s.flags & WRITE == 0 { return false }
+        return j.define(r, k, Slot { v, set: NONE, flags: s.flags })?
+    }
+    j.define(r, k, Slot { v })?
+}
+
+pub fn Js.set(mut j: Js, v: Val, k: u64, x: Val, strict: bool) fails { Stop } {
+    let ok = match v {
+        .Obj(o) => j.set_on(o, k, x, v)?
+        .Undef | .Null | .Hole => fail j.type_error("Cannot set properties of ${nothing_name(v)} (setting '${j.key_text(k)}')")
+        _ => {
+            let o = j.to_obj(v)?
+            j.set_on(j.objs[o.to_u64()].proto, k, x, v)?
+        }
+    }
+    if ok || !strict { return }
+    let what = j.key_text(k)
+    if v is .Obj(o) {
+        if j.lookup(o, k)? is .Some(s) {
+            if s.flags & ACCESS != 0 { fail j.type_error("Cannot set property $what of ${j.brief(v)} which has only a getter") }
+            fail j.type_error("Cannot assign to read only property '$what' of object '${j.brief(v)}'")
+        }
+        fail j.type_error("Cannot add property $what, object is not extensible")
+    }
+    fail j.type_error("Cannot create property '$what' on ${j.type_name(v)} '${j.brief(v)}'")
+}
+
+/// Sets a named property of an object made here.
+pub fn Js.put(mut j: Js, o: u32, name: str, v: Val) {
+    let k = j.intern(name).to_u64()
+    let n = o.to_u64()
+    let i = j.objs[n].find(k)
+    if i == NO { j.objs[n].add(k, Slot { v }) } else { j.objs[n].slots[i] = Slot { v } }
+}
+
+fn Js.put_hidden(mut j: Js, o: u32, k: u64, v: Val, flags: u8) {
+    if j.objs[o.to_u64()].flags & LAZY != 0 { j.settle(o) }
+    let n = o.to_u64()
+    let i = j.objs[n].find(k)
+    if i == NO { j.objs[n].add(k, Slot { v, flags }) } else { j.objs[n].slots[i] = Slot { v, flags } }
+}
+
+/// Moves the elements of an array among its properties, where they can have attributes.
+fn Js.spread_out(mut j: Js, n: u64) {
+    if j.objs[n].flags & SPARSE != 0 && j.objs[n].elems.len() == 0 { return }
+    let vs = std.mem.replace(mut j.objs[n].elems, [])
+    for i in 0..vs.len() { if !(vs[i] is .Hole) { j.objs[n].add(key_index(i.to_u32()), Slot { v: vs[i] }) } }
+    j.objs[n].flags |= SPARSE
+}
+
+/// Creates or replaces an own property as it stands, with no regard for prototypes. Answers
+/// false when the object refuses.
+pub fn Js.define(mut j: Js, o: u32, k: u64, s: Slot) -> bool fails { Stop } {
+    let n = o.to_u64()
+    if j.objs[n].flags & LAZY != 0 { j.settle(o) }
+    match j.objs[n].kind {
+        .Array(len) => {
+            if k == K_length {
+                if s.v is .Hole { return true }
+                let want = j.to_num(s.v)?
+                let m = want.to_u32()
+                if m.to_f64() != want { fail j.range_error("Invalid array length") }
+                if m != len && j.objs[n].flags & LENGTH_FIXED != 0 { return false }
+                if s.flags & WRITE == 0 {
+                    let ok = j.resize(n, m)
+                    j.objs[n].flags |= LENGTH_FIXED
+                    return ok
+                }
+                return j.resize(n, m)
+            }
+            if is_index(k) {
+                let i = k & 0xFFFF_FFFF
+                if i >= len.to_u64() && j.objs[n].flags & LENGTH_FIXED != 0 { return false }
+                let have = j.objs[n].elems.len()
+                if j.objs[n].flags & SPARSE == 0 && s.flags == PLAIN && i < have + 4096 {
+                    if i < have {
+                        if j.objs[n].elems[i] is .Hole { if j.objs[n].flags & FIXED != 0 { return false } }
+                        j.objs[n].elems[i] = s.v
+                        return true
+                    }
+                    if j.objs[n].flags & FIXED != 0 { return false }
+                    while j.objs[n].elems.len() < i { j.objs[n].elems.push(.Hole) }
+                    j.objs[n].elems.push(s.v)
+                } else {
+                    j.spread_out(n)
+                    if !j.define_named(n, k, s) { return false }
+                }
+                if i >= len.to_u64() { j.objs[n].kind = .Array(i.to_u32() + 1) }
+                return true
+            }
+        }
+        .Wrap => {
+            if j.objs[n].elems[0] is .Str(t) { if k == K_length || (is_index(k) && (k & 0xFFFF_FFFF) < j.str_len(t)) { return false } }
+        }
+        .View { of, .. } => {
+            if is_index(k) && of != VIEW_DATA { return j.view_set(o, k & 0xFFFF_FFFF, s.v)? }
+        }
+        .Proxy { .. } => return j.proxy_define(o, k, s)?
+        _ => {}
+    }
+    j.define_named(n, k, s)
+}
+
+fn Js.define_named(mut j: Js, n: u64, k: u64, s: Slot) -> bool {
+    let i = j.objs[n].find(k)
+    if i != NO {
+        j.objs[n].slots[i] = s
+        return true
+    }
+    if j.objs[n].flags & FIXED != 0 { return false }
+    j.made += 1
+    j.objs[n].add(k, s)
+    true
+}
+
+/// Changes an array's length.
+fn Js.resize(mut j: Js, n: u64, m: u32) -> bool {
+    let have = j.objs[n].elems.len()
+    if m.to_u64() < have { j.objs[n].elems.truncate(m.to_u64()) }
+    if j.objs[n].flags & SPARSE != 0 {
+        let stuck: u32 = m
+        for i in 0..j.objs[n].keys.len() {
+            let k = j.objs[n].keys[i]
+            if is_index(k) && (k & 0xFFFF_FFFF) >= stuck.to_u64() && j.objs[n].slots[i].flags & CONFIG == 0 { stuck = (k & 0xFFFF_FFFF).to_u32() + 1 }
+        }
+        let i = j.objs[n].keys.len()
+        while i > 0 {
+            i -= 1
+            let k = j.objs[n].keys[i]
+            if is_index(k) && (k & 0xFFFF_FFFF) >= stuck.to_u64() { j.objs[n].drop_at(i) }
+        }
+        j.objs[n].kind = .Array(stuck)
+        return stuck == m
+    }
+    if m.to_u64() > have {
+        if m <= 5_000_000 && m.to_u64() < have * 2 + 100_000 { while j.objs[n].elems.len() < m.to_u64() { j.objs[n].elems.push(.Hole) } } else { j.objs[n].flags |= SPARSE }
+    }
+    j.objs[n].kind = .Array(m)
+    true
+}
+
+/// Deletes an own property. Answers false when it is fixed.
+pub fn Js.remove(mut j: Js, o: u32, k: u64) -> bool fails { Stop } {
+    let n = o.to_u64()
+    let .Some(s) = j.own(o, k)? else {
+        if j.objs[n].kind is .Proxy { .. } { return j.proxy_delete(o, k)? }
+        return true
+    }
+    match j.objs[n].kind {
+        .Proxy { .. } => return j.proxy_delete(o, k)?
+        .Array(_) => {
+            if is_index(k) && (k & 0xFFFF_FFFF) < j.objs[n].elems.len() {
+                if j.objs[n].flags & FIXED != 0 && s.flags & CONFIG == 0 { return false }
+                j.objs[n].elems[k & 0xFFFF_FFFF] = .Hole
+                return true
+            }
+        }
+        .Host { what, id } => { if j.host_delete(what, id, k) { return true } }
+        _ => {}
+    }
+    if s.flags & CONFIG == 0 { return false }
+    let i = j.objs[n].find(k)
+    if i != NO { j.objs[n].drop_at(i) }
+    true
+}
+
+/// Own keys in the order the language lists them: indices, names, symbols.
+pub fn Js.own_keys(mut j: Js, o: u32) -> Vec<u64> fails { Stop } {
+    let n = o.to_u64()
+    if j.objs[n].flags & LAZY != 0 { j.settle(o) }
+    let out: Vec<u64> = []
+    match j.objs[n].kind {
+        .Array(_) => { for i in 0..j.objs[n].elems.len() { if !(j.objs[n].elems[i] is .Hole) { out.push(key_index(i.to_u32())) } } }
+        .Wrap => { if j.objs[n].elems[0] is .Str(s) { for i in 0..j.str_len(s) { out.push(key_index(i.to_u32())) } } }
+        .View { of, len, .. } => { if of != VIEW_DATA { for i in 0..len { out.push(key_index(i)) } } }
+        .Proxy { .. } => return j.proxy_keys(o)?
+        .Host { what, id } => out = j.host_keys(what, id)
+        _ => {}
+    }
+    let idx: Vec<u64> = []
+    for k in j.objs[n].keys { if is_index(k) { idx.push(k) } }
+    idx.sort()
+    out.append_copy(idx)
+    if j.objs[n].kind is .Array(_) { out.push(K_length) }
+    if j.objs[n].kind is .Wrap { if j.objs[n].elems[0] is .Str(_) { out.push(K_length) } }
+    for k in j.objs[n].keys { if k < KEY_INDEX { out.push(k) } }
+    for k in j.objs[n].keys { if is_sym(k) { if !j.syms[k & 0xFFFF_FFFF].private { out.push(k) } } }
+    out
+}
+
+// Errors.
+
+/// Makes an exception current. Used as `fail j.type_error("...")`.
+pub fn Js.error(mut j: Js, proto: u64, msg: str) -> Stop {
+    let o = j.new_error(proto, msg)
+    j.exc = .Obj(o)
+    .Throw
+}
+
+pub fn Js.new_error(mut j: Js, proto: u64, msg: str) -> u32 {
+    let o = j.make(.Error, j.protos[proto])
+    let m = j.str(msg)
+    j.objs[o.to_u64()].add(K_message, Slot { v: m, flags: HIDDEN })
+    j.add_stack(o)
+    o
+}
+
+/// Notes where an error was made: `line` text for messages, and `stack`.
+fn Js.add_stack(mut j: Js, o: u32) {
+    let s: str = ""
+    let shown: u64 = 0
+    let i = j.frames.len()
+    while i > 0 && shown < 10 {
+        i -= 1
+        let c = j.frames[i].code.to_u64()
+        let pc = if i + 1 == j.frames.len() { j.pc } else { j.frames[i].pc.to_u64() }
+        let line = j.line_of(c, pc)
+        s.push("\n    at ")
+        let n = j.atoms.str(j.codes[c].name)
+        s.push(if n == "" { "<anonymous>" } else { n })
+        s.push(":$line")
+        shown += 1
+    }
+    let v = j.str(s)
+    j.objs[o.to_u64()].add(K_stack, Slot { v, flags: HIDDEN })
+}
+
+fn Js.line_of(j: Js, c: u64, pc: u64) -> u64 {
+    let at: u32 = 0
+    for l in j.codes[c].lines { if l.0.to_u64() <= pc { at = l.1 } }
+    let src = j.codes[c].source.to_u64()
+    let n: u64 = 1
+    for i in 0..std.num.min(at.to_u64(), j.sources[src].len()) { if j.sources[src][i] == 10 || (j.sources[src][i] == 13 && !(i + 1 < j.sources[src].len() && j.sources[src][i + 1] == 10)) { n += 1 } }
+    n
+}
+
+pub fn Js.type_error(mut j: Js, msg: str) -> Stop { j.error(P_TypeError, msg) }
+pub fn Js.range_error(mut j: Js, msg: str) -> Stop { j.error(P_RangeError, msg) }
+pub fn Js.ref_error(mut j: Js, msg: str) -> Stop { j.error(P_ReferenceError, msg) }
+pub fn Js.syntax_error(mut j: Js, msg: str) -> Stop { j.error(P_SyntaxError, msg) }
+
+pub fn Js.throw(mut j: Js, v: Val) -> Stop {
+    j.exc = v
+    .Throw
+}
+
+pub fn Js.halt(mut j: Js, why: str) -> Stop {
+    j.halted = why.clone()
+    .Halt
+}
+
+/// What a message calls a value: `#<Object>`, `abc`, `[object Array]`.
+fn Js.brief(mut j: Js, v: Val) -> str {
+    match v {
+        .Obj(o) => {
+            if j.objs[o.to_u64()].kind is .Array(_) { return "[object Array]" }
+            if j.callable(v) { return j.function_text(o) }
+            "#<${j.class_name(o)}>"
+        }
+        .Str(s) => j.text(s)
+        .Sym(s) => j.key_text(KEY_SYM | s.to_u64())
+        _ => j.show(v)
+    }
+}
+
+/// Like `brief`, with quotes around text.
+fn Js.quoted(mut j: Js, v: Val) -> str { if v is .Str(_) { "\"${j.brief(v)}\"" } else { j.brief(v) } }
+
+pub fn Js.class_name(mut j: Js, o: u32) -> str {
+    let c = j.lookup(o, K_constructor) catch { _ => .None }
+    if c is .Some(s) {
+        if s.v is .Obj(f) {
+            let n = j.own(f, K_name) catch { _ => .None }
+            if n is .Some(m) { if m.v is .Str(t) { if j.str_len(t) > 0 { return j.text(t) } } }
+        }
+    }
+    "Object"
+}
+
+// Collection.
+
+fn Js.mark_all(mut j: Js) {
+    let todo: Vec<Val> = []
+    let envs: Vec<u32> = [j.env]
+    todo.append_copy(j.stack)
+    todo.append_copy(j.roots)
+    todo.push(.Obj(cp(j.global)))
+    todo.push(cp(j.exc))
+    todo.push(cp(j.target))
+    todo.push(cp(j.callee))
+    todo.push(cp(j.last_input))
+    for p in j.protos { todo.push(.Obj(p)) }
+    for p in j.ctors { todo.push(.Obj(p)) }
+    for p in j.lets.values_view() { todo.push(p.0) }
+    for p in j.templates.values_view() { todo.push(.Obj(p)) }
+    for s in j.atom_str { if s != NONE { j.strs[s.to_u64()].mark = true } }
+    for s in j.syms { todo.push(s.text) }
+    for c in j.classes {
+        todo.push(.Obj(c.ctor))
+        todo.push(.Obj(c.proto))
+        for f in c.fields {
+            todo.push(f.key)
+            todo.push(f.f)
+        }
+        for f in c.statics {
+            todo.push(f.key)
+            todo.push(f.f)
+        }
+        for p in c.privates { slot_refs(p.1, mut todo) }
+    }
+    for f in j.frames { frame_refs(f, mut todo, mut envs) }
+    for i in 0..j.jobs.len() { if j.jobs.get(i) is .Some(x) { for v in [x.f, x.this, x.a, x.b, x.c] { todo.push(v) } } }
+    j.host_roots(mut todo)
+    while todo.len() > 0 || envs.len() > 0 {
+        while envs.len() > 0 {
+            let e = envs[envs.len() - 1]
+            envs.truncate(envs.len() - 1)
+            if e == NONE { continue }
+            let k = e.to_u64()
+            if j.envs[k].mark { continue }
+            j.envs[k].mark = true
+            envs.push(j.envs[k].parent)
+            todo.append_copy(j.envs[k].vals)
+            if j.envs[k].with != NONE { todo.push(.Obj(j.envs[k].with)) }
+            if j.envs[k].more != NONE { todo.push(.Obj(j.envs[k].more)) }
+        }
+        if todo.len() == 0 { break }
+        let v = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        match v {
+            .Str(s) => j.mark_text(s)
+            .Obj(o) => {
+                if o == NONE { continue }
+                let n = o.to_u64()
+                if j.objs[n].flags & MARK != 0 { continue }
+                j.objs[n].flags |= MARK
+                if j.objs[n].proto != NONE { todo.push(.Obj(j.objs[n].proto)) }
+                for s in j.objs[n].slots { slot_refs(s, mut todo) }
+                todo.append_copy(j.objs[n].elems)
+                match j.objs[n].kind {
+                    .Func { env, home, .. } => {
+                        envs.push(env)
+                        if home != NONE { todo.push(.Obj(home)) }
+                    }
+                    .Map(t) | .Set(t) | .WeakMap(t) | .WeakSet(t) => {
+                        todo.append_copy(j.tables[t.to_u64()].keys)
+                        todo.append_copy(j.tables[t.to_u64()].vals)
+                    }
+                    .Promise(p) => {
+                        todo.push(j.promises[p.to_u64()].value)
+                        for r in j.promises[p.to_u64()].waits { for v in [r.ok, r.bad, r.next, r.resolve, r.reject] { todo.push(v) } }
+                    }
+                    .Generator(g) => {
+                        let k = g.to_u64()
+                        todo.append_copy(j.gens[k].saved)
+                        todo.push(j.gens[k].resolve)
+                        todo.push(j.gens[k].reject)
+                        if j.gens[k].frame is .Some(f) { frame_refs(f, mut todo, mut envs) }
+                        for q in j.gens[k].queue { for v in [q.1, q.2, q.3] { todo.push(v) } }
+                    }
+                    .Proxy { target, handler } => {
+                        todo.push(.Obj(target))
+                        todo.push(.Obj(handler))
+                    }
+                    .View { buffer, .. } => todo.push(.Obj(buffer))
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn slot_refs(s: Slot, mut todo: Vec<Val>) {
+    todo.push(s.v)
+    if s.set != NONE { todo.push(.Obj(s.set)) }
+}
+
+fn frame_refs(f: Frame, mut todo: Vec<Val>, mut envs: Vec<u32>) {
+    todo.push(.Obj(f.func))
+    todo.push(f.this)
+    todo.push(f.target)
+    envs.push(f.env)
+    for t in f.tries { envs.push(t.env) }
+}
+
+fn Js.mark_text(mut j: Js, s: u32) {
+    let todo: Vec<u32> = [s]
+    while todo.len() > 0 {
+        let k = todo[todo.len() - 1].to_u64()
+        todo.truncate(todo.len() - 1)
+        if j.strs[k].mark { continue }
+        j.strs[k].mark = true
+        if j.strs[k].a != NONE {
+            todo.push(j.strs[k].a)
+            todo.push(j.strs[k].b)
+        }
+    }
+}
+
+/// Frees what nothing refers to.
+pub fn Js.gc(mut j: Js) {
+    j.mark_all()
+    let live: u64 = 0
+    j.free_strs.clear()
+    for i in 0..j.strs.len() {
+        if j.strs[i].mark {
+            j.strs[i].mark = false
+            live += 1 + j.strs[i].u.len() / 32
+        } else {
+            j.strs[i] = Str { u: [], a: NONE, b: NONE, len: 0, atom: NONE, mark: false }
+            j.free_strs.push(i.to_u32())
+        }
+    }
+    j.free_envs.clear()
+    for i in 0..j.envs.len() {
+        if j.envs[i].mark {
+            j.envs[i].mark = false
+            live += 1
+        } else {
+            j.envs[i].vals = []
+            j.free_envs.push(i.to_u32())
+        }
+    }
+    j.free_objs.clear()
+    for i in 0..j.objs.len() {
+        if j.objs[i].flags & MARK != 0 {
+            j.objs[i].flags = j.objs[i].flags & ~MARK
+            live += 2
+            continue
+        }
+        if j.objs[i].flags & FREE == 0 {
+            match j.objs[i].kind {
+                .Map(t) | .Set(t) | .WeakMap(t) | .WeakSet(t) => {
+                    j.tables[t.to_u64()] = Table { keys: [], vals: [], index: Map.new(), live: 0 }
+                    j.free_tables.push(t)
+                }
+                .Promise(p) => {
+                    j.promises[p.to_u64()].waits = []
+                    j.free_promises.push(p)
+                }
+                .Generator(g) => {
+                    j.free_gens.push(g)
+                    j.gens[g.to_u64()].saved = []
+                    j.gens[g.to_u64()].frame = .None
+                }
+                .Buffer(b) => {
+                    j.buffers[b.to_u64()] = []
+                    j.free_buffers.push(b)
+                }
+                _ => {}
+            }
+            j.objs[i] = JObj { proto: NONE, kind: .Plain, flags: FREE, keys: [], slots: [], hash: [], elems: [] }
+        }
+        j.free_objs.push(i.to_u32())
+    }
+    j.made = 0
+    j.room = std.num.max(live * 2, 400_000)
+}

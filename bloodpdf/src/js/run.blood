@@ -1,0 +1,1665 @@
+/// JavaScript: the machine that runs compiled code.
+namespace bloodpdf.js
+
+/// How deep native code and scripts may call each other before the machine's own stack is at risk.
+const NESTING: u64 = 300
+
+fn Js.pop(mut j: Js) -> Val {
+    let n = j.stack.len() - 1
+    let v = j.stack[n]
+    j.stack.truncate(n)
+    v
+}
+
+fn Js.top(j: Js) -> Val { j.stack[j.stack.len() - 1] }
+
+/// The value `n` places below the top.
+fn Js.under(j: Js, n: u64) -> Val { j.stack[j.stack.len() - 1 - n] }
+
+fn Js.set_top(mut j: Js, v: Val) {
+    let n = j.stack.len() - 1
+    j.stack[n] = v
+}
+
+/// Drops `n` values and pushes `v`.
+fn Js.fold(mut j: Js, n: u64, v: Val) {
+    let k = j.stack.len() - n
+    j.stack.truncate(k)
+    j.stack.push(v)
+}
+
+pub fn Js.arg(j: Js, a: Args, i: u64) -> Val {
+    if i >= a.n { return .Undef }
+    j.stack[a.at + i]
+}
+
+/// What a native function was made to remember.
+fn Js.kept(j: Js, i: u64) -> Val {
+    if j.stack.len() == 0 { return .Undef }
+    if j.callee is .Obj(o) { if i < j.objs[o.to_u64()].elems.len() { return j.objs[o.to_u64()].elems[i] } }
+    .Undef
+}
+
+/// Calls a function from native code.
+pub fn Js.call(mut j: Js, f: Val, this: Val, args: [Val]) -> Val fails { Stop } {
+    let at = j.stack.len()
+    j.stack.push(this)
+    j.stack.push(f)
+    for a in args { j.stack.push(a) }
+    j.call_at(at, .Undef, false)?
+}
+
+/// Calls `o[name](...)`.
+pub fn Js.invoke(mut j: Js, o: Val, k: u64, args: [Val]) -> Val fails { Stop } {
+    let f = j.get(o, k)?
+    if !j.callable(f) { fail j.type_error("${j.brief(o)}.${j.key_text(k)} is not a function") }
+    j.call(f, o, args)?
+}
+
+pub fn Js.construct(mut j: Js, f: Val, args: [Val], target: Val) -> Val fails { Stop } {
+    let at = j.stack.len()
+    j.stack.push(.Hole)
+    j.stack.push(f)
+    for a in args { j.stack.push(a) }
+    j.call_at(at, target, true)?
+}
+
+/// Calls what lies on the stack from `at` on, and waits for the result.
+fn Js.call_at(mut j: Js, at: u64, target: Val, made: bool) -> Val fails { Stop } {
+    let depth = j.frames.len()
+    let done = try j.enter(at, target, made)
+    match done {
+        .Ok(finished) => { if finished { return j.pop() } }
+        .Err(e) => {
+            j.stack.truncate(at)
+            fail e
+        }
+    }
+    let r = try j.run(depth)
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            j.stack.truncate(at)
+            fail e
+        }
+    }
+}
+
+fn Js.is_ctor(j: Js, v: Val) -> bool {
+    let .Obj(o) = v else { return false }
+    match j.objs[o.to_u64()].kind {
+        .Func { code, .. } => {
+            let c = code.to_u64()
+            (j.codes[c].kind is .Normal | .Ctor | .Derived) && !j.codes[c].is_async && !j.codes[c].is_gen
+        }
+        .Native(_) => j.objs[o.to_u64()].flags & CLASS_CTOR != 0
+        .Bound => j.is_ctor(j.objs[o.to_u64()].elems[0])
+        .Proxy { target, .. } => j.is_ctor(.Obj(target))
+        _ => false
+    }
+}
+
+/// Starts a call: `stack[at]` is `this`, then the function and its arguments. Answers true when
+/// it is over already, with the result in their place; false when a frame was pushed.
+fn Js.enter(mut j: Js, at: u64, target: Val, made: bool) -> bool fails { Stop } {
+    let f = j.stack[at + 1]
+    let n = j.stack.len() - at - 2
+    let .Obj(o) = f else { fail j.not_callable(f, made) }
+    if j.steps == 0 { fail j.halt("the script ran too long") }
+    j.steps -= 1
+    match j.objs[o.to_u64()].kind {
+        .Func { code, env, .. } => {
+            let c = code.to_u64()
+            let kind = j.codes[c].kind
+            if j.frames.len() > 6000 { fail j.range_error("Maximum call stack size exceeded") }
+            let this = j.stack[at]
+            if made {
+                if !(kind is .Normal | .Ctor | .Derived) || j.codes[c].is_async || j.codes[c].is_gen { fail j.not_callable(f, true) }
+                if !(kind is .Derived) {
+                    let p = j.proto_for(target, P_Object)?
+                    this = .Obj(j.make(.Plain, p))
+                    if kind is .Ctor { j.init_fields(this, o)? }
+                }
+            } else {
+                if kind is .Ctor | .Derived { fail j.type_error("Class constructor ${j.atoms.str(j.codes[c].name)} cannot be invoked without 'new'") }
+                if !j.codes[c].strict && !(kind is .Arrow) {
+                    if is_nothing(this) || this is .Hole { this = .Obj(cp(j.global)) } else if !(this is .Obj(_)) { this = .Obj(j.wrap(this)) }
+                }
+            }
+            if j.frames.len() > 0 { j.save() }
+            let base = j.stack.len()
+            let params = j.codes[c].params.to_u64()
+            let locals = j.codes[c].locals.to_u64()
+            for i in 0..locals {
+                let v: Val = if i < params && i < n { j.stack[at + 2 + i] } else { .Undef }
+                j.stack.push(v)
+            }
+            j.frames.push(Frame { code, func: o, env, this, target, start: at, args: n.to_u32(), base, pc: 0, tries: [], made, gen: NONE })
+            j.pc = 0
+            j.base = base
+            j.code = c
+            j.env = env
+            false
+        }
+        .Native(id) => {
+            if made && j.objs[o.to_u64()].flags & CLASS_CTOR == 0 { fail j.not_callable(f, true) }
+            if j.nested > NESTING { fail j.range_error("Maximum call stack size exceeded") }
+            let (t0, c0) = (cp(j.target), cp(j.callee))
+            j.target = if made { target } else { .Undef }
+            j.callee = f
+            let this = j.stack[at]
+            if this is .Hole { this = .Undef }
+            j.nested += 1
+            let r = try j.native(id, this, Args { at: at + 2, n })
+            j.nested -= 1
+            j.target = t0
+            j.callee = c0
+            let v = r?
+            j.stack.truncate(at)
+            j.stack.push(v)
+            true
+        }
+        .Bound => {
+            let xs = j.objs[o.to_u64()].elems.clone()
+            let more = j.stack.view_of()[at + 2..].to_vec()
+            j.stack.truncate(at)
+            j.stack.push(if made { .Hole } else { xs[1] })
+            j.stack.push(xs[0])
+            for x in xs[2..] { j.stack.push(x) }
+            j.stack.append_copy(more)
+            let t = target
+            if target is .Obj(q) { if q == o { t = xs[0] } }
+            j.enter(at, t, made)?
+        }
+        .Proxy { .. } => {
+            let v = j.proxy_call(o, at, target, made)?
+            j.stack.truncate(at)
+            j.stack.push(v)
+            true
+        }
+        _ => fail j.not_callable(f, made)
+    }
+}
+
+/// The prototype for what `new target` makes.
+pub fn Js.proto_for(mut j: Js, target: Val, other: u64) -> u32 fails { Stop } {
+    if target is .Obj(t) { if j.get_from(t, K_prototype, target)? is .Obj(p) { return p } }
+    j.protos[other]
+}
+
+fn Js.not_callable(mut j: Js, f: Val, made: bool) -> Stop {
+    // The call's own instruction says what it was called.
+    let text = j.quoted(f)
+    if j.frames.len() > 0 && j.pc > 0 { for c in j.codes[j.code].calls { if c.0.to_u64() == j.pc - 1 { text = j.atoms.str(c.1) } } }
+    j.type_error(if made { "$text is not a constructor" } else { "$text is not a function" })
+}
+
+fn Js.save(mut j: Js) {
+    let n = j.frames.len() - 1
+    j.frames[n].pc = j.pc.to_u32()
+    j.frames[n].env = j.env
+}
+
+/// Makes the top frame current again.
+fn Js.restore(mut j: Js) {
+    if j.frames.len() == 0 { return }
+    let n = j.frames.len() - 1
+    j.pc = j.frames[n].pc.to_u64()
+    j.env = j.frames[n].env
+    j.base = j.frames[n].base
+    j.code = j.frames[n].code.to_u64()
+}
+
+fn Js.pop_frame(mut j: Js) -> Frame {
+    let f = j.frames.pop() catch { _ => return Frame { code: 0, func: 0, env: NONE, this: .Undef, target: .Undef, start: 0, args: 0, base: 0, pc: 0, tries: [], made: false, gen: NONE } }
+    j.restore()
+    f
+}
+
+/// Runs until only `until` frames are left, and answers what the last one returned.
+fn Js.run(mut j: Js, until: u64) -> Val fails { Stop } {
+    j.nested += 1
+    if j.nested > NESTING {
+        j.nested -= 1
+        while j.frames.len() > until { let _ = j.pop_frame() }
+        fail j.range_error("Maximum call stack size exceeded")
+    }
+    while true {
+        let r = try j.go(until)
+        match r {
+            .Ok(v) => {
+                j.nested -= 1
+                return v
+            }
+            .Err(e) => {
+                if e is .Halt || !j.unwind(until) {
+                    if e is .Halt { while j.frames.len() > until { let _ = j.pop_frame() } }
+                    j.nested -= 1
+                    fail e
+                }
+            }
+        }
+    }
+    .Undef
+}
+
+/// Finds the handler for the current exception. Answers false when these frames have none.
+fn Js.unwind(mut j: Js, until: u64) -> bool {
+    while j.frames.len() > until {
+        let n = j.frames.len() - 1
+        let k = j.frames[n].tries.len()
+        if k > 0 {
+            let h = j.frames[n].tries[k - 1]
+            j.frames[n].tries.truncate(k - 1)
+            j.pc = h.pc.to_u64()
+            j.env = h.env
+            j.stack.truncate(j.base + h.sp.to_u64())
+            j.stack.push(cp(j.exc))
+            return true
+        }
+        let f = j.pop_frame()
+        j.stack.truncate(f.start)
+    }
+    false
+}
+
+fn Js.new_env(mut j: Js, scope: u32, n: u64, fill: Val) -> u32 {
+    j.made += 1
+    let e = Env { parent: cp(j.env), scope, vals: Vec.filled(n, fill), with: NONE, more: NONE, mark: false }
+    match j.free_envs.pop() ?? NONE {
+        NONE => {
+            j.envs.push(e)
+            j.envs.len().to_u32() - 1
+        }
+        k => {
+            j.envs[k.to_u64()] = e
+            k
+        }
+    }
+}
+
+fn Js.env_up(j: Js, up: u32) -> u64 {
+    let e = j.env
+    for _ in 0..up { e = j.envs[e.to_u64()].parent }
+    e.to_u64()
+}
+
+fn Js.unset(mut j: Js, a: u32) -> Stop {
+    if a == K_this { return j.ref_error("Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
+    j.ref_error("Cannot access '${j.atoms.str(a)}' before initialization")
+}
+
+fn Js.global_get(mut j: Js, a: u32, soft: bool) -> Val fails { Stop } {
+    if j.lets.len() > 0 {
+        if j.lets.get_view(a) is .Some(p) {
+            let v = p.0
+            if v is .Hole { fail j.unset(a) }
+            return v
+        }
+    }
+    let g = j.global.to_u64()
+    let i = j.objs[g].find(a.to_u64())
+    if i != NO {
+        let s = j.objs[g].slots[i]
+        if s.flags & ACCESS == 0 { return s.v }
+    }
+    if j.lookup(cp(j.global), a.to_u64())? is .Some(s) {
+        if s.flags & ACCESS == 0 { return s.v }
+        return if s.v is .Undef { .Undef } else { j.call(s.v, .Obj(cp(j.global)), [])? }
+    }
+    if j.host_global(a)? is .Some(v) { return v }
+    if soft { return .Undef }
+    fail j.ref_error("${j.atoms.str(a)} is not defined")
+}
+
+fn Js.global_set(mut j: Js, a: u32, v: Val, strict: bool) fails { Stop } {
+    if j.lets.len() > 0 {
+        if j.lets.get_view(a) is .Some(p) {
+            let old = p.0
+            let fixed = p.1
+            if old is .Hole { fail j.unset(a) }
+            if fixed { fail j.type_error("Assignment to constant variable.") }
+            j.lets.insert(a, (v, false))
+            return
+        }
+    }
+    if j.host_set_global(a, v)? { return }
+    if strict && !j.has(cp(j.global), a.to_u64())? { fail j.ref_error("${j.atoms.str(a)} is not defined") }
+    j.set(.Obj(cp(j.global)), a.to_u64(), v, strict)?
+}
+
+/// Where a name is found when that can only be known at run time.
+priv enum Spot { Slot(u64, u64), Object(u32), Global }
+
+fn Js.spot(mut j: Js, a: u32) -> Spot fails { Stop } {
+    let e = j.env
+    while e != NONE {
+        let k = e.to_u64()
+        let w = j.envs[k].with
+        if w != NONE {
+            if j.has(w, a.to_u64())? {
+                let block = j.get_from(w, KEY_SYM | SYM_unscopables, .Obj(w))?
+                let hidden = false
+                if block is .Obj(b) {
+                    let x = j.get_from(b, a.to_u64(), block)?
+                    hidden = j.truthy(x)
+                }
+                if !hidden { return .Object(w) }
+            }
+        } else {
+            let names = j.scopes[j.envs[k].scope.to_u64()].heap_names.view_of()
+            for i in 0..names.len() { if names[i] == a { return .Slot(k, i) } }
+            if j.envs[k].more != NONE { if j.objs[j.envs[k].more.to_u64()].find(a.to_u64()) != NO { return .Object(j.envs[k].more) } }
+        }
+        e = j.envs[k].parent
+    }
+    .Global
+}
+
+/// Attributes as `Object.defineProperty` leaves them for methods and accessors.
+fn Js.define_accessor(mut j: Js, o: u32, k: u64, f: Val, set: bool, flags: u8) fails { Stop } {
+    let s = Slot { v: .Undef, flags: flags | ACCESS }
+    if j.own(o, k)? is .Some(old) { if old.flags & ACCESS != 0 { s = Slot { v: old.v, set: old.set, flags: flags | ACCESS } } }
+    if set { if f is .Obj(x) { s.set = x } } else { s.v = f }
+    let _ = j.define(o, k, s)?
+}
+
+fn Js.set_home(mut j: Js, f: Val, home: Val) {
+    if f is .Obj(o) { if j.objs[o.to_u64()].kind is .Func { code, env, .. } { if home is .Obj(h) { j.objs[o.to_u64()].kind = .Func { code, env, home: h } } } }
+}
+
+fn Js.name_fn(mut j: Js, f: Val, k: u64, prefix: str) {
+    let .Obj(o) = f else { return }
+    // Only a function without a name of its own takes one.
+    if j.objs[o.to_u64()].find(K_name) != NO { return }
+    if j.objs[o.to_u64()].kind is .Func { code, .. } { if j.codes[code.to_u64()].name != K_empty { return } } else { return }
+    let t = if is_sym(k) {
+        let s = j.syms[k & 0xFFFF_FFFF].text
+        if s is .Str(d) { "[${j.text(d)}]" } else { "" }
+    } else { j.key_text(k) }
+    let v = j.str("$prefix$t")
+    j.settle(o)
+    let i = j.objs[o.to_u64()].find(K_name)
+    if i != NO { j.objs[o.to_u64()].slots[i] = Slot { v, flags: CONFIG } }
+}
+
+fn Js.private_get(mut j: Js, o: Val, s: Val) -> Val fails { Stop } {
+    if s is .Sym(n) {
+        if o is .Obj(x) {
+            let i = j.objs[x.to_u64()].find(KEY_SYM | n.to_u64())
+            if i != NO {
+                let p = j.objs[x.to_u64()].slots[i]
+                if p.flags & ACCESS == 0 { return p.v }
+                if p.v is .Undef { fail j.type_error("'${j.private_text(n)}' was defined without a getter") }
+                return j.call(p.v, o, [])?
+            }
+        }
+        fail j.type_error("Cannot read private member ${j.private_text(n)} from an object whose class did not declare it")
+    }
+    .Undef
+}
+
+fn Js.private_text(mut j: Js, n: u32) -> str { if j.syms[n.to_u64()].text is .Str(t) { j.text(t) } else { "#" } }
+
+fn Js.private_set(mut j: Js, o: Val, s: Val, v: Val) fails { Stop } {
+    let .Sym(n) = s else { return }
+    if o is .Obj(x) {
+        let i = j.objs[x.to_u64()].find(KEY_SYM | n.to_u64())
+        if i != NO {
+            let p = j.objs[x.to_u64()].slots[i]
+            if p.flags & ACCESS != 0 {
+                if p.set == NONE { fail j.type_error("'${j.private_text(n)}' was defined without a setter") }
+                let _ = j.call(.Obj(p.set), o, [v])?
+                return
+            }
+            if p.flags & WRITE == 0 { fail j.type_error("Private method '${j.private_text(n)}' is not writable") }
+            j.objs[x.to_u64()].slots[i].v = v
+            return
+        }
+    }
+    fail j.type_error("Cannot write private member ${j.private_text(n)} to an object whose class did not declare it")
+}
+
+/// Runs the field initialisers of the class whose constructor is `f` on a new object.
+fn Js.init_fields(mut j: Js, this: Val, f: u32) fails { Stop } {
+    let .Func { home, .. } = j.objs[f.to_u64()].kind else { return }
+    j.fields_of(this, home)?
+}
+
+fn Js.fields_of(mut j: Js, this: Val, home: u32) fails { Stop } {
+    let c = j.homes.get_cloned(home) ?? NONE
+    if c == NONE { return }
+    let k = c.to_u64()
+    let .Obj(o) = this else { return }
+    for i in 0..j.classes[k].privates.len() {
+        let (s, p) = j.classes[k].privates[i]
+        j.add_private(o, s, p)?
+    }
+    for i in 0..j.classes[k].fields.len() {
+        let x = j.classes[k].fields[i].clone()
+        j.set_field(this, o, x)?
+    }
+}
+
+fn Js.add_private(mut j: Js, o: u32, s: Val, p: Slot) fails { Stop } {
+    if s is .Sym(n) {
+        let key = KEY_SYM | n.to_u64()
+        if j.objs[o.to_u64()].find(key) != NO { fail j.type_error("Cannot initialize ${j.private_text(n)} twice on the same object") }
+        j.objs[o.to_u64()].add(key, p)
+    }
+}
+
+fn Js.set_field(mut j: Js, this: Val, o: u32, x: Field) fails { Stop } {
+    let v: Val = if x.f is .Undef { .Undef } else { j.call(x.f, this, [])? }
+    if x.block { return }
+    if x.private {
+        j.add_private(o, x.key, Slot { v, flags: WRITE })?
+        return
+    }
+    let k = j.to_key(x.key)?
+    j.name_fn(v, k, "")
+    if !j.define(o, k, Slot { v })? { fail j.type_error("Cannot define property ${j.key_text(k)}, object is not extensible") }
+}
+
+fn Js.make_class(mut j: Js, code: u32, derived: bool, base: Val) fails { Stop } {
+    let (up, over) = (j.protos[P_Function], j.protos[P_Object])
+    if derived {
+        if base is .Null { over = NONE } else {
+            if !j.is_ctor(base) { fail j.type_error("Class extends value ${j.show(base)} is not a constructor or null") }
+            if base is .Obj(b) {
+                up = b
+                match j.get_from(b, K_prototype, base)? {
+                    .Obj(p) => over = p
+                    .Null => over = NONE
+                    v => fail j.type_error("Class extends value does not have valid prototype property ${j.show(v)}")
+                }
+            }
+        }
+    }
+    let p = j.make(.Plain, over)
+    let f = j.make(.Func { code, env: cp(j.env), home: p }, up)
+    let c = code.to_u64()
+    let n = f.to_u64()
+    j.objs[n].add(K_length, Slot { v: .Num(j.codes[c].length.to_f64()), flags: CONFIG })
+    let name = j.atom_val(j.codes[c].name)
+    j.objs[n].add(K_name, Slot { v: name, flags: CONFIG })
+    j.objs[n].add(K_prototype, Slot { v: .Obj(p), flags: 0 })
+    j.objs[p.to_u64()].add(K_constructor, Slot { v: .Obj(f), flags: HIDDEN })
+    j.homes.insert(p, j.classes.len().to_u32())
+    j.classes.push(ClassInfo { fields: [], statics: [], privates: [], ctor: f, proto: p })
+    j.set_top(.Obj(f))
+    j.stack.push(.Obj(p))
+}
+
+fn Js.class_method(mut j: Js, fixed: bool, private: bool, kind: PropKind) fails { Stop } {
+    let f = j.pop()
+    let k = j.pop()
+    let .Obj(p) = j.top() else { return }
+    let .Obj(ctor) = j.under(1) else { return }
+    let to = if fixed { ctor } else { p }
+    j.set_home(f, .Obj(to))
+    if private {
+        let c = (j.homes.get_cloned(p) ?? 0).to_u64()
+        let s = if kind is .Get { Slot { v: f, flags: ACCESS } } else if kind is .Set { Slot { v: .Undef, set: if f is .Obj(x) { x } else { NONE }, flags: ACCESS } } else { Slot { v: f, flags: 0 } }
+        if fixed {
+            if k is .Sym(n) {
+                let i = j.objs[ctor.to_u64()].find(KEY_SYM | n.to_u64())
+                if i != NO { j.objs[ctor.to_u64()].slots[i] = both(j.objs[ctor.to_u64()].slots[i], s) } else { j.objs[ctor.to_u64()].add(KEY_SYM | n.to_u64(), s) }
+            }
+            return
+        }
+        for i in 0..j.classes[c].privates.len() {
+            let (q, old) = j.classes[c].privates[i]
+            if j.strict_eq(q, k) {
+                j.classes[c].privates[i] = (q, both(old, s))
+                return
+            }
+        }
+        j.classes[c].privates.push((k, s))
+        return
+    }
+    let key = j.to_key(k)?
+    if kind is .Get | .Set { j.define_accessor(to, key, f, kind is .Set, CONFIG)? } else if !j.define(to, key, Slot { v: f, flags: HIDDEN })? { fail j.type_error("Cannot redefine property: ${j.key_text(key)}") }
+}
+
+/// A getter and a setter that were declared apart.
+fn both(a: Slot, b: Slot) -> Slot { Slot { v: if b.v is .Undef { a.v } else { b.v }, set: if b.set == NONE { a.set } else { b.set }, flags: ACCESS } }
+
+fn Js.class_field(mut j: Js, fixed: bool, private: bool, block: bool) {
+    let f = j.pop()
+    let k = j.pop()
+    let .Obj(p) = j.top() else { return }
+    let ctor = j.under(1)
+    j.set_home(f, if fixed { ctor } else { .Obj(p) })
+    let c = (j.homes.get_cloned(p) ?? 0).to_u64()
+    let x = Field { key: k, f, private, block }
+    if fixed { j.classes[c].statics.push(x) } else { j.classes[c].fields.push(x) }
+}
+
+fn Js.class_statics(mut j: Js, ctor: Val) fails { Stop } {
+    let .Obj(o) = ctor else { return }
+    let .Func { home, .. } = j.objs[o.to_u64()].kind else { return }
+    let c = (j.homes.get_cloned(home) ?? 0).to_u64()
+    let xs = j.classes[c].statics.clone()
+    for x in xs { j.set_field(ctor, o, x)? }
+}
+
+/// The object `super` looks in, given the home object.
+fn Js.super_base(mut j: Js, home: Val) -> u32 fails { Stop } {
+    let .Obj(h) = home else { fail j.type_error("'super' is not available here") }
+    let p = j.proto_of(h)?
+    if p == NONE { fail j.type_error("Cannot read properties of null") }
+    p
+}
+
+/// Collects the values of any iterable.
+pub fn Js.collect(mut j: Js, v: Val) -> Vec<Val> fails { Stop } {
+    if v is .Obj(o) { if j.plain_array(o)? { return j.objs[o.to_u64()].elems.clone() } }
+    let out: Vec<Val> = []
+    let (it, next) = j.iterate(v)?
+    while j.step(it, next)? is .Some(x) { out.push(x) }
+    out
+}
+
+/// Says if an array iterates in the built-in way and has no gaps.
+fn Js.plain_array(mut j: Js, o: u32) -> bool fails { Stop } {
+    let n = o.to_u64()
+    if !(j.objs[n].kind is .Array(_)) || j.objs[n].flags & SPARSE != 0 { return false }
+    for v in j.objs[n].elems { if v is .Hole { return false } }
+    if j.objs[n].proto != j.protos[P_Array] || j.objs[n].find(KEY_SYM | SYM_iterator) != NO { return false }
+    let f = j.get_from(o, KEY_SYM | SYM_iterator, .Obj(o))?
+    let g = j.get_from(j.protos[P_ArrayIterator], K_next, .Undef)?
+    j.is_native(f, .ArrayValues) && j.is_native(g, .IteratorNext)
+}
+
+fn Js.is_native(j: Js, f: Val, want: Native) -> bool {
+    if f is .Obj(o) { if j.objs[o.to_u64()].kind is .Native(n) { return n == want } }
+    false
+}
+
+/// The iterator of a value and its `next`.
+pub fn Js.iterate(mut j: Js, v: Val) -> (Val, Val) fails { Stop } {
+    let f: Val = if is_nothing(v) { .Undef } else { j.get(v, KEY_SYM | SYM_iterator)? }
+    if !j.callable(f) { fail j.type_error("${if v is .Obj(_) { j.brief(v) } else { j.quoted(v) }} is not iterable") }
+    let it = j.call(f, v, [])?
+    if !(it is .Obj(_)) { fail j.type_error("Result of the Symbol.iterator method is not an object") }
+    let next = j.get(it, K_next)?
+    (it, next)
+}
+
+/// The next value of an iterator, or nothing at its end.
+pub fn Js.step(mut j: Js, it: Val, next: Val) -> Option<Val> fails { Stop } {
+    if it is .Obj(o) {
+        if j.objs[o.to_u64()].kind is .Iter { .. } { if j.is_native(next, .IteratorNext) { return j.iter_step(o)? } }
+    }
+    let r = j.call(next, it, [])?
+    if !(r is .Obj(_)) { fail j.type_error("Iterator result ${j.show(r)} is not an object") }
+    let d = j.get(r, K_done)?
+    if j.truthy(d) { return .None }
+    .Some(j.get(r, K_value)?)
+}
+
+/// Tells an iterator that no more is wanted.
+pub fn Js.close_iter(mut j: Js, it: Val) fails { Stop } {
+    if it is .Undef { return }
+    if it is .Obj(o) { if j.objs[o.to_u64()].kind is .Iter { .. } { return } }
+    let f = j.get(it, K_return)?
+    if is_nothing(f) { return }
+    let r = j.call(f, it, [])?
+    if !(r is .Obj(_)) { fail j.type_error("${j.show(r)} is not an object") }
+}
+
+pub fn Js.iter_result(mut j: Js, v: Val, done: bool) -> Val {
+    let o = j.plain()
+    j.objs[o.to_u64()].add(K_value, Slot { v })
+    j.objs[o.to_u64()].add(K_done, Slot { v: .Bool(done) })
+    .Obj(o)
+}
+
+/// The listed names of an object and its prototypes, as `for ... in` goes through them.
+fn Js.names_for_in(mut j: Js, v: Val) -> Vec<Val> fails { Stop } {
+    let out: Vec<Val> = []
+    if is_nothing(v) { return out }
+    let at = j.to_obj(v)?
+    let seen: Set<u64> = Set.new()
+    while at != NONE {
+        for k in j.own_keys(at)? {
+            if is_sym(k) || seen.contains(k) { continue }
+            let _ = seen.insert(k)
+            if j.own(at, k)? is .Some(s) { if s.flags & ENUM != 0 { out.push(j.key_val(k)) } }
+        }
+        at = j.proto_of(at)?
+    }
+    out
+}
+
+fn Js.eval_direct(mut j: Js, text: Val, scope: u32) -> Val fails { Stop } {
+    let .Str(s) = text else { return text }
+    let src = j.units(s)
+    let strict = j.codes[j.code].strict
+    let c = j.load(src, Entry { scope, strict, eval: true, super_ok: true })?
+    let n = j.frames.len() - 1
+    let (this, home) = (j.frames[n].this, j.frames[n].func)
+    j.start_script(c, cp(j.env), this, home)?
+}
+
+/// Runs a script's code in the given surroundings.
+fn Js.start_script(mut j: Js, c: u32, env: u32, this: Val, func: u32) -> Val fails { Stop } {
+    let depth = j.frames.len()
+    if depth > 0 { j.save() }
+    let start = j.stack.len()
+    for _ in 0..j.codes[c.to_u64()].locals { j.stack.push(.Undef) }
+    j.frames.push(Frame { code: c, func, env, this, target: .Undef, start, args: 0, base: start, pc: 0, tries: [], made: false, gen: NONE })
+    j.pc = 0
+    j.base = start
+    j.code = c.to_u64()
+    j.env = env
+    j.run(depth)?
+}
+
+/// Parses and compiles; answers the number of the script's code.
+pub fn Js.load(mut j: Js, move src: Vec<u16>, e: Entry) -> u32 fails { Stop } {
+    let atoms = std.mem.replace(mut j.atoms, Atoms { map: Map.new(), text: [] })
+    let scopes = std.mem.replace(mut j.scopes, [])
+    let keep: Option<(Atoms, Vec<Scope>)> = .None
+    let text = src.clone()
+    let msg: str = ""
+    let parsed: Option<Parsed> = .None
+    try { parsed = .Some(parse(move src, move atoms, move scopes, e, mut keep)?) } catch { Bad { msg: m, at } => {
+        let line: u64 = 1
+        for i in 0..std.num.min(at, text.len()) { if text[i] == 10 { line += 1 } }
+        msg = m
+        j.bad_line = line
+    } }
+    if move parsed is .Some(p) {
+        let (codes, a, s) = compile(move p, j.codes.len().to_u32(), j.sources.len().to_u32())
+        j.atoms = move a
+        j.scopes = move s
+        j.sources.push(move text)
+        let first = j.codes.len().to_u32()
+        for c in move codes { j.codes.push(c) }
+        return first
+    }
+    if move keep is .Some(k) {
+        let (a, s) = k
+        j.atoms = move a
+        j.scopes = move s
+    }
+    fail j.syntax_error(msg)
+}
+
+/// Runs a script at the top level.
+pub fn Js.eval(mut j: Js, text: str) -> Val fails { Stop } {
+    let c = j.load(utf16(text), Entry { scope: NONE, strict: false, eval: false })?
+    let r = j.start_script(c, NONE, .Obj(cp(j.global)), j.protos[P_Function])?
+    r
+}
+
+/// The instruction loop.
+fn Js.go(mut j: Js, until: u64) -> Val fails { Stop } {
+    while true {
+        let op = j.codes[j.code].ops[j.pc]
+        j.pc += 1
+        match op {
+            .Get(i) => {
+                let v = j.stack[j.base + i.to_u64()]
+                j.stack.push(v)
+            }
+            .TGet { slot, name } => {
+                let v = j.stack[j.base + slot.to_u64()]
+                if v is .Hole { fail j.unset(name) }
+                j.stack.push(v)
+            }
+            .Set(i) => {
+                let v = j.pop()
+                j.stack[j.base + i.to_u64()] = v
+            }
+            .TSet { slot, name } => {
+                if j.stack[j.base + slot.to_u64()] is .Hole { fail j.unset(name) }
+                let v = j.pop()
+                j.stack[j.base + slot.to_u64()] = v
+            }
+            .Num(x) => j.stack.push(.Num(x))
+            .Str(a) => {
+                let v = j.atom_val(a)
+                j.stack.push(v)
+            }
+            .Undef => j.stack.push(.Undef)
+            .Null => j.stack.push(.Null)
+            .Bool(b) => j.stack.push(.Bool(b))
+            .Hole => j.stack.push(.Hole)
+            .Big(a) => {
+                let n = parse_big(j.atoms.str(a)) ?? std.bigint.BigInt.zero()
+                let v = j.big(n)
+                j.stack.push(v)
+            }
+            .Pop => j.stack.truncate(j.stack.len() - 1)
+            .Dup => j.stack.push(j.top())
+            .Dup2 => {
+                let (a, b) = (j.under(1), j.top())
+                j.stack.push(a)
+                j.stack.push(b)
+            }
+            .Swap => {
+                let n = j.stack.len()
+                let (a, b) = (j.stack[n - 2], j.stack[n - 1])
+                j.stack[n - 2] = b
+                j.stack[n - 1] = a
+            }
+            .Rot3 => {
+                let n = j.stack.len()
+                let (a, b, c) = (j.stack[n - 3], j.stack[n - 2], j.stack[n - 1])
+                j.stack[n - 3] = c
+                j.stack[n - 2] = a
+                j.stack[n - 1] = b
+            }
+            .Rot4 => {
+                let n = j.stack.len()
+                let (a, b, c, d) = (j.stack[n - 4], j.stack[n - 3], j.stack[n - 2], j.stack[n - 1])
+                j.stack[n - 4] = d
+                j.stack[n - 3] = a
+                j.stack[n - 2] = b
+                j.stack[n - 1] = c
+            }
+            .Nip => {
+                let v = j.pop()
+                j.set_top(v)
+            }
+            .This => j.stack.push(j.frames[j.frames.len() - 1].this)
+            .NewTarget => j.stack.push(j.frames[j.frames.len() - 1].target)
+            .Home => {
+                let f = j.frames[j.frames.len() - 1].func
+                j.stack.push(if j.objs[f.to_u64()].kind is .Func { home, .. } { if home == NONE { .Undef } else { .Obj(home) } } else { .Undef })
+            }
+            .Arguments => {
+                let v = j.make_arguments()
+                j.stack.push(v)
+            }
+            .RestArgs(from) => {
+                let f = j.frames.len() - 1
+                let at = j.frames[f].start + 2
+                let n = j.frames[f].args.to_u64()
+                let xs: Vec<Val> = []
+                for i in from.to_u64()..n { xs.push(j.stack[at + i]) }
+                let v = j.array(xs)
+                j.stack.push(v)
+            }
+            .GetEnv { up, slot } => {
+                let v = j.envs[j.env_up(up)].vals[slot.to_u64()]
+                j.stack.push(v)
+            }
+            .SetEnv { up, slot } => {
+                let v = j.pop()
+                let e = j.env_up(up)
+                j.envs[e].vals[slot.to_u64()] = v
+            }
+            .TGetEnv { up, slot, name } => {
+                let v = j.envs[j.env_up(up.to_u32())].vals[slot.to_u64()]
+                if v is .Hole { fail j.unset(name) }
+                j.stack.push(v)
+            }
+            .TSetEnv { up, slot, name } => {
+                let e = j.env_up(up.to_u32())
+                if j.envs[e].vals[slot.to_u64()] is .Hole { fail j.unset(name) }
+                let v = j.pop()
+                j.envs[e].vals[slot.to_u64()] = v
+            }
+            .GetGlobal(a) => {
+                let v = j.global_get(a, false)?
+                j.stack.push(v)
+            }
+            .TypeGlobal(a) => {
+                let v = j.global_get(a, true)?
+                let t = j.str(j.type_name(v))
+                j.stack.push(t)
+            }
+            .SetGlobal { name, strict } => {
+                j.global_set(name, j.top(), strict)?
+                j.stack.truncate(j.stack.len() - 1)
+            }
+            .InitGlobal(a) => {
+                let v = j.pop()
+                let fixed: Option<bool> = if j.lets.get_view(a) is .Some(p) { .Some(p.1) } else { .None }
+                if fixed is .Some(c) { j.lets.insert(a, (v, c)) } else { j.init_global(a, v)? }
+            }
+            .DeleteGlobal(a) => {
+                let ok = if j.lets.contains(a) { false } else { j.remove(cp(j.global), a.to_u64())? }
+                j.stack.push(.Bool(ok))
+            }
+            .DynGet(a) => {
+                let v = j.dyn_get(a, false)?
+                j.stack.push(v)
+            }
+            .DynType(a) => {
+                let v = j.dyn_get(a, true)?
+                let t = j.str(j.type_name(v))
+                j.stack.push(t)
+            }
+            .DynSet { name, strict } => {
+                match j.spot(name)? {
+                    .Slot(e, i) => {
+                        let v = j.pop()
+                        let kind = j.name_kind(j.envs[e].scope, name)
+                        if j.envs[e].vals[i] is .Hole && !(kind is .Special) { fail j.unset(name) }
+                        if kind is .Const { fail j.type_error("Assignment to constant variable.") }
+                        if !(kind is .FnName) { j.envs[e].vals[i] = v }
+                    }
+                    .Object(o) => {
+                        let v = j.pop()
+                        j.set(.Obj(o), name.to_u64(), v, strict)?
+                    }
+                    .Global => {
+                        let v = j.pop()
+                        j.global_set(name, v, strict)?
+                    }
+                }
+            }
+            .DynDelete(a) => {
+                let ok = match j.spot(a)? {
+                    .Slot(_, _) => false
+                    .Object(o) => j.remove(o, a.to_u64())?
+                    .Global => if j.lets.contains(a) { false } else { j.remove(cp(j.global), a.to_u64())? }
+                }
+                j.stack.push(.Bool(ok))
+            }
+            .DynCallee(a) => {
+                let this: Val = .Undef
+                let v: Val = .Undef
+                match j.spot(a)? {
+                    .Object(o) => {
+                        v = j.get_from(o, a.to_u64(), .Obj(o))?
+                        // Only the object of a `with` becomes `this`.
+                        this = .Obj(o)
+                        for e in j.envs { if e.more == o { this = .Undef } }
+                    }
+                    _ => v = j.dyn_get(a, false)?
+                }
+                j.stack.push(this)
+                j.stack.push(v)
+            }
+            .ConstError(a) => {
+                if a == NONE { fail j.ref_error("Invalid left-hand side in assignment") }
+                fail j.type_error("Assignment to constant variable.")
+            }
+            .DeclareLet { name, fixed } => {
+                if j.lets.contains(name) { fail j.syntax_error("Identifier '${j.atoms.str(name)}' has already been declared") }
+                if j.own(cp(j.global), name.to_u64())? is .Some(s) { if s.flags & CONFIG == 0 { fail j.syntax_error("Identifier '${j.atoms.str(name)}' has already been declared") } }
+                j.lets.insert(name, (.Hole, fixed))
+            }
+            .DeclareVar { name, func } => j.declare_var(name, func)?
+            .PushEnv { scope, block } => {
+                let n = j.scopes[scope.to_u64()].heap_names.len()
+                j.env = j.new_env(scope, n, if block { .Hole } else { .Undef })
+            }
+            .PopEnv => j.env = j.envs[j.env.to_u64()].parent
+            .FreshEnv => {
+                let e = j.env.to_u64()
+                let vals = j.envs[e].vals.clone()
+                let (scope, parent) = (j.envs[e].scope, j.envs[e].parent)
+                j.env = parent
+                j.env = j.new_env(scope, 0, .Undef)
+                j.envs[j.env.to_u64()].vals = vals
+            }
+            .PushWith(scope) => {
+                let v = j.pop()
+                let o = j.to_obj(v)?
+                let e = j.new_env(scope, 0, .Undef)
+                j.envs[e.to_u64()].with = o
+                j.env = e
+            }
+            .GetProp(a) => {
+                let v = j.get(j.top(), a.to_u64())?
+                j.set_top(v)
+            }
+            .GetAt => {
+                let k = j.pop()
+                let o = j.top()
+                // Array elements by number are the common case.
+                if k is .Num(x) {
+                    if o is .Obj(n) {
+                        if j.objs[n.to_u64()].kind is .Array(_) {
+                            let i = x.to_u64()
+                            if i.to_f64() == x && i < j.objs[n.to_u64()].elems.len() {
+                                let v = j.objs[n.to_u64()].elems[i]
+                                if !(v is .Hole) {
+                                    j.set_top(v)
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_nothing(o) { fail j.type_error("Cannot read properties of ${nothing_name(o)} (reading '${j.show(k)}')") }
+                let key = j.to_key(k)?
+                let v = j.get(o, key)?
+                j.set_top(v)
+            }
+            .SetProp { name, strict } => {
+                let v = j.top()
+                j.set(j.under(1), name.to_u64(), v, strict)?
+                j.fold(2, v)
+            }
+            .SetAt(strict) => {
+                let v = j.top()
+                let o = j.under(2)
+                if is_nothing(o) { fail j.type_error("Cannot set properties of ${nothing_name(o)} (setting '${j.show(j.under(1))}')") }
+                let k = j.to_key(j.under(1))?
+                j.set(o, k, v, strict)?
+                j.fold(3, v)
+            }
+            .Method(a) => {
+                let v = j.get(j.top(), a.to_u64())?
+                j.stack.push(v)
+            }
+            .MethodAt => {
+                let o = j.under(1)
+                if is_nothing(o) { fail j.type_error("Cannot read properties of ${nothing_name(o)} (reading '${j.show(j.top())}')") }
+                let k = j.to_key(j.top())?
+                let v = j.get(o, k)?
+                j.set_top(v)
+            }
+            .Delete { name, strict } => {
+                let o = j.to_obj(j.top())?
+                let ok = j.remove(o, name.to_u64())?
+                if !ok && strict { fail j.type_error("Cannot delete property '${j.atoms.str(name)}' of ${j.brief(.Obj(o))}") }
+                j.set_top(.Bool(ok))
+            }
+            .DeleteAt(strict) => {
+                let o = j.to_obj(j.under(1))?
+                let k = j.to_key(j.top())?
+                let ok = j.remove(o, k)?
+                if !ok && strict { fail j.type_error("Cannot delete property '${j.key_text(k)}' of ${j.brief(.Obj(o))}") }
+                j.fold(2, .Bool(ok))
+            }
+            .SuperGet => {
+                let k = j.to_key(j.top())?
+                let p = j.super_base(j.under(1))?
+                let v = j.get_from(p, k, j.under(2))?
+                j.fold(3, v)
+            }
+            .SuperSet(strict) => {
+                let v = j.top()
+                let k = j.to_key(j.under(1))?
+                let p = j.super_base(j.under(2))?
+                let ok = j.set_on(p, k, v, j.under(3))?
+                if !ok && strict { fail j.type_error("Cannot assign to read only property '${j.key_text(k)}' of object") }
+                j.fold(4, v)
+            }
+            .PrivateGet => {
+                let v = j.private_get(j.under(1), j.top())?
+                j.fold(2, v)
+            }
+            .PrivateSet => {
+                let v = j.top()
+                j.private_set(j.under(2), j.under(1), v)?
+                j.fold(3, v)
+            }
+            .PrivateIn => {
+                let o = j.top()
+                if !(o is .Obj(_)) { fail j.type_error("Cannot use 'in' operator to search for a private field in ${j.show(o)}") }
+                let hit = false
+                if o is .Obj(x) { if j.under(1) is .Sym(n) { hit = j.objs[x.to_u64()].find(KEY_SYM | n.to_u64()) != NO } }
+                j.fold(2, .Bool(hit))
+            }
+            .NewObject => {
+                let o = j.plain()
+                j.stack.push(.Obj(o))
+            }
+            .NewArray => {
+                let v = j.array([])
+                j.stack.push(v)
+            }
+            .Push => {
+                let v = j.pop()
+                j.append(j.top(), v)
+            }
+            .PushHole => j.append(j.top(), .Hole)
+            .PushAll => {
+                let xs = j.collect(j.top())?
+                j.stack.truncate(j.stack.len() - 1)
+                for x in xs { j.append(j.top(), x) }
+            }
+            .Define(a) => {
+                let v = j.pop()
+                if j.top() is .Obj(o) { let _ = j.define(o, a.to_u64(), Slot { v })? }
+            }
+            .DefineAt => {
+                let k = j.to_key(j.under(1))?
+                let v = j.pop()
+                j.stack.truncate(j.stack.len() - 1)
+                if j.top() is .Obj(o) { let _ = j.define(o, k, Slot { v })? }
+            }
+            .DefineGetter | .DefineSetter => {
+                let k = j.to_key(j.under(1))?
+                let f = j.pop()
+                j.stack.truncate(j.stack.len() - 1)
+                j.set_home(f, j.top())
+                if j.top() is .Obj(o) { j.define_accessor(o, k, f, op is .DefineSetter, ENUM | CONFIG)? }
+            }
+            .SetProto => {
+                let v = j.pop()
+                if j.top() is .Obj(o) {
+                    if v is .Obj(p) { j.objs[o.to_u64()].proto = p } else if v is .Null { j.objs[o.to_u64()].proto = NONE }
+                }
+            }
+            .CopyProps => {
+                if j.under(1) is .Obj(o) { j.copy_props(o, j.top(), [])? }
+                j.stack.truncate(j.stack.len() - 1)
+            }
+            .RestProps => {
+                let skip: Vec<u64> = []
+                if j.top() is .Obj(l) { for v in j.objs[l.to_u64()].elems.clone() { skip.push(j.to_key(v)?) } }
+                let o = j.plain()
+                j.set_top(.Obj(o))
+                j.copy_props(o, j.under(1), skip)?
+            }
+            .SetHome(n) => j.set_home(j.top(), j.under(n.to_u64()))
+            .NameFn(kind) => {
+                let k = j.to_key(j.under(1))?
+                j.name_fn(j.top(), k, if kind is .Get { "get " } else if kind is .Set { "set " } else { "" })
+            }
+            .ToKey => {
+                let k = j.to_key(j.top())?
+                let v = j.key_val(k)
+                j.set_top(v)
+            }
+            .Closure(c) => {
+                let p = if j.codes[c.to_u64()].is_gen { if j.codes[c.to_u64()].is_async { P_AsyncGeneratorFunction } else { P_GeneratorFunction } } else if j.codes[c.to_u64()].is_async { P_AsyncFunction } else { P_Function }
+                let o = j.make(.Func { code: c, env: cp(j.env), home: NONE }, j.protos[p])
+                j.objs[o.to_u64()].flags = LAZY
+                j.stack.push(.Obj(o))
+            }
+            .NewRegex => {
+                let v = j.new_regex(j.under(1), j.top())?
+                j.fold(2, v)
+            }
+            .TemplateObject(n) => {
+                let v = j.template_object(n.to_u64())
+                j.stack.push(v)
+            }
+            .Class { code, derived, .. } => j.make_class(code, derived, j.top())?
+            .ClassMethod { fixed, private, kind } => j.class_method(fixed, private, kind)?
+            .ClassField { fixed, private, block } => j.class_field(fixed, private, block)
+            .ClassStatics => {
+                j.class_statics(j.top())?
+                j.stack.truncate(j.stack.len() - 1)
+            }
+            .CheckThis => { if !(j.pop() is .Hole) { fail j.ref_error("Super constructor may only be called once") } }
+            .InitFields => {
+                let home = j.pop()
+                if home is .Obj(h) { j.fields_of(j.top(), h)? }
+            }
+            .PrivateName(a) => {
+                let t = j.atom_val(a)
+                let s = j.symbol(t, true)
+                j.stack.push(.Sym(s))
+            }
+            .Call(n) => {
+                j.collect_if_due()?
+                let _ = j.enter(j.stack.len() - n.to_u64() - 2, .Undef, false)?
+            }
+            .CallAll => {
+                let at = j.spread_args()
+                let _ = j.enter(at, .Undef, false)?
+            }
+            .EvalCall { n, scope } => {
+                let at = j.stack.len() - n.to_u64() - 2
+                if j.is_native(j.stack[at + 1], .GlobalEval) {
+                    let v: Val = if n == 0 { .Undef } else { j.eval_direct(j.stack[at + 2], scope)? }
+                    j.stack.truncate(at)
+                    j.stack.push(v)
+                } else { let _ = j.enter(at, .Undef, false)? }
+            }
+            .New(n) => {
+                let at = j.stack.len() - n.to_u64() - 1
+                // Make room for `this` under the function.
+                j.stack.push(.Undef)
+                let i = j.stack.len() - 1
+                while i > at {
+                    j.stack[i] = j.stack[i - 1]
+                    i -= 1
+                }
+                j.stack[at] = .Hole
+                let _ = j.enter(at, j.stack[at + 1], true)?
+            }
+            .NewAll => {
+                let xs = j.pop()
+                let f = j.pop()
+                let at = j.stack.len()
+                j.stack.push(.Hole)
+                j.stack.push(f)
+                if xs is .Obj(l) { j.stack.append_copy(j.objs[l.to_u64()].elems) }
+                let _ = j.enter(at, f, true)?
+            }
+            .Super(_) | .SuperAll => {
+                let args: Vec<Val> = []
+                if op is .Super(n) {
+                    let at = j.stack.len() - n.to_u64()
+                    args = j.stack.view_of()[at..].to_vec()
+                    j.stack.truncate(at)
+                } else if j.pop() is .Obj(l) { args = j.objs[l.to_u64()].elems.clone() }
+                let target = j.pop()
+                let home = j.pop()
+                let f: Val = .Undef
+                if home is .Obj(h) { if j.homes.get_cloned(h) is .Some(c) { f = .Obj(j.proto_of(j.classes[c.to_u64()].ctor)?) } }
+                if !j.is_ctor(f) { fail j.type_error("Super constructor ${j.show(f)} of anonymous class is not a constructor") }
+                let at = j.stack.len()
+                j.stack.push(.Hole)
+                j.stack.push(f)
+                j.stack.append_copy(args)
+                let _ = j.enter(at, target, true)?
+            }
+            .Return | .ReturnUndef | .DerivedReturn => {
+                let v: Val = .Undef
+                if op is .Return { v = j.pop() } else if op is .DerivedReturn {
+                    let this = j.pop()
+                    v = j.pop()
+                    if !(v is .Obj(_)) {
+                        if !(v is .Undef) { fail j.type_error("Derived constructors may only return object or undefined") }
+                        if this is .Hole { fail j.unset(A_this) }
+                        v = this
+                    }
+                }
+                let n = j.frames.len() - 1
+                if j.frames[n].made && !(v is .Obj(_)) { v = j.frames[n].this }
+                if j.frames[n].gen != NONE {
+                    let g = j.frames[n].gen.to_u64()
+                    j.gens[g].state = 3
+                    j.finished = true
+                }
+                let f = j.pop_frame()
+                j.stack.truncate(f.start)
+                if j.frames.len() == until { return v }
+                j.stack.push(v)
+            }
+            .Add => {
+                let b = j.top()
+                let a = j.under(1)
+                if a is .Num(x) {
+                    if b is .Num(y) {
+                        j.fold(2, .Num(x + y))
+                        continue
+                    }
+                }
+                let v = j.add(a, b)?
+                j.fold(2, v)
+            }
+            .Sub | .Mul | .Div | .Mod | .Pow | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+                let v = j.arith(op, j.under(1), j.top())?
+                j.fold(2, v)
+            }
+            .Eq => {
+                let v = j.loose_eq(j.under(1), j.top())?
+                j.fold(2, .Bool(v))
+            }
+            .Ne => {
+                let v = j.loose_eq(j.under(1), j.top())?
+                j.fold(2, .Bool(!v))
+            }
+            .Same => {
+                let v = j.strict_eq(j.under(1), j.top())
+                j.fold(2, .Bool(v))
+            }
+            .Differ => {
+                let v = j.strict_eq(j.under(1), j.top())
+                j.fold(2, .Bool(!v))
+            }
+            .Lt | .Gt | .Le | .Ge => {
+                let b = j.top()
+                let a = j.under(1)
+                if a is .Num(x) {
+                    if b is .Num(y) {
+                        j.fold(2, .Bool(match op { .Lt => x < y, .Gt => x > y, .Le => x <= y, _ => x >= y }))
+                        continue
+                    }
+                }
+                let v = match op {
+                    .Lt => j.less(a, b, true)? ?? false
+                    .Gt => j.less(b, a, false)? ?? false
+                    .Le => !(j.less(b, a, false)? ?? true)
+                    _ => !(j.less(a, b, true)? ?? true)
+                }
+                j.fold(2, .Bool(v))
+            }
+            .In => {
+                let .Obj(o) = j.top() else { fail j.type_error("Cannot use 'in' operator to search for '${j.show(j.under(1))}' in ${j.show(j.top())}") }
+                let k = j.to_key(j.under(1))?
+                let v = j.has(o, k)?
+                j.fold(2, .Bool(v))
+            }
+            .InstanceOf => {
+                let v = j.instance_of(j.under(1), j.top())?
+                j.fold(2, .Bool(v))
+            }
+            .Not => j.set_top(.Bool(!j.truthy(j.top())))
+            .BitNot => {
+                let v = j.to_numeric(j.top())?
+                if v is .Big(n) {
+                    let r = j.bigs[n.to_u64()].bit_not()
+                    let w = j.big(r)
+                    j.set_top(w)
+                } else if v is .Num(x) { j.set_top(.Num((~int32(x)).to_f64())) }
+            }
+            .Neg => {
+                let v = j.to_numeric(j.top())?
+                if v is .Big(n) {
+                    let r = j.bigs[n.to_u64()].neg()
+                    let w = j.big(r)
+                    j.set_top(w)
+                } else if v is .Num(x) { j.set_top(.Num(-x)) }
+            }
+            .ToNumber => {
+                let x = j.to_num(j.top())?
+                j.set_top(.Num(x))
+            }
+            .ToNumeric => {
+                let v = j.to_numeric(j.top())?
+                j.set_top(v)
+            }
+            .Inc | .Dec => {
+                let d = if op is .Inc { 1.0 } else { -1.0 }
+                if j.top() is .Num(x) { j.set_top(.Num(x + d)) } else if j.top() is .Big(n) {
+                    let r = j.bigs[n.to_u64()].add(std.bigint.BigInt.from_i64(d.to_i64()))
+                    let v = j.big(r)
+                    j.set_top(v)
+                }
+            }
+            .TypeOf => {
+                let t = j.str(j.type_name(j.top()))
+                j.set_top(t)
+            }
+            .Append => {
+                let s = j.to_str(j.top())?
+                if j.under(1) is .Str(a) {
+                    let v = j.join(a, s)?
+                    j.fold(2, .Str(v))
+                }
+            }
+            .Jump(to) => {
+                if to.to_u64() < j.pc { j.collect_if_due()? }
+                j.pc = to.to_u64()
+            }
+            .JumpF(to) => {
+                let v = j.pop()
+                if !(if v is .Bool(b) { b } else { j.truthy(v) }) { j.pc = to.to_u64() }
+            }
+            .JumpT(to) => {
+                let v = j.pop()
+                if j.truthy(v) {
+                    if to.to_u64() < j.pc { j.collect_if_due()? }
+                    j.pc = to.to_u64()
+                }
+            }
+            .KeepF(to) => if j.truthy(j.top()) { j.stack.truncate(j.stack.len() - 1) } else { j.pc = to.to_u64() }
+            .KeepT(to) => if j.truthy(j.top()) { j.pc = to.to_u64() } else { j.stack.truncate(j.stack.len() - 1) }
+            .KeepSome(to) => if is_nothing(j.top()) { j.stack.truncate(j.stack.len() - 1) } else { j.pc = to.to_u64() }
+            .JumpNone { to, drop } => {
+                if is_nothing(j.top()) {
+                    j.stack.truncate(j.stack.len() - drop.to_u64())
+                    j.pc = to.to_u64()
+                }
+            }
+            .KeepDefined(to) => if j.top() is .Undef { j.stack.truncate(j.stack.len() - 1) } else { j.pc = to.to_u64() }
+            .CaseIf(to) => { if j.truthy(j.pop()) { j.pc = to.to_u64() } }
+            .Try(pc) => {
+                let n = j.frames.len() - 1
+                j.frames[n].tries.push(Handler { pc, sp: (j.stack.len() - j.base).to_u32(), env: j.env })
+            }
+            .EndTry => {
+                let n = j.frames.len() - 1
+                j.frames[n].tries.truncate(j.frames[n].tries.len() - 1)
+            }
+            .Throw => {
+                j.exc = j.pop()
+                fail .Throw
+            }
+            .IfKind { k, to } => {
+                if j.top() is .Num(x) {
+                    if x == k.to_f64() {
+                        j.stack.truncate(j.stack.len() - 1)
+                        j.pc = to.to_u64()
+                    }
+                }
+            }
+            .EndFinally => {
+                let k = j.pop()
+                let v = j.pop()
+                if k is .Num(x) {
+                    if x == 1.0 {
+                        j.exc = v
+                        fail .Throw
+                    }
+                }
+            }
+            .Iter => {
+                let (it, next) = j.iterate(j.top())?
+                j.set_top(it)
+                j.stack.push(next)
+            }
+            .IterNext(to) => {
+                if j.iter_on(0)? is .Some(v) { j.stack.push(v) } else { j.pc = to.to_u64() }
+            }
+            .IterStep => {
+                let v: Val = .Undef
+                if !(j.under(1) is .Undef) { v = j.iter_on(0)? ?? .Undef }
+                j.stack.push(v)
+            }
+            .IterRest => {
+                let xs: Vec<Val> = []
+                while !(j.under(1) is .Undef) { if j.iter_on(0)? is .Some(v) { xs.push(v) } }
+                let v = j.array(xs)
+                j.stack.push(v)
+            }
+            .IterClose => {
+                let it = j.under(1)
+                j.stack.truncate(j.stack.len() - 2)
+                j.close_iter(it)?
+            }
+            .IterAbort => {
+                let e = j.pop()
+                let it = j.under(1)
+                j.stack.truncate(j.stack.len() - 2)
+                let r = try j.close_iter(it)
+                if r is .Err(x) { if x is .Halt { fail .Halt } }
+                j.exc = e
+                fail .Throw
+            }
+            .AsyncIter => {
+                let v = j.top()
+                let f: Val = if is_nothing(v) { .Undef } else { j.get(v, KEY_SYM | SYM_asyncIterator)? }
+                if is_nothing(f) {
+                    let (it, next) = j.iterate(v)?
+                    let w = j.make(.Iter { way: ITER_ASYNC, at: 0 }, j.protos[P_AsyncFromSyncIterator])
+                    j.objs[w.to_u64()].elems = [it, next]
+                    j.set_top(.Obj(w))
+                    let n = j.get(.Obj(w), K_next)?
+                    j.stack.push(n)
+                } else {
+                    let it = j.call(f, v, [])?
+                    if !(it is .Obj(_)) { fail j.type_error("Result of the Symbol.asyncIterator method is not an object") }
+                    let next = j.get(it, K_next)?
+                    j.set_top(it)
+                    j.stack.push(next)
+                }
+            }
+            .AsyncNext => {
+                let n = j.stack.len()
+                let r = try j.call(j.stack[n - 1], j.stack[n - 2], [])
+                if r is .Err(_) { j.stack[n - 2] = .Undef }
+                j.stack.push(r?)
+            }
+            .AsyncUnpack(to) => {
+                let r = j.pop()
+                if !(r is .Obj(_)) { fail j.type_error("Iterator result ${j.show(r)} is not an object") }
+                let d = j.get(r, K_done)?
+                if j.truthy(d) { j.pc = to.to_u64() } else {
+                    let v = j.get(r, K_value)?
+                    j.stack.push(v)
+                }
+            }
+            .AsyncClose => {
+                let it = j.under(1)
+                j.stack.truncate(j.stack.len() - 2)
+                let v: Val = .Undef
+                if !(it is .Undef) {
+                    let f = j.get(it, K_return)?
+                    if !is_nothing(f) { v = j.call(f, it, [])? }
+                }
+                j.stack.push(v)
+            }
+            .ForIn => {
+                let v = j.top()
+                let names = j.names_for_in(v)?
+                let o: u32 = if is_nothing(v) { NONE } else { j.to_obj(v)? }
+                let it = j.make(.Iter { way: ITER_NAMES, at: 0 }, NONE)
+                if o != NONE { names.push(.Obj(o)) } else { names.push(.Undef) }
+                j.objs[it.to_u64()].elems = names
+                j.set_top(.Obj(it))
+            }
+            .ForInNext(to) => {
+                let more = false
+                if j.top() is .Obj(it) {
+                    let n = it.to_u64()
+                    while j.objs[n].kind is .Iter { at, .. } {
+                        let k = at.to_u64()
+                        if k + 1 >= j.objs[n].elems.len() { break }
+                        j.objs[n].kind = .Iter { way: ITER_NAMES, at: at + 1 }
+                        let v = j.objs[n].elems[k]
+                        // Skip what was deleted meanwhile.
+                        if j.objs[n].elems[j.objs[n].elems.len() - 1] is .Obj(o) {
+                            let key = j.to_key(v)?
+                            if !j.has(o, key)? { continue }
+                        }
+                        j.stack.push(v)
+                        more = true
+                        break
+                    }
+                }
+                if !more { j.pc = to.to_u64() }
+            }
+            .Start => {
+                let v = j.start_gen()?
+                if j.frames.len() == until { return v }
+                j.stack.push(v)
+            }
+            .Yield | .Await => {
+                let v = j.pop()
+                j.suspended = if op is .Await { 2 } else { 1 }
+                j.suspend()
+                if j.frames.len() == until { return v }
+                j.stack.push(v)
+            }
+            .Resumed(to) => {
+                let m = j.pop()
+                if m is .Num(x) {
+                    if x == 0.0 { j.pc = to.to_u64() } else if x == 1.0 {
+                        j.exc = j.pop()
+                        fail .Throw
+                    }
+                }
+            }
+            .YieldAll => {
+                // it next v mode; runs again each time the generator is resumed.
+                let r = j.delegate()?
+                match r {
+                    .Some(v) => {
+                        j.pc -= 1
+                        let how = j.suspended
+                        j.suspend()
+                        j.suspended = how
+                        if j.frames.len() == until { return v }
+                        j.stack.push(v)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    .Undef
+}
+
+fn Js.append(mut j: Js, a: Val, v: Val) {
+    if a is .Obj(o) {
+        let n = o.to_u64()
+        j.objs[n].elems.push(v)
+        j.objs[n].kind = .Array(j.objs[n].elems.len().to_u32())
+    }
+}
+
+fn Js.name_kind(j: Js, scope: u32, a: u32) -> VarKind {
+    for n in j.scopes[scope.to_u64()].names { if n.atom == a { return n.kind } }
+    .Var
+}
+
+fn Js.dyn_get(mut j: Js, a: u32, soft: bool) -> Val fails { Stop } {
+    match j.spot(a)? {
+        .Slot(e, i) => {
+            let v = j.envs[e].vals[i]
+            if v is .Hole { fail j.unset(a) }
+            v
+        }
+        .Object(o) => j.get_from(o, a.to_u64(), .Obj(o))?
+        .Global => j.global_get(a, soft)?
+    }
+}
+
+fn Js.init_global(mut j: Js, a: u32, v: Val) fails { Stop } {
+    let flags: u8 = WRITE | ENUM
+    if j.own(cp(j.global), a.to_u64())? is .Some(s) {
+        if s.flags & ACCESS != 0 && s.set != NONE && s.flags & CONFIG == 0 {
+            j.set(.Obj(cp(j.global)), a.to_u64(), v, false)?
+            return
+        }
+        flags = WRITE | ENUM | (s.flags & CONFIG)
+    }
+    let _ = j.define(cp(j.global), a.to_u64(), Slot { v, set: NONE, flags })?
+}
+
+fn Js.declare_var(mut j: Js, a: u32, func: bool) fails { Stop } {
+    // Inside `eval` the function around it gets the name.
+    let e = j.env
+    if j.scopes[j.codes[j.code].scope.to_u64()].kind is .Eval {
+        if e != NONE { e = j.envs[e.to_u64()].parent }
+        while e != NONE {
+            let k = e.to_u64()
+            let s = j.envs[k].scope.to_u64()
+            if j.scopes[s].kind is .Func {
+                if j.scopes[s].heap_names.contains(a) { return }
+                if j.envs[k].more == NONE {
+                    let o = j.make(.Plain, NONE)
+                    j.envs[k].more = o
+                }
+                let m = j.envs[k].more.to_u64()
+                if j.objs[m].find(a.to_u64()) == NO { j.objs[m].add(a.to_u64(), Slot { v: .Undef }) }
+                return
+            }
+            e = j.envs[k].parent
+        }
+        if j.lets.contains(a) { fail j.syntax_error("Identifier '${j.atoms.str(a)}' has already been declared") }
+        if j.own(cp(j.global), a.to_u64())? is .None { let _ = j.define(cp(j.global), a.to_u64(), Slot { v: .Undef })? }
+        return
+    }
+    if j.lets.contains(a) { fail j.syntax_error("Identifier '${j.atoms.str(a)}' has already been declared") }
+    if j.own(cp(j.global), a.to_u64())? is .None { let _ = j.define(cp(j.global), a.to_u64(), Slot { v: .Undef, set: NONE, flags: WRITE | ENUM })? }
+}
+
+fn Js.make_arguments(mut j: Js) -> Val {
+    let f = j.frames.len() - 1
+    let at = j.frames[f].start + 2
+    let n = j.frames[f].args.to_u64()
+    let o = j.make(.Arguments, j.protos[P_Object])
+    let k = o.to_u64()
+    for i in 0..n { j.objs[k].add(key_index(i.to_u32()), Slot { v: j.stack[at + i] }) }
+    j.objs[k].add(K_length, Slot { v: .Num(n.to_f64()), flags: HIDDEN })
+    if !j.codes[j.code].strict { j.objs[k].add(K_callee, Slot { v: .Obj(j.frames[f].func), flags: HIDDEN }) }
+    let vals = j.array_method(A_values)
+    j.objs[k].add(KEY_SYM | SYM_iterator, Slot { v: vals, flags: HIDDEN })
+    .Obj(o)
+}
+
+fn Js.array_method(mut j: Js, a: u32) -> Val {
+    let p = j.protos[P_Array].to_u64()
+    let i = j.objs[p].find(a.to_u64())
+    if i == NO { .Undef } else { j.objs[p].slots[i].v }
+}
+
+fn holds(xs: [u64], k: u64) -> bool {
+    for x in xs { if x == k { return true } }
+    false
+}
+
+/// Copies listed own properties, except the keys in `skip`.
+fn Js.copy_props(mut j: Js, to: u32, from: Val, skip: [u64]) fails { Stop } {
+    if is_nothing(from) { return }
+    let o = j.to_obj(from)?
+    for k in j.own_keys(o)? {
+        if holds(skip, k) { continue }
+        if j.own(o, k)? is .Some(s) {
+            if s.flags & ENUM == 0 { continue }
+            let v = if s.flags & ACCESS != 0 { j.get_from(o, k, .Obj(o))? } else { s.v }
+            let _ = j.define(to, k, Slot { v })?
+        }
+    }
+}
+
+fn Js.template_object(mut j: Js, n: u64) -> Val {
+    let id = j.code << 32 | j.pc
+    let at = j.stack.len() - n * 2
+    let xs = j.stack.view_of()[at..].to_vec()
+    j.stack.truncate(at)
+    if j.templates.get_view(id) is .Some(o) { return .Obj(o.to_owned()) }
+    let cooked: Vec<Val> = []
+    let raw: Vec<Val> = []
+    for i in 0..n {
+        cooked.push(xs[i * 2])
+        raw.push(xs[i * 2 + 1])
+    }
+    let r = j.array(raw)
+    let c = j.array(cooked)
+    for v in [r, c] { if v is .Obj(o) { j.freeze(o) } }
+    if c is .Obj(o) {
+        j.objs[o.to_u64()].add(K_raw, Slot { v: r, flags: 0 })
+        j.templates.insert(id, o)
+    }
+    c
+}
+
+pub fn Js.freeze(mut j: Js, o: u32) {
+    let n = o.to_u64()
+    if j.objs[n].flags & LAZY != 0 { j.settle(o) }
+    if j.objs[n].kind is .Array(_) {
+        j.spread_out(n)
+        j.objs[n].flags |= LENGTH_FIXED
+    }
+    for s in mut j.objs[n].slots { s.flags = if s.flags & ACCESS != 0 { s.flags & ~CONFIG } else { s.flags & ENUM } }
+    j.objs[n].flags |= FIXED
+}
+
+/// Replaces the array on top by its elements; answers where the call begins.
+fn Js.spread_args(mut j: Js) -> u64 {
+    let xs = j.pop()
+    let at = j.stack.len() - 2
+    if xs is .Obj(l) { j.stack.append_copy(j.objs[l.to_u64()].elems) }
+    at
+}
+
+/// Counts a step, and collects when enough was made since the last time.
+fn Js.collect_if_due(mut j: Js) fails { Stop } {
+    if j.steps == 0 { fail j.halt("the script ran too long") }
+    j.steps -= 1
+    if j.made > j.room {
+        if j.nested == 1 {
+            j.gc()
+            if j.room > 160_000_000 { fail j.halt("the script used too much memory") }
+        } else if j.made > 80_000_000 { fail j.halt("the script used too much memory") }
+    }
+}
+
+/// Advances the iterator `skip` places under the top two. At its end, or when it fails, its
+/// place becomes undefined.
+fn Js.iter_on(mut j: Js, skip: u64) -> Option<Val> fails { Stop } {
+    let n = j.stack.len() - skip
+    let r = try j.step(j.stack[n - 2], j.stack[n - 1])
+    match r {
+        .Ok(v) => {
+            if v is .None { j.stack[n - 2] = .Undef }
+            v
+        }
+        .Err(e) => {
+            j.stack[n - 2] = .Undef
+            fail e
+        }
+    }
+}
+
+/// The prototype for what the constructor being called makes.
+fn Js.new_proto(mut j: Js, other: u64) -> u32 fails { Stop } {
+    let t = j.target
+    j.proto_for(t, other)?
+}
+
+/// Hands the current exception to a function.
+fn Js.call_exc(mut j: Js, f: Val) -> Val fails { Stop } {
+    let x = j.exc
+    j.call(f, .Undef, [x])?
+}

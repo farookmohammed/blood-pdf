@@ -1,0 +1,145 @@
+/// JavaScript: the syntax tree and the scopes the parser finds.
+namespace bloodpdf.js
+
+@derive(Copy, Eq)
+pub enum VarKind { Var, Let, Const, Param, Func, Class, FnName, Catch, Special }
+
+@derive(Copy, Eq)
+pub enum PropKind { Value, Get, Set, Spread, Proto }
+
+@derive(Copy, Eq)
+pub enum FnKind { Normal, Arrow, Method, Getter, Setter, Ctor, Derived, Field }
+
+/// Nodes live in one table and name each other, and lists of nodes, by number.
+@derive(Copy)
+pub enum N {
+    Nil
+    // Expressions.
+    Num(f64)
+    Str(u32)
+    Big(u32)
+    Undef
+    Null
+    Bool(bool)
+    This
+    NewTarget
+    Regex { body: u32, flags: u32 }
+    /// `parts` holds cooked and raw atoms in turn, `NONE` for a bad cooked one.
+    Template { parts: u32, exprs: u32 }
+    Tagged { tag: u32, parts: u32, exprs: u32 }
+    Id(u32)
+    Array(u32)
+    Hole
+    Object(u32)
+    Prop { kind: PropKind, computed: bool, key: u32, value: u32 }
+    Spread(u32)
+    Func(u32)
+    Class { name: u32, base: u32, members: u32, scope: u32, span: u32 }
+    Member { computed: bool, fixed: bool, private: bool, key: u32, value: u32, kind: PropKind }
+    Unary { op: u32, x: u32 }
+    Update { op: u32, prefix: bool, x: u32 }
+    Binary { op: u32, a: u32, b: u32 }
+    Logical { op: u32, a: u32, b: u32 }
+    Assign { op: u32, to: u32, x: u32 }
+    Cond { cond: u32, a: u32, b: u32 }
+    Call { f: u32, args: u32, opt: bool }
+    New { f: u32, args: u32 }
+    SuperCall(u32)
+    SuperDot(u32)
+    SuperAt(u32)
+    Dot { o: u32, name: u32, opt: bool }
+    At { o: u32, i: u32, opt: bool }
+    Private { o: u32, name: u32, opt: bool }
+    PrivateIn { name: u32, o: u32 }
+    /// The whole of an optional chain.
+    Chain(u32)
+    Paren(u32)
+    Seq(u32)
+    Yield { x: u32, star: bool }
+    Await(u32)
+    // Patterns.
+    ArrayPat(u32)
+    ObjectPat(u32)
+    Default { to: u32, x: u32 }
+    Rest(u32)
+    // Statements.
+    Var { kind: VarKind, decls: u32 }
+    Decl { to: u32, x: u32 }
+    Expr(u32)
+    Block { list: u32, scope: u32 }
+    FuncDecl { f: u32, name: u32 }
+    If { cond: u32, a: u32, b: u32 }
+    For { init: u32, cond: u32, step: u32, body: u32, scope: u32 }
+    ForIn { to: u32, x: u32, body: u32, scope: u32 }
+    ForOf { to: u32, x: u32, body: u32, scope: u32, wait: bool }
+    While { cond: u32, body: u32 }
+    DoWhile { body: u32, cond: u32 }
+    Return(u32)
+    Break(u32)
+    Continue(u32)
+    Throw(u32)
+    Try { body: u32, param: u32, handler: u32, scope: u32, last: u32 }
+    Switch { x: u32, cases: u32, scope: u32 }
+    Case { cond: u32, body: u32 }
+    Labeled { name: u32, body: u32 }
+    With { x: u32, body: u32, scope: u32 }
+    Empty
+}
+
+@derive(Copy)
+pub struct Name {
+    pub atom: u32
+    pub kind: VarKind
+    /// Used by an inner function, so it lives on the heap.
+    pub captured: bool = false
+    pub slot: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ScopeKind { Global, Func, Block, With, Eval }
+
+/// Scopes outlive parsing, so that `eval` can see the names around it.
+pub struct Scope {
+    pub parent: u32
+    pub kind: ScopeKind
+    /// The function it belongs to, as an index into the parser's `funcs`.
+    pub func: u32
+    pub arrow: bool = false
+    pub names: Vec<Name>
+    pub uses: Vec<u32>
+    /// Holds a direct call of `eval`, here or further in.
+    pub dynamic: bool = false
+    /// `var`s may appear in it while it runs: a sloppy function with a direct `eval`.
+    pub open: bool = false
+    /// Has a heap record at run time.
+    pub heap: bool = false
+    pub heap_names: Vec<u32>
+    /// Inside a class: private names are looked up through it.
+    pub strict: bool = false
+}
+
+pub struct FnDef {
+    pub name: u32
+    pub kind: FnKind
+    pub is_async: bool = false
+    pub is_gen: bool = false
+    pub strict: bool = false
+    pub params: Vec<u32>
+    /// A list of statements, or one expression for a short arrow function.
+    pub body: u32 = 0
+    pub is_expr: bool = false
+    pub scope: u32 = 0
+    /// The scope that holds a function expression's own name, or `NONE`.
+    pub self_scope: u32 = 0xFFFF_FFFF
+    pub simple: bool = true
+    pub length: u32 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    /// Functions declared in its body, to set up first.
+    pub hoisted: Vec<(u32, u32)>
+}
+
+fn Scope.find(s: Scope, a: u32) -> Option<u64> {
+    for i in 0..s.names.len() { if s.names[i].atom == a { return .Some(i) } }
+    .None
+}

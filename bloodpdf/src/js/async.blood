@@ -1,0 +1,829 @@
+/// JavaScript: iterators, generators, promises and async functions.
+namespace bloodpdf.js
+
+// What a built-in iterator walks over: `Kind.Iter.way`.
+const ITER_VALUES: u8 = 0
+const ITER_KEYS: u8 = 1
+const ITER_PAIRS: u8 = 2
+const ITER_MAP_KEYS: u8 = 3
+const ITER_MAP_VALUES: u8 = 4
+const ITER_MAP_PAIRS: u8 = 5
+const ITER_SET: u8 = 6
+const ITER_SET_PAIRS: u8 = 7
+const ITER_TEXT: u8 = 8
+const ITER_REGEX: u8 = 9
+const ITER_NAMES: u8 = 10
+const ITER_ASYNC: u8 = 11
+
+fn Js.new_iter(mut j: Js, way: u8, proto: u64, of: Val) -> Val {
+    let o = j.make(.Iter { way, at: 0 }, j.protos[proto])
+    j.objs[o.to_u64()].elems = [of]
+    .Obj(o)
+}
+
+/// The next value of a built-in iterator.
+fn Js.iter_step(mut j: Js, o: u32) -> Option<Val> fails { Stop } {
+    let n = o.to_u64()
+    let .Iter { way, at } = j.objs[n].kind else { return .None }
+    if j.objs[n].elems.len() == 0 { return .None }
+    let of = j.objs[n].elems[0]
+    let out: Option<Val> = .None
+    let step: u32 = 1
+    match way {
+        ITER_VALUES | ITER_KEYS | ITER_PAIRS => {
+            let .Obj(a) = of else { return .None }
+            let len = j.length_of(a)?
+            if at.to_u64() < len {
+                let i: Val = .Num(at.to_f64())
+                if way == ITER_KEYS { out = .Some(i) } else {
+                    let v = j.get_from(a, key_index(at), of)?
+                    out = .Some(if way == ITER_PAIRS { j.array([i, v]) } else { v })
+                }
+            }
+        }
+        ITER_MAP_KEYS | ITER_MAP_VALUES | ITER_MAP_PAIRS | ITER_SET | ITER_SET_PAIRS => {
+            let t: u64 = 0
+            if of is .Obj(m) { if j.objs[m.to_u64()].kind is .Map(x) { t = x.to_u64() } else if j.objs[m.to_u64()].kind is .Set(x) { t = x.to_u64() } }
+            let i = at.to_u64()
+            while i < j.tables[t].keys.len() && j.tables[t].keys[i] is .Hole { i += 1 }
+            if i < j.tables[t].keys.len() {
+                let k = j.tables[t].keys[i]
+                out = .Some(match way {
+                    ITER_MAP_KEYS | ITER_SET => k
+                    ITER_MAP_VALUES => j.tables[t].vals[i]
+                    ITER_MAP_PAIRS => j.array([k, j.tables[t].vals[i]])
+                    _ => j.array([k, k])
+                })
+                step = (i + 1).to_u32() - at
+            }
+        }
+        ITER_TEXT => {
+            if of is .Str(s) {
+                if at.to_u64() < j.str_len(s) {
+                    j.flat(s)
+                    let (c, k) = code_at(j.strs[s.to_u64()].u, at.to_u64())
+                    let u: Vec<u16> = []
+                    push_code(mut u, c)
+                    out = .Some(j.str16(u))
+                    step = k.to_u32()
+                }
+            }
+        }
+        ITER_REGEX => {
+            let rx = of
+            let s = j.objs[n].elems[1]
+            let all = j.truthy(j.objs[n].elems[2])
+            let m = j.regex_exec(rx, s)?
+            if !(m is .Null) {
+                if all { j.skip_empty(rx, s, m, j.truthy(j.objs[n].elems[3]))? } else { j.objs[n].elems = [] }
+                return .Some(m)
+            }
+        }
+        _ => {}
+    }
+    if out is .None { j.objs[n].elems = [] } else { j.objs[n].kind = .Iter { way, at: at + step } }
+    out
+}
+
+// js ArrayIterator.prototype.next/0
+// js MapIterator.prototype.next/0
+// js SetIterator.prototype.next/0
+// js StringIterator.prototype.next/0
+// js RegExpStringIterator.prototype.next/0
+fn iterator_next(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if t is .Obj(o) {
+        if j.objs[o.to_u64()].kind is .Iter { .. } {
+            let r = j.iter_step(o)?
+            return if r is .Some(v) { j.iter_result(v, false) } else { j.iter_result(.Undef, true) }
+        }
+    }
+    fail j.type_error("next method called on incompatible receiver ${j.show(t)}")
+}
+
+// js proto Iterator
+// js proto ArrayIterator : Iterator "Array Iterator"
+// js proto MapIterator : Iterator "Map Iterator"
+// js proto SetIterator : Iterator "Set Iterator"
+// js proto StringIterator : Iterator "String Iterator"
+// js proto RegExpStringIterator : Iterator "RegExp String Iterator"
+// js proto AsyncIterator
+// js proto AsyncFromSyncIterator : AsyncIterator
+// js proto Generator : Iterator "Generator"
+// js proto AsyncGenerator : AsyncIterator "AsyncGenerator"
+// js proto GeneratorFunction : Function "GeneratorFunction"
+// js proto AsyncFunction : Function "AsyncFunction"
+// js proto AsyncGeneratorFunction : Function "AsyncGeneratorFunction"
+
+// js Iterator.prototype.@@iterator/0
+// js AsyncIterator.prototype.@@asyncIterator/0
+fn itself(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { t }
+
+// Generators.
+
+/// Takes the running frame off the stack and keeps it.
+fn Js.put_away(mut j: Js) -> (Frame, Vec<Val>) {
+    j.save()
+    let f = j.pop_frame()
+    let saved = j.stack.view_of()[f.start..].to_vec()
+    j.stack.truncate(f.start)
+    (f, saved)
+}
+
+fn Js.new_gen(mut j: Js, proto: u32, is_async: bool, stream: bool) -> u32 {
+    let (f, saved) = j.put_away()
+    let g = Gen { state: 0, frame: .Some(f), saved, resolve: .Undef, reject: .Undef, is_async, stream, queue: [] }
+    let at = j.free_gens.pop() ?? NONE
+    if at == NONE {
+        at = j.gens.len().to_u32()
+        j.gens.push(g)
+    } else { j.gens[at.to_u64()] = g }
+    j.made += 4
+    j.make(.Generator(at), proto)
+}
+
+/// Runs when a generator or async function has just been called.
+fn Js.start_gen(mut j: Js) -> Val fails { Stop } {
+    let (is_async, is_gen) = (j.codes[j.code].is_async, j.codes[j.code].is_gen)
+    let f = j.frames[j.frames.len() - 1].func
+    if is_gen {
+        let p = j.proto_for(.Obj(f), if is_async { P_AsyncGenerator } else { P_Generator })?
+        return .Obj(j.new_gen(p, is_async, is_async))
+    }
+    let o = j.new_gen(NONE, true, false)
+    let g = j.gen_of(.Obj(o))
+    let p = j.new_promise(j.protos[P_Promise])
+    let (yes, no) = j.resolvers(p)
+    j.gens[g].resolve = yes
+    j.gens[g].reject = no
+    // The promise must outlive a collection in the body.
+    j.stack.push(.Obj(p))
+    j.nested += 1
+    let r = try j.drive(o, .Undef, 0.0)
+    j.nested -= 1
+    r?
+    j.pop()
+}
+
+fn Js.gen_of(j: Js, v: Val) -> u64 {
+    if v is .Obj(o) { if j.objs[o.to_u64()].kind is .Generator(g) { return g.to_u64() } }
+    NO
+}
+
+/// Keeps the running frame in its generator until it is resumed.
+fn Js.suspend(mut j: Js) {
+    let g = j.frames[j.frames.len() - 1].gen.to_u64()
+    let how = j.suspended
+    let (f, saved) = j.put_away()
+    j.gens[g].saved = saved
+    j.gens[g].frame = .Some(f)
+    j.gens[g].state = if how == 1 || how == 3 { 1 } else { 4 }
+    j.finished = false
+}
+
+/// Goes on with a generator until it yields, waits or ends. `mode` says how: 0 with a value,
+/// 1 by throwing it, 2 by returning it.
+fn Js.resume(mut j: Js, o: u32, v: Val, mode: f64) -> Val fails { Stop } {
+    let g = j.gen_of(.Obj(o))
+    let fresh = j.gens[g].state == 0
+    let start = j.stack.len()
+    let depth = j.frames.len()
+    let kept = std.mem.replace(mut j.gens[g].frame, .None)
+    let saved = std.mem.replace(mut j.gens[g].saved, [])
+    let .Some(f) = move kept else { fail j.type_error("Generator is already running") }
+    if depth > 6000 { fail j.range_error("Maximum call stack size exceeded") }
+    if depth > 0 { j.save() }
+    let Frame { code, func, env, this, target, start: was, args, base, pc, tries, made, .. } = f
+    j.stack.append_copy(saved)
+    if !fresh {
+        j.stack.push(v)
+        j.stack.push(.Num(mode))
+    }
+    j.frames.push(Frame { code, func, env, this, target, start, args, base: start + (base - was), pc, tries, made, gen: g.to_u32() })
+    j.restore()
+    j.gens[g].state = 2
+    let r = try j.run(depth)
+    match r {
+        .Ok(x) => x
+        .Err(e) => {
+            j.gens[g].state = 3
+            j.stack.truncate(start)
+            fail e
+        }
+    }
+}
+
+fn Js.sync_gen(mut j: Js, t: Val, what: str) -> u32 fails { Stop } {
+    if t is .Obj(o) {
+        let g = j.gen_of(t)
+        if g != NO && !j.gens[g].is_async {
+            if j.gens[g].state == 2 { fail j.type_error("Generator is already running") }
+            return o
+        }
+    }
+    fail j.type_error("$what method called on incompatible receiver ${j.show(t)}")
+}
+
+fn Js.gen_go(mut j: Js, o: u32, v: Val, mode: f64) -> Val fails { Stop } {
+    let g = j.gen_of(.Obj(o))
+    if j.gens[g].state == 0 && mode != 0.0 {
+        j.gens[g].state = 3
+        j.gens[g].frame = .None
+        j.gens[g].saved = []
+    }
+    if j.gens[g].state == 3 {
+        if mode == 1.0 { fail j.throw(v) }
+        return j.iter_result(if mode == 2.0 { v } else { .Undef }, true)
+    }
+    let r = j.resume(o, v, mode)?
+    if j.finished { return j.iter_result(r, true) }
+    if j.suspended == 3 { r } else { j.iter_result(r, false) }
+}
+
+// js Generator.prototype.next/1
+fn generator_next(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.sync_gen(t, "next")?
+    j.gen_go(o, j.arg(a, 0), 0.0)?
+}
+
+// js Generator.prototype.return/1
+fn generator_return(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.sync_gen(t, "return")?
+    j.gen_go(o, j.arg(a, 0), 2.0)?
+}
+
+// js Generator.prototype.throw/1
+fn generator_throw(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.sync_gen(t, "throw")?
+    j.gen_go(o, j.arg(a, 0), 1.0)?
+}
+
+/// One round of `yield*`, with `it next v mode` on the stack. Answers what to pass on, or
+/// nothing once the inner iterator is done; then `v mode` is left for what follows.
+fn Js.delegate(mut j: Js) -> Option<Val> fails { Stop } {
+    let mode: f64 = if j.pop() is .Num(x) { x } else { 0.0 }
+    let v = j.pop()
+    let (it, next) = (j.under(1), j.top())
+    let waits = j.codes[j.code].is_async
+    if mode == 5.0 { fail j.throw(v) }
+    let r = v
+    if mode < 3.0 {
+        if mode == 0.0 { r = j.call(next, it, [v])? } else {
+            let f = j.get(it, if mode == 1.0 { K_throw } else { K_return })?
+            if is_nothing(f) {
+                if mode == 2.0 {
+                    j.fold(2, v)
+                    j.stack.push(.Num(2.0))
+                    return .None
+                }
+                j.close_iter(it)?
+                fail j.type_error("The iterator does not provide a 'throw' method")
+            }
+            r = j.call(f, it, [v])?
+        }
+        if waits {
+            j.suspended = if mode == 2.0 { 5 } else { 4 }
+            return .Some(r)
+        }
+    }
+    if !(r is .Obj(_)) { fail j.type_error("Iterator result ${j.show(r)} is not an object") }
+    let d = j.get(r, K_done)?
+    if j.truthy(d) {
+        let x = j.get(r, K_value)?
+        j.fold(2, x)
+        j.stack.push(.Num(if mode == 2.0 || mode == 4.0 { 2.0 } else { 0.0 }))
+        return .None
+    }
+    j.suspended = 3
+    .Some(if waits { j.get(r, K_value)? } else { r })
+}
+
+// Promises.
+
+fn Js.new_promise(mut j: Js, proto: u32) -> u32 {
+    let p = Promise { state: 0, value: .Undef, waits: [], handled: false }
+    let at = j.free_promises.pop() ?? NONE
+    if at == NONE {
+        at = j.promises.len().to_u32()
+        j.promises.push(p)
+    } else { j.promises[at.to_u64()] = p }
+    j.made += 2
+    j.make(.Promise(at), proto)
+}
+
+fn Js.promise_of(j: Js, v: Val) -> u64 {
+    if v is .Obj(o) { if j.objs[o.to_u64()].kind is .Promise(p) { return p.to_u64() } }
+    NO
+}
+
+/// The two functions that settle a promise; only the first call of either counts.
+fn Js.resolvers(mut j: Js, p: u32) -> (Val, Val) {
+    let once: Val = .Obj(j.make(.Plain, NONE))
+    (j.native_fn(.PromiseYes, [.Obj(p), once]), j.native_fn(.PromiseNo, [.Obj(p), once]))
+}
+
+fn Js.first_time(mut j: Js) -> bool {
+    let .Obj(o) = j.kept(1) else { return false }
+    let used = j.objs[o.to_u64()].flags & FIXED != 0
+    j.objs[o.to_u64()].flags |= FIXED
+    !used
+}
+
+// js internal/1
+fn promise_yes(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.first_time() { j.resolve_promise(j.kept(0), j.arg(a, 0))? }
+    .Undef
+}
+
+// js internal/1
+fn promise_no(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.first_time() { j.settle_promise(j.promise_of(j.kept(0)), 2, j.arg(a, 0)) }
+    .Undef
+}
+
+fn Js.settle_promise(mut j: Js, p: u64, state: u8, v: Val) {
+    if p == NO || j.promises[p].state != 0 { return }
+    j.promises[p].state = state
+    j.promises[p].value = v
+    let waits = std.mem.replace(mut j.promises[p].waits, [])
+    for w in waits { j.react(w, state, v) }
+}
+
+fn Js.react(mut j: Js, w: Reaction, state: u8, v: Val) {
+    j.jobs.push_back(Job { f: if state == 1 { w.ok } else { w.bad }, this: .Num(state.to_f64()), a: v, b: w.resolve, c: w.reject })
+}
+
+fn Js.resolve_promise(mut j: Js, p: Val, v: Val) fails { Stop } {
+    let n = j.promise_of(p)
+    if j.strict_eq(p, v) {
+        let _ = j.type_error("Chaining cycle detected for promise #<Promise>")
+        j.settle_promise(n, 2, cp(j.exc))
+        return
+    }
+    if !(v is .Obj(_)) {
+        j.settle_promise(n, 1, v)
+        return
+    }
+    match try j.get(v, K_then) {
+        .Ok(then) => {
+            if !j.callable(then) {
+                j.settle_promise(n, 1, v)
+                return
+            }
+            if p is .Obj(o) {
+                let (yes, no) = j.resolvers(o)
+                j.jobs.push_back(Job { f: then, this: .Num(3.0), a: v, b: yes, c: no })
+            }
+        }
+        .Err(e) => {
+            if e is .Halt { fail e }
+            j.settle_promise(n, 2, cp(j.exc))
+        }
+    }
+}
+
+fn Js.promise_then(mut j: Js, p: Val, w: Reaction) {
+    let n = j.promise_of(p)
+    if n == NO { return }
+    j.promises[n].handled = true
+    if j.promises[n].state == 0 { j.promises[n].waits.push(w) } else { j.react(w, j.promises[n].state, j.promises[n].value) }
+}
+
+/// A promise for any value.
+fn Js.promise_for(mut j: Js, v: Val) -> Val fails { Stop } {
+    if j.promise_of(v) != NO {
+        let c = j.get(v, K_constructor)?
+        if j.strict_eq(c, .Obj(j.ctors[P_Promise])) { return v }
+    }
+    let p: Val = .Obj(j.new_promise(j.protos[P_Promise]))
+    j.resolve_promise(p, v)?
+    p
+}
+
+/// Runs the promise jobs that are due, until none are left.
+pub fn Js.run_jobs(mut j: Js) fails { Stop } {
+    while j.jobs.pop_front() is .Some(x) {
+        let at = j.stack.len()
+        // Rooted while the handler runs.
+        j.stack.push(x.b)
+        j.stack.push(x.c)
+        let state: f64 = if x.this is .Num(s) { s } else { 0.0 }
+        let done: Result<Val, Stop> = if state == 3.0 { try j.call(x.f, x.a, [x.b, x.c]) } else if j.callable(x.f) { try j.call(x.f, .Undef, [x.a]) } else if state == 1.0 { .Ok(x.a) } else {
+            j.exc = x.a
+            .Err(.Throw)
+        }
+        let after: Result<Val, Stop> = .Ok(.Undef)
+        match done {
+            .Ok(v) => { if state != 3.0 && !(x.b is .Undef) { after = try j.call(x.b, .Undef, [v]) } }
+            .Err(e) => {
+                if e is .Halt {
+                    j.stack.truncate(at)
+                    fail e
+                }
+                if !(x.c is .Undef) { after = try j.call_exc(x.c) }
+            }
+        }
+        j.stack.truncate(at)
+        if after is .Err(e) { if e is .Halt { fail e } }
+    }
+}
+
+/// Goes on with `o`, a generator or async function, once `v` is settled.
+fn Js.await_for(mut j: Js, o: u32, v: Val, ok: f64, bad: f64) fails { Stop } {
+    let p = j.promise_for(v)?
+    let yes = j.native_fn(.AsyncResume, [.Obj(o), .Num(ok)])
+    let no = j.native_fn(.AsyncResume, [.Obj(o), .Num(bad)])
+    j.promise_then(p, Reaction { ok: yes, bad: no, next: .Undef, resolve: .Undef, reject: .Undef })
+}
+
+// js internal/1
+fn async_resume(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let mode: f64 = if j.kept(1) is .Num(x) { x } else { 0.0 }
+    if j.kept(0) is .Obj(o) {
+        j.drive(o, j.arg(a, 0), mode)?
+        if j.gens[j.gen_of(.Obj(o))].stream { j.stream_run(o)? }
+    }
+    .Undef
+}
+
+/// Runs an async function or generator up to its next wait, and sees to what it waits for.
+fn Js.drive(mut j: Js, o: u32, v: Val, mode: f64) fails { Stop } {
+    let g = j.gen_of(.Obj(o))
+    let (x, m) = (v, mode)
+    while true {
+        let r = try j.resume(o, x, m)
+        let how = j.suspended
+        match r {
+            .Ok(y) => {
+                if j.finished {
+                    if j.gens[g].stream { j.reply(g, y, true, false)? } else { let _ = j.call(j.gens[g].resolve, .Undef, [y])? }
+                    return
+                }
+                if how == 1 || how == 3 {
+                    j.reply(g, y, false, false)?
+                    return
+                }
+                let (ok, bad): (f64, f64) = if how == 4 { (3.0, 5.0) } else if how == 5 { (4.0, 5.0) } else { (0.0, 1.0) }
+                let w = try j.await_for(o, y, ok, bad)
+                if w is .Err(e) {
+                    if e is .Halt { fail e }
+                    x = j.exc
+                    m = bad
+                    continue
+                }
+                return
+            }
+            .Err(e) => {
+                if e is .Halt { fail e }
+                if j.gens[g].stream { j.reply_bad(g)? } else { let _ = j.call_exc(j.gens[g].reject)? }
+                return
+            }
+        }
+    }
+}
+
+/// Answers the oldest request made of an async generator.
+fn Js.reply(mut j: Js, g: u64, v: Val, done: bool, bad: bool) fails { Stop } {
+    if j.gens[g].queue.len() == 0 { return }
+    let q = j.gens[g].queue.remove(0) ?? (0, .Undef, .Undef, .Undef)
+    if bad { let _ = j.call(q.3, .Undef, [v])? } else {
+        let r = j.iter_result(v, done)
+        let _ = j.call(q.2, .Undef, [r])?
+    }
+}
+
+/// Fails the oldest request with the current exception.
+fn Js.reply_bad(mut j: Js, g: u64) fails { Stop } {
+    let x = j.exc
+    j.reply(g, x, true, true)?
+}
+
+fn Js.stream_run(mut j: Js, o: u32) fails { Stop } {
+    let g = j.gen_of(.Obj(o))
+    while j.gens[g].queue.len() > 0 && (j.gens[g].state == 0 || j.gens[g].state == 1 || j.gens[g].state == 3) {
+        let (mode, v, _, _) = j.gens[g].queue[0]
+        if j.gens[g].state == 0 && mode != 0 {
+            j.gens[g].state = 3
+            j.gens[g].frame = .None
+            j.gens[g].saved = []
+        }
+        if j.gens[g].state == 3 {
+            if mode == 0 { j.reply(g, .Undef, true, false)? } else if mode == 1 { j.reply(g, v, true, true)? } else {
+                j.gens[g].state = 4
+                let p = try j.promise_for(v)
+                match p {
+                    .Ok(q) => {
+                        let yes = j.native_fn(.StreamReturned, [.Obj(o), .Bool(false)])
+                        let no = j.native_fn(.StreamReturned, [.Obj(o), .Bool(true)])
+                        j.promise_then(q, Reaction { ok: yes, bad: no, next: .Undef, resolve: .Undef, reject: .Undef })
+                        return
+                    }
+                    .Err(e) => {
+                        if e is .Halt { fail e }
+                        j.gens[g].state = 3
+                        j.reply_bad(g)?
+                    }
+                }
+            }
+            continue
+        }
+        j.drive(o, v, mode.to_f64())?
+    }
+}
+
+// js internal/1
+fn stream_returned(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.kept(0) is .Obj(o) {
+        let g = j.gen_of(.Obj(o))
+        j.gens[g].state = 3
+        j.reply(g, j.arg(a, 0), true, j.truthy(j.kept(1)))?
+        j.stream_run(o)?
+    }
+    .Undef
+}
+
+fn Js.stream_ask(mut j: Js, t: Val, v: Val, mode: u8, what: str) -> Val fails { Stop } {
+    let p = j.new_promise(j.protos[P_Promise])
+    let (yes, no) = j.resolvers(p)
+    let g = j.gen_of(t)
+    if g == NO || !j.gens[g].stream {
+        let _ = j.type_error("$what method called on incompatible receiver ${j.show(t)}")
+        let _ = j.call_exc(no)?
+        return .Obj(p)
+    }
+    j.gens[g].queue.push((mode, v, yes, no))
+    if t is .Obj(o) { j.stream_run(o)? }
+    .Obj(p)
+}
+
+// js AsyncGenerator.prototype.next/1
+fn stream_next(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.stream_ask(t, j.arg(a, 0), 0, "next")? }
+
+// js AsyncGenerator.prototype.return/1
+fn stream_return(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.stream_ask(t, j.arg(a, 0), 2, "return")? }
+
+// js AsyncGenerator.prototype.throw/1
+fn stream_throw(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.stream_ask(t, j.arg(a, 0), 1, "throw")? }
+
+// `for await` over an ordinary iterator.
+
+fn Js.wrapped_step(mut j: Js, t: Val, k: u64, v: Val) -> Val fails { Stop } {
+    let .Obj(o) = t else { return .Undef }
+    let (it, next) = (j.objs[o.to_u64()].elems[0], j.objs[o.to_u64()].elems[1])
+    let p = j.new_promise(j.protos[P_Promise])
+    let (yes, no) = j.resolvers(p)
+    let r = try j.wrapped_result(it, next, k, v)
+    match r {
+        .Ok(x) => {
+            let (value, done) = x
+            let w = try j.promise_for(value)
+            if w is .Ok(q) {
+                let f = j.native_fn(.WrapResult, [.Bool(done)])
+                j.promise_then(q, Reaction { ok: f, bad: .Undef, next: .Undef, resolve: yes, reject: no })
+                return .Obj(p)
+            }
+            if w is .Err(e) { if e is .Halt { fail e } }
+        }
+        .Err(e) => { if e is .Halt { fail e } }
+    }
+    let _ = j.call_exc(no)?
+    .Obj(p)
+}
+
+fn Js.wrapped_result(mut j: Js, it: Val, next: Val, k: u64, v: Val) -> (Val, bool) fails { Stop } {
+    let f = if k == K_next { next } else { j.get(it, k)? }
+    if is_nothing(f) {
+        if k == K_return { return (v, true) }
+        fail j.throw(v)
+    }
+    let r = j.call(f, it, [v])?
+    if !(r is .Obj(_)) { fail j.type_error("Iterator result ${j.show(r)} is not an object") }
+    let d = j.get(r, K_done)?
+    (j.get(r, K_value)?, j.truthy(d))
+}
+
+// js internal/1
+fn wrap_result(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.iter_result(j.arg(a, 0), j.truthy(j.kept(0))) }
+
+// js AsyncFromSyncIterator.prototype.next/1
+fn wrapped_next(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.wrapped_step(t, K_next, j.arg(a, 0))? }
+
+// js AsyncFromSyncIterator.prototype.return/1
+fn wrapped_return(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.wrapped_step(t, K_return, j.arg(a, 0))? }
+
+// js AsyncFromSyncIterator.prototype.throw/1
+fn wrapped_throw(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.wrapped_step(t, K_throw, j.arg(a, 0))? }
+
+// The Promise object.
+
+// js class Promise/1
+fn promise(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.target is .Undef { fail j.type_error("Promise constructor cannot be invoked without 'new'") }
+    let f = j.arg(a, 0)
+    if !j.callable(f) { fail j.type_error("Promise resolver ${j.brief(f)} is not a function") }
+    let proto = j.new_proto(P_Promise)?
+    let p = j.new_promise(proto)
+    let (yes, no) = j.resolvers(p)
+    if (try j.call(f, .Undef, [yes, no])) is .Err(e) {
+        if e is .Halt { fail e }
+        let _ = j.call_exc(no)?
+    }
+    .Obj(p)
+}
+
+/// A new promise of the class `c`, with what settles it.
+fn Js.capability(mut j: Js, c: Val) -> (Val, Val, Val) fails { Stop } {
+    if j.strict_eq(c, .Obj(j.ctors[P_Promise])) {
+        let p = j.new_promise(j.protos[P_Promise])
+        let (yes, no) = j.resolvers(p)
+        return (.Obj(p), yes, no)
+    }
+    if !j.is_ctor(c) { fail j.type_error("${j.show(c)} is not a constructor") }
+    let hold = j.array([.Undef, .Undef])
+    let f = j.native_fn(.PromiseHold, [hold])
+    let p = j.construct(c, [f], c)?
+    let (yes, no): (Val, Val) = (.Undef, .Undef)
+    if hold is .Obj(h) { 
+        yes = j.objs[h.to_u64()].elems[0]
+        no = j.objs[h.to_u64()].elems[1]
+     }
+    if !j.callable(yes) || !j.callable(no) { fail j.type_error("Promise resolve or reject function is not callable") }
+    (p, yes, no)
+}
+
+// js internal/2
+fn promise_hold(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.kept(0) is .Obj(h) {
+        if !(j.objs[h.to_u64()].elems[0] is .Undef) || !(j.objs[h.to_u64()].elems[1] is .Undef) { fail j.type_error("Promise executor has already been invoked with non-undefined arguments") }
+        j.objs[h.to_u64()].elems = [j.arg(a, 0), j.arg(a, 1)]
+    }
+    .Undef
+}
+
+/// The constructor to make things like `o` with.
+fn Js.species(mut j: Js, o: Val, other: u64) -> Val fails { Stop } {
+    let c = j.get(o, K_constructor)?
+    if c is .Undef { return .Obj(j.ctors[other]) }
+    if !(c is .Obj(_)) { fail j.type_error("object.constructor is not an object") }
+    let s = j.get(c, KEY_SYM | SYM_species)?
+    if is_nothing(s) { return .Obj(j.ctors[other]) }
+    if !j.is_ctor(s) { fail j.type_error("object.constructor[Symbol.species] is not a constructor") }
+    s
+}
+
+// js Promise.prototype.then/2
+fn promise_then(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.promise_of(t) == NO { fail j.type_error("Method Promise.prototype.then called on incompatible receiver ${j.show(t)}") }
+    let c = j.species(t, P_Promise)?
+    let (p, yes, no) = j.capability(c)?
+    j.promise_then(t, Reaction { ok: j.arg(a, 0), bad: j.arg(a, 1), next: p, resolve: yes, reject: no })
+    p
+}
+
+// js Promise.prototype.catch/1
+fn promise_catch(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.invoke(t, K_then, [.Undef, j.arg(a, 0)])? }
+
+// js Promise.prototype.finally/1
+fn promise_finally(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !(t is .Obj(_)) { fail j.type_error("Promise.prototype.finally called on a non-object") }
+    let f = j.arg(a, 0)
+    if !j.callable(f) { return j.invoke(t, K_then, [f, f])? }
+    let c = j.species(t, P_Promise)?
+    let ok = j.native_fn(.PromiseLast, [f, c, .Bool(false)])
+    let bad = j.native_fn(.PromiseLast, [f, c, .Bool(true)])
+    j.invoke(t, K_then, [ok, bad])?
+}
+
+// js internal/1
+fn promise_last(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let r = j.call(j.kept(0), .Undef, [])?
+    let p = j.resolve_with(j.kept(1), r)?
+    let f = j.native_fn(.PromisePass, [j.arg(a, 0), j.kept(2)])
+    j.invoke(p, K_then, [f])?
+}
+
+// js internal/0
+fn promise_pass(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.truthy(j.kept(1)) { fail j.throw(j.kept(0)) }
+    j.kept(0)
+}
+
+fn Js.resolve_with(mut j: Js, c: Val, v: Val) -> Val fails { Stop } {
+    if j.promise_of(v) != NO {
+        let k = j.get(v, K_constructor)?
+        if j.strict_eq(k, c) { return v }
+    }
+    let (p, yes, _) = j.capability(c)?
+    let _ = j.call(yes, .Undef, [v])?
+    p
+}
+
+// js Promise.resolve/1
+fn promise_resolve(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !(t is .Obj(_)) { fail j.type_error("PromiseResolve called on non-object") }
+    j.resolve_with(t, j.arg(a, 0))?
+}
+
+// js Promise.reject/1
+fn promise_reject(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let (p, _, no) = j.capability(t)?
+    let _ = j.call(no, .Undef, [j.arg(a, 0)])?
+    p
+}
+
+// js Promise.withResolvers/0
+fn promise_with_resolvers(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let (p, yes, no) = j.capability(t)?
+    let o = j.plain()
+    j.put(o, "promise", p)
+    j.put(o, "resolve", yes)
+    j.put(o, "reject", no)
+    .Obj(o)
+}
+
+/// `all`, `allSettled`, `any` and `race`, by number.
+fn Js.gather(mut j: Js, c: Val, list: Val, way: u8) -> Val fails { Stop } {
+    let (p, yes, no) = j.capability(c)?
+    if (try j.gather_each(c, list, way, yes, no)) is .Err(e) {
+        if e is .Halt { fail e }
+        let _ = j.call_exc(no)?
+    }
+    p
+}
+
+fn Js.gather_each(mut j: Js, c: Val, list: Val, way: u8, yes: Val, no: Val) fails { Stop } {
+    let make = j.get(c, K_resolve)?
+    if !j.callable(make) { fail j.type_error("Promise resolve or reject function is not callable") }
+    let out = j.array([])
+    // How many are still open, counting the loop itself.
+    let left = j.array([.Num(1.0)])
+    let (it, next) = j.iterate(list)?
+    let i: f64 = 0.0
+    while j.step(it, next)? is .Some(v) {
+        let r = try j.gather_one(c, make, v, way, yes, no, out, left, i)
+        if r is .Err(e) {
+            if e is .Halt { fail e }
+            let x = j.exc
+            if (try j.close_iter(it)) is .Err(f) { if f is .Halt { fail f } }
+            fail j.throw(x)
+        }
+        i += 1.0
+    }
+    if way != 3 { j.gather_less(left, out, way, if way == 2 { no } else { yes })? }
+}
+
+fn Js.gather_one(mut j: Js, c: Val, make: Val, v: Val, way: u8, yes: Val, no: Val, out: Val, left: Val, i: f64) fails { Stop } {
+    let q = j.call(make, c, [v])?
+    let (ok, bad) = (yes, no)
+    if way != 3 {
+        j.append(out, .Undef)
+        if left is .Obj(l) { if j.objs[l.to_u64()].elems[0] is .Num(n) { j.objs[l.to_u64()].elems[0] = .Num(n + 1.0) } }
+        let once: Val = .Obj(j.make(.Plain, NONE))
+        let end = if way == 2 { no } else { yes }
+        // elems[1] is what `first_time` looks at.
+        if way != 2 { ok = j.native_fn(.PromiseItem, [out, once, left, .Num(i), end, .Num(way.to_f64()), .Bool(false)]) }
+        if way != 0 { bad = j.native_fn(.PromiseItem, [out, once, left, .Num(i), end, .Num(way.to_f64()), .Bool(true)]) }
+    }
+    let _ = j.invoke(q, K_then, [ok, bad])?
+}
+
+fn Js.gather_less(mut j: Js, left: Val, out: Val, way: u8, end: Val) fails { Stop } {
+    let .Obj(l) = left else { return }
+    let .Num(n) = j.objs[l.to_u64()].elems[0] else { return }
+    j.objs[l.to_u64()].elems[0] = .Num(n - 1.0)
+    if n > 1.0 { return }
+    if way == 2 {
+        let e = j.new_error(P_AggregateError, "All promises were rejected")
+        j.put_hidden(e, K_errors, out, HIDDEN)
+        let _ = j.call(end, .Undef, [.Obj(e)])?
+    } else { let _ = j.call(end, .Undef, [out])? }
+}
+
+// js internal/1
+fn promise_item(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !j.first_time() { return .Undef }
+    let v = j.arg(a, 0)
+    let way: u8 = if j.kept(5) is .Num(w) { w.to_u8() } else { 0 }
+    if way == 1 {
+        let o = j.plain()
+        let bad = j.truthy(j.kept(6))
+        let s = j.str(if bad { "rejected" } else { "fulfilled" })
+        j.put(o, "status", s)
+        j.put(o, if bad { "reason" } else { "value" }, v)
+        v = .Obj(o)
+    }
+    if j.kept(0) is .Obj(o) { if j.kept(3) is .Num(i) { j.objs[o.to_u64()].elems[i.to_u64()] = v } }
+    j.gather_less(j.kept(2), j.kept(0), way, j.kept(4))?
+    .Undef
+}
+
+// js Promise.all/1
+fn promise_all(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.gather(t, j.arg(a, 0), 0)? }
+
+// js Promise.allSettled/1
+fn promise_all_settled(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.gather(t, j.arg(a, 0), 1)? }
+
+// js Promise.any/1
+fn promise_any(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.gather(t, j.arg(a, 0), 2)? }
+
+// js Promise.race/1
+fn promise_race(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.gather(t, j.arg(a, 0), 3)? }

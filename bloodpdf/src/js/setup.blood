@@ -1,0 +1,238 @@
+/// JavaScript: a new machine with its built-in objects, and Unicode normal forms.
+namespace bloodpdf.js
+
+/// Makes a machine. `now` is the time in milliseconds since 1970, `zone` how far local time is
+/// ahead of UTC in milliseconds, and `seed` starts `Math.random`.
+pub fn Js.new(move host: Host, now: f64, zone: f64, seed: u64) -> Js {
+    let j = Js {
+        atoms: Atoms.new(), atom_str: [], strs: [], free_strs: [], objs: [], free_objs: [], envs: [], free_envs: [], free_gens: []
+        free_promises: [], free_tables: [], free_buffers: [], bigs: [], syms: [], codes: [], sources: [], scopes: [], regexes: [], tables: []
+        promises: [], gens: [], buffers: [], classes: [], homes: Map.new(), stack: [], frames: [], pc: 0, base: 0, code: 0, env: NONE
+        global: 0, lets: Map.new(), protos: [], ctors: [], exc: .Undef, halted: "", nested: 0, target: .Undef, callee: .Undef
+        finished: false, suspended: 0, bad_line: 0, jobs: std.VecDeque.new(), registry: Map.new(), templates: Map.new()
+        regex_cache: Map.new(), last_input: .Undef, last_caps: [], joining: [], roots: [], made: 0, room: 400_000, steps: 200_000_000
+        now, zone, seed: seed | 1, host
+    }
+    for w in SYMBOL_NAMES {
+        let t = j.str("Symbol.$w")
+        let _ = j.symbol(t, false)
+    }
+    for _ in 0..PROTOS {
+        j.protos.push(NONE)
+        j.ctors.push(NONE)
+    }
+    // The first prototype is there before anything inherits from it.
+    j.protos[P_Object] = j.make(.Plain, NONE)
+    j.protos[P_Function] = j.make(.Native(.NoOp), j.protos[P_Object])
+    j.global = j.make(.Plain, j.protos[P_Object])
+    j.install()
+    j.finish_setup()
+    j
+}
+
+fn Js.add_proto(mut j: Js, p: u64, up: u64, tag: str) {
+    let parent = if p == P_Object { NONE } else { j.protos[if up == NO { P_Object } else { up }] }
+    if j.protos[p] == NONE { j.protos[p] = j.make(if p == P_Array { .Array(0) } else { .Plain }, parent) }
+    if tag != "" {
+        let t = j.str(tag)
+        j.put_hidden(j.protos[p], KEY_SYM | SYM_toStringTag, t, CONFIG)
+    }
+}
+
+fn Js.add_native(mut j: Js, name: str, f: Native, len: u32, up: u32) -> u32 {
+    let o = j.make(.Native(f), up)
+    let n = j.str(name)
+    j.objs[o.to_u64()].add(K_length, Slot { v: .Num(len.to_f64()), flags: CONFIG })
+    j.objs[o.to_u64()].add(K_name, Slot { v: n, flags: CONFIG })
+    o
+}
+
+fn Js.add_ctor(mut j: Js, p: u64, up: u64, name: str, f: Native, len: u32, hidden: bool) {
+    let parent = if up == NO || j.ctors[up] == NONE { j.protos[P_Function] } else { j.ctors[up] }
+    let o = j.add_native(name, f, len, parent)
+    j.objs[o.to_u64()].flags |= CLASS_CTOR
+    j.objs[o.to_u64()].add(K_prototype, Slot { v: .Obj(j.protos[p]), flags: 0 })
+    j.put_hidden(j.protos[p], K_constructor, .Obj(o), HIDDEN)
+    j.ctors[p] = o
+    if !hidden { j.put_hidden(cp(j.global), j.intern(name).to_u64(), .Obj(o), HIDDEN) }
+}
+
+fn Js.add_object(mut j: Js, name: str, tag: str) -> u32 {
+    let o = j.plain()
+    if tag != "" {
+        let t = j.str(tag)
+        j.put_hidden(o, KEY_SYM | SYM_toStringTag, t, CONFIG)
+    }
+    j.put_hidden(cp(j.global), j.intern(name).to_u64(), .Obj(o), HIDDEN)
+    o
+}
+
+fn Js.add_method(mut j: Js, to: u32, k: u64, name: str, f: Native, len: u32, flags: u8) {
+    let o = j.add_native(name, f, len, j.protos[P_Function])
+    j.put_hidden(to, k, .Obj(o), flags)
+}
+
+fn Js.add_accessor(mut j: Js, to: u32, k: u64, name: str, f: Native, set: bool) {
+    let o = j.add_native(if set { "set $name" } else { "get $name" }, f, if set { 1 } else { 0 }, j.protos[P_Function])
+    let n = to.to_u64()
+    let i = j.objs[n].find(k)
+    let s = if i == NO { Slot { v: .Undef, set: NONE, flags: ACCESS | CONFIG } } else { j.objs[n].slots[i] }
+    if set { s.set = o } else { s.v = .Obj(o) }
+    if i == NO { j.objs[n].add(k, s) } else { j.objs[n].slots[i] = s }
+}
+
+fn Js.add_alias(mut j: Js, to: u32, k: u64, from: u32, of: u64) {
+    let i = j.objs[from.to_u64()].find(of)
+    if i != NO { j.put_hidden(to, k, j.objs[from.to_u64()].slots[i].v, HIDDEN) }
+}
+
+/// The constants and the few objects that don't fit the pattern.
+fn Js.finish_setup(mut j: Js) {
+    let g = j.global
+    for p in [("NaN", std.f64.NAN), ("Infinity", std.f64.INFINITY)] { j.put_hidden(g, j.intern(p.0).to_u64(), .Num(p.1), 0) }
+    j.put_hidden(g, K_undefined, .Undef, 0)
+    j.put_hidden(g, j.intern("globalThis").to_u64(), .Obj(g), HIDDEN)
+    let number = j.ctors[P_Number]
+    for p in [("MAX_VALUE", std.f64.MAX), ("MIN_VALUE", std.f64.from_bits(1)), ("NaN", std.f64.NAN), ("NEGATIVE_INFINITY", std.f64.NEG_INFINITY), ("POSITIVE_INFINITY", std.f64.INFINITY), ("EPSILON", std.f64.EPSILON), ("MAX_SAFE_INTEGER", 9007199254740991.0), ("MIN_SAFE_INTEGER", -9007199254740991.0)] {
+        j.put_hidden(number, j.intern(p.0).to_u64(), .Num(p.1), 0)
+    }
+    if j.objs[g.to_u64()].slots[j.objs[g.to_u64()].find(j.intern("Math").to_u64())].v is .Obj(m) {
+        for p in [("E", std.f64.E), ("LN10", 2.302585092994046), ("LN2", 0.6931471805599453), ("LOG10E", 0.4342944819032518), ("LOG2E", 1.4426950408889634), ("PI", std.f64.PI), ("SQRT1_2", 0.7071067811865476), ("SQRT2", 1.4142135623730951)] {
+            j.put_hidden(m, j.intern(p.0).to_u64(), .Num(p.1), 0)
+        }
+    }
+    for i in 0..SYMBOL_NAMES.len() { j.put_hidden(j.ctors[P_Symbol], j.intern(SYMBOL_NAMES[i]).to_u64(), .Sym(i.to_u32()), 0) }
+    let empty = j.str("")
+    for p in [(P_Error, "Error"), (P_TypeError, "TypeError"), (P_RangeError, "RangeError"), (P_ReferenceError, "ReferenceError"), (P_SyntaxError, "SyntaxError"), (P_EvalError, "EvalError"), (P_URIError, "URIError"), (P_AggregateError, "AggregateError")] {
+        let n = j.str(p.1)
+        j.put_hidden(j.protos[p.0], K_name, n, HIDDEN)
+        j.put_hidden(j.protos[p.0], K_message, empty, HIDDEN)
+    }
+    for p in [(P_Symbol, "Symbol"), (P_BigInt, "BigInt"), (P_Map, "Map"), (P_Set, "Set"), (P_WeakMap, "WeakMap"), (P_WeakSet, "WeakSet"), (P_WeakRef, "WeakRef"), (P_Promise, "Promise"), (P_ArrayBuffer, "ArrayBuffer"), (P_DataView, "DataView")] {
+        let t = j.str(p.1)
+        j.put_hidden(j.protos[p.0], KEY_SYM | SYM_toStringTag, t, CONFIG)
+    }
+    j.put_hidden(j.protos[P_Function], K_length, .Num(0.0), CONFIG)
+    j.put_hidden(j.protos[P_Function], K_name, empty, CONFIG)
+    for i in 0u64..11 {
+        let size: Val = .Num(view_size(i.to_u8()).to_f64())
+        j.put_hidden(j.ctors[P_Int8Array + i], K_BYTES_PER_ELEMENT, size, 0)
+        j.put_hidden(j.protos[P_Int8Array + i], K_BYTES_PER_ELEMENT, size, 0)
+    }
+    // Wrappers are their own prototypes' values.
+    for p in [(P_String, empty), (P_Number, .Num(0.0)), (P_Boolean, .Bool(false))] {
+        j.objs[j.protos[p.0].to_u64()].kind = .Wrap
+        j.objs[j.protos[p.0].to_u64()].elems = [p.1]
+    }
+    // Functions of the other kinds, whose constructors have no global name.
+    for p in [(P_GeneratorFunction, P_Generator, "GeneratorFunction"), (P_AsyncGeneratorFunction, P_AsyncGenerator, "AsyncGeneratorFunction"), (P_AsyncFunction, NO, "AsyncFunction")] {
+        let f: Native = if p.0 == P_GeneratorFunction { .GeneratorFunction } else if p.0 == P_AsyncFunction { .AsyncFunction } else { .AsyncGeneratorFunction }
+        let o = j.add_native(p.2, f, 1, j.ctors[P_Function])
+        j.objs[o.to_u64()].flags |= CLASS_CTOR
+        j.objs[o.to_u64()].add(K_prototype, Slot { v: .Obj(j.protos[p.0]), flags: 0 })
+        j.put_hidden(j.protos[p.0], K_constructor, .Obj(o), CONFIG)
+        if p.1 != NO {
+            j.put_hidden(j.protos[p.0], K_prototype, .Obj(j.protos[p.1]), CONFIG)
+            j.put_hidden(j.protos[p.1], K_constructor, .Obj(j.protos[p.0]), CONFIG)
+        }
+    }
+    let hide = j.make(.Plain, NONE)
+    for w in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] { j.put(hide, w, .Bool(true)) }
+    j.put_hidden(j.protos[P_Array], KEY_SYM | SYM_unscopables, .Obj(hide), CONFIG)
+    j.made = 0
+}
+
+// Unicode normal forms.
+
+fn hex_at(b: [u8], mut i: u64) -> u32 {
+    let n: u32 = 0
+    while i < b.len() && b[i] != ' ' && b[i] != '=' && b[i] != ';' {
+        n = n * 16 + (if b[i] <= '9' { b[i] - '0' } else { b[i] - 55 }).to_u32()
+        i += 1
+    }
+    n
+}
+
+/// Reads one of the generated tables.
+fn read_table(s: str) -> Map<u32, Vec<u32>> {
+    let m: Map<u32, Vec<u32>> = Map.new()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let k = hex_at(b, mut i)
+        let v: Vec<u32> = []
+        while i < b.len() && b[i] != ';' {
+            i += 1
+            v.push(hex_at(b, mut i))
+        }
+        i += 1
+        m.insert(k, v)
+    }
+    m
+}
+
+pub fn normal_form(u: [u16], join: bool, loose: bool) -> Vec<u16> {
+    let plain = true
+    for c in u { if c > 127 { plain = false } }
+    if plain { return u.to_vec() }
+    let canon = read_table(NORMAL_CANON)
+    let compat: Map<u32, Vec<u32>> = if loose { read_table(NORMAL_COMPAT) } else { Map.new() }
+    let marks = read_table(NORMAL_MARKS)
+    let out: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    while i < u.len() {
+        let (c, n) = code_at(u, i)
+        i += n
+        let parts: Vec<u32> = [c]
+        if c >= 0xAC00 && c < 0xD7A4 {
+            let s = c - 0xAC00
+            parts = [0x1100 + s / 588, 0x1161 + s % 588 / 28]
+            if s % 28 != 0 { parts.push(0x11A7 + s % 28) }
+        } else if compat.get_view(c) is .Some(p) { parts = p.to_owned() } else if canon.get_view(c) is .Some(p) { parts = p.to_owned() }
+        for p in parts {
+            let class: u32 = if marks.get_view(p) is .Some(k) { k[0] } else { 0 }
+            // Marks go in the order of their classes.
+            let at = out.len()
+            while class > 0 && at > 0 && out[at - 1].1 > class { at -= 1 }
+            out.insert(at, (p, class)) ?? ()
+        }
+    }
+    let r: Vec<u16> = []
+    if !join {
+        for p in out { push_code(mut r, p.0) }
+        return r
+    }
+    let pairs: Map<u64, u32> = Map.new()
+    let b: [u8] = NORMAL_PAIRS
+    let k: u64 = 0
+    while k < b.len() {
+        let x = hex_at(b, mut k)
+        k += 1
+        let y = hex_at(b, mut k)
+        k += 1
+        let z = hex_at(b, mut k)
+        k += 1
+        pairs.insert(x.to_u64() << 32 | y.to_u64(), z)
+    }
+    let done: Vec<(u32, u32)> = []
+    let base = NO
+    for p in out {
+        if base != NO {
+            let last = done[done.len() - 1]
+            let near = done.len() - 1 == base
+            if near || (last.1 != 0 && last.1 < p.1) {
+                let a = done[base].0
+                let z: u32 = 0
+                if a >= 0x1100 && a < 0x1113 && p.0 >= 0x1161 && p.0 < 0x1176 { z = 0xAC00 + ((a - 0x1100) * 21 + p.0 - 0x1161) * 28 } else if a >= 0xAC00 && a < 0xD7A4 && (a - 0xAC00) % 28 == 0 && p.0 > 0x11A7 && p.0 < 0x11C3 { z = a + p.0 - 0x11A7 } else if pairs.get_view(a.to_u64() << 32 | p.0.to_u64()) is .Some(q) { z = q.to_owned() }
+                if z != 0 {
+                    done[base] = (z, 0)
+                    continue
+                }
+            }
+        }
+        done.push(p)
+        if p.1 == 0 { base = done.len() - 1 }
+    }
+    for p in done { push_code(mut r, p.0) }
+    r
+}

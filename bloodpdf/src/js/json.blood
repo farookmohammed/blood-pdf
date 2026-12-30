@@ -1,0 +1,332 @@
+/// JavaScript: JSON.
+namespace bloodpdf.js
+
+// js object JSON "JSON"
+
+struct JsonReader { u: Vec<u16>, at: u64, depth: u64 }
+
+fn Js.json_bad(mut j: Js, r: JsonReader) -> Stop {
+    if r.at >= r.u.len() { return j.syntax_error("Unexpected end of JSON input") }
+    let all = utf8(r.u)
+    let c = utf8([r.u[r.at]])
+    if r.u.len() < 40 { return j.syntax_error("Unexpected token '$c', \"$all\" is not valid JSON") }
+    let a = if r.at > 10 { r.at - 10 } else { 0 }
+    let b = std.num.min(r.at + 10, r.u.len())
+    j.syntax_error("Unexpected token '$c', ${if a > 0 { "..." } else { "" }}\"${utf8(r.u.view_of()[a..b])}\"${if b < r.u.len() { "..." } else { "" }} is not valid JSON")
+}
+
+fn JsonReader.skip(mut r: JsonReader) { while r.at < r.u.len() && (r.u[r.at] == 32 || r.u[r.at] == 9 || r.u[r.at] == 10 || r.u[r.at] == 13) { r.at += 1 } }
+
+fn JsonReader.is(r: JsonReader, c: u16) -> bool { r.at < r.u.len() && r.u[r.at] == c }
+
+fn JsonReader.word(mut r: JsonReader, w: str) -> bool {
+    let b: [u8] = w
+    for i in 0..b.len() {
+        if !r.is(b[i].to_u16()) { return false }
+        r.at += 1
+    }
+    true
+}
+
+fn Js.json_value(mut j: Js, mut r: JsonReader) -> Val fails { Stop } {
+    r.skip()
+    if r.at >= r.u.len() { fail j.json_bad(r) }
+    r.depth += 1
+    if r.depth > 1000 { fail j.range_error("Maximum call stack size exceeded") }
+    let c = r.u[r.at]
+    let out: Val = .Undef
+    if c == '{' {
+        r.at += 1
+        let o = j.plain()
+        r.skip()
+        if r.is('}') { r.at += 1 } else {
+            while true {
+                r.skip()
+                if !r.is('"') { fail j.json_bad(r) }
+                let k = j.json_text(mut r)?
+                r.skip()
+                if !r.is(':') { fail j.json_bad(r) }
+                r.at += 1
+                let v = j.json_value(mut r)?
+                let name = j.str16(k)
+                let _ = j.define(o, j.to_key(name)?, Slot { v })?
+                r.skip()
+                if r.is('}') {
+                    r.at += 1
+                    break
+                }
+                if !r.is(',') { fail j.json_bad(r) }
+                r.at += 1
+            }
+        }
+        out = .Obj(o)
+    } else if c == '[' {
+        r.at += 1
+        let xs: Vec<Val> = []
+        r.skip()
+        if r.is(']') { r.at += 1 } else {
+            while true {
+                xs.push(j.json_value(mut r)?)
+                r.skip()
+                if r.is(']') {
+                    r.at += 1
+                    break
+                }
+                if !r.is(',') { fail j.json_bad(r) }
+                r.at += 1
+            }
+        }
+        out = j.array(xs)
+    } else if c == '"' { out = j.str16(j.json_text(mut r)?) } else if c == 't' {
+        if !r.word("true") { fail j.json_bad(r) }
+        out = .Bool(true)
+    } else if c == 'f' {
+        if !r.word("false") { fail j.json_bad(r) }
+        out = .Bool(false)
+    } else if c == 'n' {
+        if !r.word("null") { fail j.json_bad(r) }
+        out = .Null
+    } else {
+        let from = r.at
+        if r.is('-') { r.at += 1 }
+        if r.is('0') { r.at += 1 } else {
+            if r.at >= r.u.len() || !is_digit(r.u[r.at]) { fail j.json_bad(r) }
+            while r.at < r.u.len() && is_digit(r.u[r.at]) { r.at += 1 }
+        }
+        if r.is('.') {
+            r.at += 1
+            if r.at >= r.u.len() || !is_digit(r.u[r.at]) { fail j.json_bad(r) }
+            while r.at < r.u.len() && is_digit(r.u[r.at]) { r.at += 1 }
+        }
+        if r.is('e') || r.is('E') {
+            r.at += 1
+            if r.is('+') || r.is('-') { r.at += 1 }
+            if r.at >= r.u.len() || !is_digit(r.u[r.at]) { fail j.json_bad(r) }
+            while r.at < r.u.len() && is_digit(r.u[r.at]) { r.at += 1 }
+        }
+        out = .Num(leading_num(r.u.view_of()[from..r.at]).0)
+    }
+    r.depth -= 1
+    out
+}
+
+fn Js.json_text(mut j: Js, mut r: JsonReader) -> Vec<u16> fails { Stop } {
+    r.at += 1
+    let out: Vec<u16> = []
+    while true {
+        if r.at >= r.u.len() { fail j.syntax_error("Unterminated string in JSON at position ${r.at}") }
+        let c = r.u[r.at]
+        if c == '"' {
+            r.at += 1
+            return out
+        }
+        if c < 32 { fail j.syntax_error("Bad control character in string literal in JSON at position ${r.at}") }
+        r.at += 1
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        if r.at >= r.u.len() { fail j.syntax_error("Unterminated string in JSON at position ${r.at}") }
+        let e = r.u[r.at]
+        r.at += 1
+        match e {
+            '"' | '\\' | '/' => out.push(e)
+            'b' => out.push(8)
+            'f' => out.push(12)
+            'n' => out.push(10)
+            'r' => out.push(13)
+            't' => out.push(9)
+            'u' => {
+                let n: u32 = 0
+                for _ in 0u64..4 {
+                    if r.at >= r.u.len() || digit_of(r.u[r.at]) > 15 { fail j.syntax_error("Bad Unicode escape in JSON at position ${r.at}") }
+                    n = n * 16 + digit_of(r.u[r.at])
+                    r.at += 1
+                }
+                out.push(n.to_u16())
+            }
+            _ => fail j.syntax_error("Bad escaped character in JSON at position ${r.at - 1}")
+        }
+    }
+    out
+}
+
+// js JSON.parse/2
+fn json_parse(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let r = JsonReader { u: j.to_units(j.arg(a, 0))?, at: 0, depth: 0 }
+    let v = j.json_value(mut r)?
+    r.skip()
+    if r.at < r.u.len() { fail j.syntax_error("Unexpected non-whitespace character after JSON at position ${r.at}") }
+    let f = j.arg(a, 1)
+    if !j.callable(f) { return v }
+    let o = j.plain()
+    j.put(o, "", v)
+    j.revive(o, K_empty, f)?
+}
+
+fn Js.revive(mut j: Js, o: u32, k: u64, f: Val) -> Val fails { Stop } {
+    let v = j.get_from(o, k, .Obj(o))?
+    if v is .Obj(x) {
+        let keys: Vec<u64> = []
+        if j.is_array(v)? { for i in 0..j.length_of(x)? { keys.push(j.place_key(i)) } } else {
+            for q in j.own_keys(x)? { if !is_sym(q) { if j.own(x, q)? is .Some(s) { if s.flags & ENUM != 0 { keys.push(q) } } } }
+        }
+        j.deeper()?
+        for q in keys {
+            let n = try j.revive(x, q, f)
+            if n is .Err(e) {
+                j.nested -= 1
+                fail e
+            }
+            let w = n?
+            if w is .Undef { let _ = j.remove(x, q)? } else { let _ = j.define(x, q, Slot { v: w })? }
+        }
+        j.nested -= 1
+    }
+    let name = j.key_val(k)
+    j.call(f, .Obj(o), [name, v])?
+}
+
+struct JsonWriter { out: Vec<u16>, gap: Vec<u16>, indent: Vec<u16>, f: Val, only: Option<Vec<u64>>, open: Vec<u32> }
+
+// js JSON.stringify/3
+fn json_stringify(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let w = JsonWriter { out: [], gap: [], indent: [], f: .Undef, only: .None, open: [] }
+    let r = j.arg(a, 1)
+    if j.callable(r) { w.f = r } else if j.is_array(r)? {
+        let keys: Vec<u64> = []
+        for v in j.arg_list(r)? {
+            let x = v
+            if v is .Obj(o) { if j.objs[o.to_u64()].kind is .Wrap { x = .Str(j.to_str(v)?) } }
+            if x is .Str(_) | .Num(_) {
+                let k = j.to_key(x)?
+                if !keys.contains(k) { keys.push(k) }
+            }
+        }
+        w.only = .Some(keys)
+    }
+    let g = j.arg(a, 2)
+    if g is .Obj(o) { if j.objs[o.to_u64()].kind is .Wrap { g = j.unwrap(g) } }
+    if g is .Num(_) { for _ in 0..std.f64.clamp(j.to_int(g)?, 0.0, 10.0).to_u64() { w.gap.push(' ') } } else if g is .Str(s) {
+        w.gap = j.units(s)
+        w.gap.truncate(10)
+    }
+    let o = j.plain()
+    j.put(o, "", j.arg(a, 0))
+    if !j.json_write(mut w, .Obj(o), K_empty, j.arg(a, 0))? { return .Undef }
+    let JsonWriter { out, .. } = w
+    j.str16(out)
+}
+
+/// Writes one value; answers false when it has no JSON form.
+fn Js.json_write(mut j: Js, mut w: JsonWriter, holder: Val, k: u64, v: Val) -> bool fails { Stop } {
+    let x = v
+    if x is .Obj(_) | .Big(_) {
+        let f = j.get(x, K_toJSON)?
+        if j.callable(f) { x = j.call(f, x, [j.key_val(k)])? }
+    }
+    if !(w.f is .Undef) { x = j.call(w.f, holder, [j.key_val(k), x])? }
+    if x is .Obj(o) {
+        if j.objs[o.to_u64()].kind is .Wrap {
+            x = match j.objs[o.to_u64()].elems[0] {
+                .Num(_) => .Num(j.to_num(x)?)
+                .Str(_) => .Str(j.to_str(x)?)
+                p => p
+            }
+        }
+    }
+    match x {
+        .Null => push_ascii(mut w.out, "null")
+        .Bool(b) => push_ascii(mut w.out, if b { "true" } else { "false" })
+        .Str(s) => json_quote(mut w.out, j.units(s))
+        .Num(n) => push_ascii(mut w.out, if n.is_finite() { num_text(n) } else { "null" })
+        .Big(_) => fail j.type_error("Do not know how to serialize a BigInt")
+        .Obj(o) => {
+            if j.callable(x) { return false }
+            if w.open.contains(o) { fail j.type_error("Converting circular structure to JSON\n    --> starting at object with constructor '${j.class_name(o)}'\n    --- property '${j.key_text(k)}' closes the circle") }
+            w.open.push(o)
+            j.deeper()?
+            let deep = w.indent.len()
+            w.indent.append_copy(w.gap.clone())
+            let first = true
+            if j.is_array(x)? {
+                w.out.push('[')
+                for i in 0..j.length_of(o)? {
+                    if !first { w.out.push(',') }
+                    first = false
+                    w.line()
+                    let y = j.item(o, i)?
+                    if !j.json_write(mut w, x, j.place_key(i), y)? { push_ascii(mut w.out, "null") }
+                }
+                w.close(deep, first, ']')
+            } else {
+                w.out.push('{')
+                let keys: Vec<u64> = []
+                if w.only is .Some(ks) { keys = ks.clone() } else { for q in j.own_keys(o)? { if !is_sym(q) { if j.own(o, q)? is .Some(s) { if s.flags & ENUM != 0 { keys.push(q) } } } } }
+                for q in keys {
+                    let was = w.out.len()
+                    let y = j.get_from(o, q, x)?
+                    if !first { w.out.push(',') }
+                    w.line()
+                    json_quote(mut w.out, utf16_key(mut j, q))
+                    w.out.push(':')
+                    if w.gap.len() > 0 { w.out.push(' ') }
+                    if j.json_write(mut w, x, q, y)? { first = false } else { w.out.truncate(was) }
+                }
+                w.close(deep, first, '}')
+            }
+            j.nested -= 1
+            w.open.truncate(w.open.len() - 1)
+        }
+        _ => return false
+    }
+    true
+}
+
+fn utf16_key(mut j: Js, k: u64) -> Vec<u16> { if k < KEY_INDEX { j.atoms.text[k].clone() } else { utf16(j.key_text(k)) } }
+
+fn JsonWriter.line(mut w: JsonWriter) {
+    if w.gap.len() == 0 { return }
+    w.out.push(10)
+    w.out.append_copy(w.indent)
+}
+
+fn JsonWriter.close(mut w: JsonWriter, deep: u64, empty: bool, c: u16) {
+    w.indent.truncate(deep)
+    if !empty { w.line() }
+    w.out.push(c)
+}
+
+fn push_ascii(mut out: Vec<u16>, s: str) {
+    let b: [u8] = s
+    for c in b { out.push(c.to_u16()) }
+}
+
+fn json_quote(mut out: Vec<u16>, u: [u16]) {
+    out.push('"')
+    for i in 0..u.len() {
+        let c = u[i]
+        let lone = c >= 0xD800 && c < 0xE000
+        if lone {
+            if c < 0xDC00 { lone = !(i + 1 < u.len() && u[i + 1] >= 0xDC00 && u[i + 1] < 0xE000) } else { lone = !(i > 0 && u[i - 1] >= 0xD800 && u[i - 1] < 0xDC00) }
+        }
+        match c {
+            '"' => push_ascii(mut out, "\\\"")
+            '\\' => push_ascii(mut out, "\\\\")
+            8 => push_ascii(mut out, "\\b")
+            9 => push_ascii(mut out, "\\t")
+            10 => push_ascii(mut out, "\\n")
+            12 => push_ascii(mut out, "\\f")
+            13 => push_ascii(mut out, "\\r")
+            _ => {
+                if c < 32 || lone {
+                    let s: str = "\\u"
+                    push_hex2(mut s, (c >> 8).to_u8(), false)
+                    push_hex2(mut s, (c & 255).to_u8(), false)
+                    push_ascii(mut out, s)
+                } else { out.push(c) }
+            }
+        }
+    }
+    out.push('"')
+}

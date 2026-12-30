@@ -1,0 +1,1054 @@
+/// JavaScript: Object, Function, Error, Symbol, Boolean, Reflect and Proxy.
+namespace bloodpdf.js
+
+/// A property descriptor: what was given is `Some`.
+pub struct Desc {
+    v: Option<Val>
+    get: Option<Val>
+    set: Option<Val>
+    /// Attributes, and which of them were given.
+    flags: u8
+    given: u8
+}
+
+fn Js.to_desc(mut j: Js, v: Val) -> Desc fails { Stop } {
+    let .Obj(o) = v else { fail j.type_error("Property description must be an object: ${j.show(v)}") }
+    let d = Desc { v: .None, get: .None, set: .None, flags: 0, given: 0 }
+    for p in [(K_enumerable, ENUM), (K_configurable, CONFIG), (K_writable, WRITE)] {
+        if j.has(o, p.0)? {
+            d.given |= p.1
+            let x = j.get_from(o, p.0, v)?
+            if j.truthy(x) { d.flags |= p.1 }
+        }
+    }
+    if j.has(o, K_value)? { d.v = .Some(j.get_from(o, K_value, v)?) }
+    if j.has(o, K_get)? {
+        let f = j.get_from(o, K_get, v)?
+        if !(f is .Undef) && !j.callable(f) { fail j.type_error("Getter must be a function: ${j.show(f)}") }
+        d.get = .Some(f)
+    }
+    if j.has(o, K_set)? {
+        let f = j.get_from(o, K_set, v)?
+        if !(f is .Undef) && !j.callable(f) { fail j.type_error("Setter must be a function: ${j.show(f)}") }
+        d.set = .Some(f)
+    }
+    if (d.get is .Some(_) || d.set is .Some(_)) && (d.v is .Some(_) || d.given & WRITE != 0) { fail j.type_error("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute") }
+    d
+}
+
+/// Defines or changes a property the way the language allows it. Answers false on a refusal.
+fn Js.define_desc(mut j: Js, o: u32, k: u64, d: Desc) -> bool fails { Stop } {
+    let n = o.to_u64()
+    let accessor = d.get is .Some(_) || d.set is .Some(_)
+    if j.objs[n].kind is .Proxy { .. } { return j.proxy_define_desc(o, k, d)? }
+    let set: u32 = if d.set is .Some(s) { if s is .Obj(x) { x } else { NONE } } else { NONE }
+    let .Some(old) = j.own(o, k)? else {
+        if j.objs[n].flags & FIXED != 0 { return false }
+        if accessor {
+            if j.objs[n].kind is .Array(_) && is_index(k) { j.spread_out(n) }
+            return j.define(o, k, Slot { v: d.get ?? .Undef, set, flags: (d.flags & (ENUM | CONFIG)) | ACCESS })?
+        }
+        return j.define(o, k, Slot { v: d.v ?? .Undef, set: NONE, flags: d.flags })?
+    }
+    let was = old.flags & ACCESS != 0
+    if old.flags & CONFIG == 0 {
+        if d.given & CONFIG != 0 && d.flags & CONFIG != 0 { return false }
+        if d.given & ENUM != 0 && (d.flags ^ old.flags) & ENUM != 0 { return false }
+        if accessor != was && (accessor || d.v is .Some(_) || d.given & WRITE != 0) { return false }
+        if was {
+            if d.get is .Some(g) { if !j.same_value(g, old.v) { return false } }
+            if d.set is .Some(_) && set != old.set { return false }
+        } else if old.flags & WRITE == 0 {
+            if d.given & WRITE != 0 && d.flags & WRITE != 0 { return false }
+            if d.v is .Some(v) { if !j.same_value(v, old.v) { return false } }
+        }
+    }
+    let flags = (old.flags & ~d.given) | (d.flags & d.given)
+    if accessor {
+        let g: Val = d.get ?? (if was { old.v } else { .Undef })
+        let s = if d.set is .Some(_) { set } else if was { old.set } else { NONE }
+        return j.define(o, k, Slot { v: g, set: s, flags: (flags & (ENUM | CONFIG)) | ACCESS })?
+    }
+    if was && (d.v is .Some(_) || d.given & WRITE != 0) {
+        return j.define(o, k, Slot { v: d.v ?? .Undef, set: NONE, flags: (flags & (ENUM | CONFIG)) | (d.flags & WRITE) })?
+    }
+    if j.objs[n].kind is .Array(_) && k == K_length && d.v is .None {
+        if flags & WRITE == 0 { j.objs[n].flags |= LENGTH_FIXED }
+        return true
+    }
+    j.define(o, k, Slot { v: d.v ?? old.v, set: old.set, flags })?
+}
+
+fn Js.from_slot(mut j: Js, s: Slot) -> Val {
+    let o = j.plain()
+    if s.flags & ACCESS != 0 {
+        j.put(o, "get", s.v)
+        j.put(o, "set", if s.set == NONE { .Undef } else { .Obj(s.set) })
+    } else {
+        j.put(o, "value", s.v)
+        j.put(o, "writable", .Bool(s.flags & WRITE != 0))
+    }
+    j.put(o, "enumerable", .Bool(s.flags & ENUM != 0))
+    j.put(o, "configurable", .Bool(s.flags & CONFIG != 0))
+    .Obj(o)
+}
+
+fn Js.set_proto_of(mut j: Js, o: u32, p: u32) -> bool fails { Stop } {
+    let n = o.to_u64()
+    if j.objs[n].kind is .Proxy { .. } { return j.proxy_set_proto(o, p)? }
+    if j.objs[n].proto == p { return true }
+    if j.objs[n].flags & FIXED != 0 || o == j.protos[P_Object] { return false }
+    let at = p
+    while at != NONE {
+        if at == o { return false }
+        if j.objs[at.to_u64()].kind is .Proxy { .. } { break }
+        at = j.objs[at.to_u64()].proto
+    }
+    j.objs[n].proto = p
+    true
+}
+
+fn Js.is_open(mut j: Js, o: u32) -> bool fails { Stop } {
+    if j.objs[o.to_u64()].kind is .Proxy { .. } { return j.proxy_flag(o, "isExtensible")? }
+    j.objs[o.to_u64()].flags & FIXED == 0
+}
+
+fn Js.close_off(mut j: Js, o: u32) -> bool fails { Stop } {
+    if j.objs[o.to_u64()].kind is .Proxy { .. } { return j.proxy_flag(o, "preventExtensions")? }
+    if j.objs[o.to_u64()].flags & LAZY != 0 { j.settle(o) }
+    j.objs[o.to_u64()].flags |= FIXED
+    true
+}
+
+// js class Object/1
+fn object(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !(j.target is .Undef) && !j.strict_eq(cp(j.target), cp(j.callee)) {
+        let p = j.new_proto(P_Object)?
+        return .Obj(j.make(.Plain, p))
+    }
+    let v = j.arg(a, 0)
+    if is_nothing(v) { return .Obj(j.plain()) }
+    .Obj(j.to_obj(v)?)
+}
+
+/// `keys`, `values` and `entries`, by number.
+fn Js.listing(mut j: Js, v: Val, way: u8) -> Val fails { Stop } {
+    let o = j.to_obj(v)?
+    let out: Vec<Val> = []
+    for k in j.own_keys(o)? {
+        if is_sym(k) { continue }
+        if j.own(o, k)? is .Some(s) {
+            if s.flags & ENUM == 0 { continue }
+            let name = j.key_val(k)
+            if way == 0 { out.push(name) } else {
+                let x = j.get_from(o, k, .Obj(o))?
+                out.push(if way == 1 { x } else { j.array([name, x]) })
+            }
+        }
+    }
+    j.array(out)
+}
+
+// js Object.keys/1
+fn object_keys(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.listing(j.arg(a, 0), 0)? }
+
+// js Object.values/1
+fn object_values(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.listing(j.arg(a, 0), 1)? }
+
+// js Object.entries/1
+fn object_entries(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.listing(j.arg(a, 0), 2)? }
+
+// js Object.assign/2
+fn object_assign(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let to = j.to_obj(j.arg(a, 0))?
+    for i in 1..std.num.max(a.n, 1) {
+        let v = j.arg(a, i)
+        if is_nothing(v) { continue }
+        let o = j.to_obj(v)?
+        for k in j.own_keys(o)? {
+            if j.own(o, k)? is .Some(s) {
+                if s.flags & ENUM != 0 {
+                    let x = j.get_from(o, k, .Obj(o))?
+                    j.set(.Obj(to), k, x, true)?
+                }
+            }
+        }
+    }
+    .Obj(to)
+}
+
+// js Object.create/2
+fn object_create(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let p: u32 = match j.arg(a, 0) {
+        .Obj(o) => o
+        .Null => NONE
+        v => fail j.type_error("Object prototype may only be an Object or null: ${j.show(v)}")
+    }
+    let o = j.make(.Plain, p)
+    let d = j.arg(a, 1)
+    if !(d is .Undef) { j.define_all(o, d)? }
+    .Obj(o)
+}
+
+fn Js.define_all(mut j: Js, o: u32, from: Val) fails { Stop } {
+    let f = j.to_obj(from)?
+    let todo: Vec<(u64, Desc)> = []
+    for k in j.own_keys(f)? {
+        if j.own(f, k)? is .Some(s) {
+            if s.flags & ENUM != 0 {
+                let v = j.get_from(f, k, .Obj(f))?
+                todo.push((k, j.to_desc(v)?))
+            }
+        }
+    }
+    for x in todo { if !j.define_desc(o, x.0, x.1)? { fail j.type_error("Cannot redefine property: ${j.key_text(x.0)}") } }
+}
+
+// js Object.defineProperties/2
+fn object_define_properties(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let .Obj(o) = j.arg(a, 0) else { fail j.type_error("Object.defineProperties called on non-object") }
+    j.define_all(o, j.arg(a, 1))?
+    .Obj(o)
+}
+
+// js Object.defineProperty/3
+fn object_define_property(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let .Obj(o) = j.arg(a, 0) else { fail j.type_error("Object.defineProperty called on non-object") }
+    let k = j.to_key(j.arg(a, 1))?
+    let d = j.to_desc(j.arg(a, 2))?
+    if !j.define_desc(o, k, d)? {
+        if j.own(o, k)? is .None { fail j.type_error("Cannot define property ${j.key_text(k)}, object is not extensible") }
+        fail j.type_error("Cannot redefine property: ${j.key_text(k)}")
+    }
+    .Obj(o)
+}
+
+// js Object.getOwnPropertyDescriptor/2
+fn object_get_own_property_descriptor(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(j.arg(a, 0))?
+    let k = j.to_key(j.arg(a, 1))?
+    if j.own(o, k)? is .Some(s) { j.from_slot(s) } else { .Undef }
+}
+
+// js Object.getOwnPropertyDescriptors/1
+fn object_get_own_property_descriptors(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(j.arg(a, 0))?
+    let out = j.plain()
+    for k in j.own_keys(o)? {
+        if j.own(o, k)? is .Some(s) {
+            let v = j.from_slot(s)
+            let _ = j.define(out, k, Slot { v })?
+        }
+    }
+    .Obj(out)
+}
+
+// js Object.getOwnPropertyNames/1
+fn object_get_own_property_names(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(j.arg(a, 0))?
+    let out: Vec<Val> = []
+    for k in j.own_keys(o)? { if !is_sym(k) { out.push(j.key_val(k)) } }
+    j.array(out)
+}
+
+// js Object.getOwnPropertySymbols/1
+fn object_get_own_property_symbols(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(j.arg(a, 0))?
+    let out: Vec<Val> = []
+    for k in j.own_keys(o)? { if is_sym(k) { out.push(j.key_val(k)) } }
+    j.array(out)
+}
+
+// js Object.getPrototypeOf/1
+fn object_get_prototype_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(j.arg(a, 0))?
+    let p = j.proto_of(o)?
+    if p == NONE { .Null } else { .Obj(p) }
+}
+
+// js Object.setPrototypeOf/2
+fn object_set_prototype_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let v = j.arg(a, 0)
+    if is_nothing(v) { fail j.type_error("Object.setPrototypeOf called on null or undefined") }
+    let p: u32 = match j.arg(a, 1) {
+        .Obj(x) => x
+        .Null => NONE
+        x => fail j.type_error("Object prototype may only be an Object or null: ${j.show(x)}")
+    }
+    if v is .Obj(o) {
+        if !j.set_proto_of(o, p)? {
+            if j.is_open(o)? && o != j.protos[P_Object] { fail j.type_error("Cyclic __proto__ value") }
+            fail j.type_error("${j.brief(v)} is not extensible")
+        }
+    }
+    v
+}
+
+// js Object.is/2
+fn object_is(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(j.same_value(j.arg(a, 0), j.arg(a, 1))) }
+
+// js Object.hasOwn/2
+fn object_has_own(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(j.arg(a, 0))?
+    let k = j.to_key(j.arg(a, 1))?
+    .Bool(j.own(o, k)? is .Some(_))
+}
+
+/// Takes attributes away from every property; `lock` also makes values read-only.
+fn Js.seal(mut j: Js, o: u32, lock: bool) fails { Stop } {
+    if j.objs[o.to_u64()].kind is .Proxy { .. } | .View { .. } | .Host { .. } {
+        let _ = j.close_off(o)?
+        for k in j.own_keys(o)? {
+            let give: u8 = if lock { CONFIG | WRITE } else { CONFIG }
+            if j.own(o, k)? is .Some(s) {
+                if s.flags & ACCESS != 0 { give = CONFIG }
+                if !j.define_desc(o, k, Desc { v: .None, get: .None, set: .None, flags: 0, given: give })? { fail j.type_error("Cannot freeze") }
+            }
+        }
+        return
+    }
+    if lock {
+        j.freeze(o)
+        return
+    }
+    let n = o.to_u64()
+    if j.objs[n].flags & LAZY != 0 { j.settle(o) }
+    if j.objs[n].kind is .Array(_) { j.spread_out(n) }
+    for s in mut j.objs[n].slots { s.flags = s.flags & ~CONFIG }
+    j.objs[n].flags |= FIXED
+}
+
+// js Object.freeze/1
+fn object_freeze(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.arg(a, 0) is .Obj(o) { j.seal(o, true)? }
+    j.arg(a, 0)
+}
+
+// js Object.seal/1
+fn object_seal(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.arg(a, 0) is .Obj(o) { j.seal(o, false)? }
+    j.arg(a, 0)
+}
+
+// js Object.preventExtensions/1
+fn object_prevent_extensions(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.arg(a, 0) is .Obj(o) { if !j.close_off(o)? { fail j.type_error("Cannot prevent extensions") } }
+    j.arg(a, 0)
+}
+
+// js Object.isExtensible/1
+fn object_is_extensible(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(if j.arg(a, 0) is .Obj(o) { j.is_open(o)? } else { false }) }
+
+fn Js.is_sealed(mut j: Js, v: Val, bits: u8) -> Val fails { Stop } {
+    let .Obj(o) = v else { return .Bool(true) }
+    if j.is_open(o)? { return .Bool(false) }
+    for k in j.own_keys(o)? { if j.own(o, k)? is .Some(s) { if s.flags & (if s.flags & ACCESS != 0 { CONFIG } else { bits }) != 0 { return .Bool(false) } } }
+    .Bool(true)
+}
+
+// js Object.isFrozen/1
+fn object_is_frozen(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.is_sealed(j.arg(a, 0), CONFIG | WRITE)? }
+
+// js Object.isSealed/1
+fn object_is_sealed(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.is_sealed(j.arg(a, 0), CONFIG)? }
+
+// js Object.fromEntries/1
+fn object_from_entries(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.plain()
+    let (it, next) = j.iterate(j.arg(a, 0))?
+    while j.step(it, next)? is .Some(e) {
+        if !(e is .Obj(_)) {
+            j.close_iter(it)?
+            fail j.type_error("Iterator value ${j.show(e)} is not an entry object")
+        }
+        let k = j.get(e, key_index(0))?
+        let v = j.get(e, key_index(1))?
+        let key = j.to_key(k)?
+        let _ = j.define(o, key, Slot { v })?
+    }
+    .Obj(o)
+}
+
+// js Object.groupBy/2
+fn object_group_by(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.make(.Plain, NONE)
+    let f = j.arg(a, 1)
+    if !j.callable(f) { fail j.type_error("${j.show(f)} is not a function") }
+    let i: f64 = 0.0
+    for v in j.collect(j.arg(a, 0))? {
+        let r = j.call(f, .Undef, [v, .Num(i)])?
+        let k = j.to_key(r)?
+        if j.own(o, k)? is .Some(s) { j.append(s.v, v) } else {
+            let l = j.array([v])
+            let _ = j.define(o, k, Slot { v: l })?
+        }
+        i += 1.0
+    }
+    .Obj(o)
+}
+
+// js Object.prototype.hasOwnProperty/1
+fn object_has_own_property(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let k = j.to_key(j.arg(a, 0))?
+    let o = j.to_obj(t)?
+    .Bool(j.own(o, k)? is .Some(_))
+}
+
+// js Object.prototype.isPrototypeOf/1
+fn object_is_prototype_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let .Obj(v) = j.arg(a, 0) else { return .Bool(false) }
+    let o = j.to_obj(t)?
+    let at = j.proto_of(v)?
+    while at != NONE {
+        if at == o { return .Bool(true) }
+        at = j.proto_of(at)?
+    }
+    .Bool(false)
+}
+
+// js Object.prototype.propertyIsEnumerable/1
+fn object_property_is_enumerable(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let k = j.to_key(j.arg(a, 0))?
+    let o = j.to_obj(t)?
+    .Bool(if j.own(o, k)? is .Some(s) { s.flags & ENUM != 0 } else { false })
+}
+
+// js Object.prototype.toString/0
+fn object_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if t is .Undef { return j.str("[object Undefined]") }
+    if t is .Null { return j.str("[object Null]") }
+    let o = j.to_obj(t)?
+    let tag = j.get_from(o, KEY_SYM | SYM_toStringTag, t)?
+    let name: str = if tag is .Str(s) { j.text(s) } else if j.is_array(.Obj(o))? { "Array" } else if j.callable(.Obj(o)) { "Function" } else {
+        match j.objs[o.to_u64()].kind {
+            .Error => "Error"
+            .Date(_) => "Date"
+            .Regex(_) => "RegExp"
+            .Arguments => "Arguments"
+            .Wrap => match j.objs[o.to_u64()].elems[0] {
+                .Num(_) => "Number"
+                .Str(_) => "String"
+                .Bool(_) => "Boolean"
+                _ => "Object"
+            }
+            _ => "Object"
+        }
+    }
+    j.str("[object $name]")
+}
+
+// js Object.prototype.toLocaleString/0
+fn object_to_locale_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.invoke(t, K_toString, [])? }
+
+// js Object.prototype.valueOf/0
+fn object_value_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Obj(j.to_obj(t)?) }
+
+// js get Object.prototype.__proto__
+fn object_get_proto(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let p = j.proto_of(o)?
+    if p == NONE { .Null } else { .Obj(p) }
+}
+
+// js set Object.prototype.__proto__
+fn object_set_proto(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if t is .Obj(o) {
+        let p: u32 = match j.arg(a, 0) {
+            .Obj(x) => x
+            .Null => NONE
+            _ => return .Undef
+        }
+        if !j.set_proto_of(o, p)? { fail j.type_error("Cyclic __proto__ value") }
+    }
+    .Undef
+}
+
+fn Js.legacy_accessor(mut j: Js, t: Val, a: Args, set: bool) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let f = j.arg(a, 1)
+    if !j.callable(f) { fail j.type_error("${j.show(f)} is not a function") }
+    let k = j.to_key(j.arg(a, 0))?
+    let d = Desc { v: .None, get: .None, set: .None, flags: ENUM | CONFIG, given: ENUM | CONFIG }
+    if set { d.set = .Some(f) } else { d.get = .Some(f) }
+    if !j.define_desc(o, k, d)? { fail j.type_error("Cannot redefine property: ${j.key_text(k)}") }
+    .Undef
+}
+
+// js Object.prototype.__defineGetter__/2
+fn object_define_getter(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.legacy_accessor(t, a, false)? }
+
+// js Object.prototype.__defineSetter__/2
+fn object_define_setter(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.legacy_accessor(t, a, true)? }
+
+fn Js.find_accessor(mut j: Js, t: Val, a: Args, set: bool) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let k = j.to_key(j.arg(a, 0))?
+    if j.lookup(o, k)? is .Some(s) { if s.flags & ACCESS != 0 { return if set { if s.set == NONE { .Undef } else { .Obj(s.set) } } else { s.v } } }
+    .Undef
+}
+
+// js Object.prototype.__lookupGetter__/1
+fn object_lookup_getter(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.find_accessor(t, a, false)? }
+
+// js Object.prototype.__lookupSetter__/1
+fn object_lookup_setter(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.find_accessor(t, a, true)? }
+
+// Functions.
+
+// js class Function/1
+fn function(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_function(a, "function")? }
+
+// js internal/1
+fn generator_function(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_function(a, "function*")? }
+
+// js internal/1
+fn async_function(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_function(a, "async function")? }
+
+// js internal/1
+fn async_generator_function(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_function(a, "async function*")? }
+
+fn Js.make_function(mut j: Js, a: Args, word: str) -> Val fails { Stop } {
+    let params: str = ""
+    let body: str = ""
+    for i in 0..a.n {
+        let s = j.to_text(j.arg(a, i))?
+        if i + 1 == a.n { body = s } else {
+            if i > 0 { params.push(",") }
+            params.push(s)
+        }
+    }
+    // Each part must stand on its own.
+    let _ = j.load(utf16("($word anonymous(\n) {\n$body\n})"), Entry { scope: NONE, strict: false, eval: false })?
+    let c = j.load(utf16("($word anonymous($params\n) {\n$body\n})"), Entry { scope: NONE, strict: false, eval: false })?
+    let env = j.env
+    j.env = NONE
+    let r = try j.start_script(c, NONE, .Obj(cp(j.global)), j.protos[P_Function])
+    if j.frames.len() == 0 { j.env = env }
+    r?
+}
+
+// js Function.prototype.call/1
+fn function_call(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let args: Vec<Val> = []
+    for i in 1..std.num.max(a.n, 1) { args.push(j.arg(a, i)) }
+    if !j.callable(t) { fail j.type_error("Function.prototype.call was called on ${j.show(t)}, which is ${j.type_name(t)} and not a function") }
+    j.call(t, j.arg(a, 0), args)?
+}
+
+/// The items of an array-like value, as arguments.
+fn Js.arg_list(mut j: Js, v: Val) -> Vec<Val> fails { Stop } {
+    let .Obj(o) = v else { fail j.type_error("CreateListFromArrayLike called on non-object") }
+    let n = j.length_of(o)?
+    if n > 1_000_000 { fail j.range_error("Maximum call stack size exceeded") }
+    let out: Vec<Val> = []
+    for i in 0..n { out.push(j.get_from(o, key_index(i.to_u32()), v)?) }
+    out
+}
+
+// js Function.prototype.apply/2
+fn function_apply(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !j.callable(t) { fail j.type_error("Function.prototype.apply was called on ${j.show(t)}, which is ${j.type_name(t)} and not a function") }
+    let xs: Vec<Val> = if is_nothing(j.arg(a, 1)) { [] } else { j.arg_list(j.arg(a, 1))? }
+    j.call(t, j.arg(a, 0), xs)?
+}
+
+// js Function.prototype.bind/1
+fn function_bind(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let .Obj(f) = t else { fail j.type_error("Bind must be called on a function") }
+    if !j.callable(t) { fail j.type_error("Bind must be called on a function") }
+    let xs: Vec<Val> = [t, j.arg(a, 0)]
+    for i in 1..std.num.max(a.n, 1) { xs.push(j.arg(a, i)) }
+    let o = j.make(.Bound, j.proto_of(f)?)
+    let more = xs.len() - 2
+    j.objs[o.to_u64()].elems = xs
+    let len: f64 = 0.0
+    if j.own(f, K_length)? is .Some(_) { if j.get_from(f, K_length, t)? is .Num(n) { len = std.f64.max(0.0, n.trunc() - more.to_f64()) } }
+    let name = j.get_from(f, K_name, t)?
+    let s = j.str("bound ${if name is .Str(x) { j.text(x) } else { "" }}")
+    j.put_hidden(o, K_length, .Num(len), CONFIG)
+    j.put_hidden(o, K_name, s, CONFIG)
+    .Obj(o)
+}
+
+fn Js.function_text(mut j: Js, o: u32) -> str {
+    if j.objs[o.to_u64()].kind is .Func { code, .. } {
+        let c = code.to_u64()
+        let src = j.codes[c].source.to_u64()
+        return utf8(j.sources[src][j.codes[c].start..j.codes[c].end])
+    }
+    let n = j.own(o, K_name) catch { _ => .None }
+    let name: str = if n is .Some(s) { if s.v is .Str(t) { j.text(t) } else { "" } } else { "" }
+    "function $name() { [native code] }"
+}
+
+// js Function.prototype.toString/0
+fn function_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if t is .Obj(o) { if j.callable(t) { return j.str(j.function_text(o)) } }
+    fail j.type_error("Function.prototype.toString requires that 'this' be a Function")
+}
+
+// js Function.prototype.@@hasInstance/1
+fn function_has_instance(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !j.callable(t) { return .Bool(false) }
+    .Bool(j.has_instance(t, j.arg(a, 0))?)
+}
+
+// js internal/0
+fn no_op(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Undef }
+
+// Errors.
+
+fn Js.make_error(mut j: Js, a: Args, proto: u64, first: u64) -> Val fails { Stop } {
+    let p = j.proto_for(if j.target is .Undef { j.callee } else { j.target }, proto)?
+    let o = j.make(.Error, p)
+    let m = j.arg(a, first)
+    if !(m is .Undef) {
+        let s = j.to_str(m)?
+        j.put_hidden(o, K_message, .Str(s), HIDDEN)
+    }
+    if j.arg(a, first + 1) is .Obj(x) {
+        if j.has(x, K_cause)? {
+            let c = j.get_from(x, K_cause, .Obj(x))?
+            j.put_hidden(o, K_cause, c, HIDDEN)
+        }
+    }
+    j.add_stack(o)
+    .Obj(o)
+}
+
+// js class Error/1
+fn error(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_error(a, P_Error, 0)? }
+
+// js class TypeError/1 : Error
+fn type_error(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_error(a, P_TypeError, 0)? }
+
+// js class RangeError/1 : Error
+fn range_error(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_error(a, P_RangeError, 0)? }
+
+// js class ReferenceError/1 : Error
+fn reference_error(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_error(a, P_ReferenceError, 0)? }
+
+// js class SyntaxError/1 : Error
+fn syntax_error(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_error(a, P_SyntaxError, 0)? }
+
+// js class EvalError/1 : Error
+fn eval_error(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_error(a, P_EvalError, 0)? }
+
+// js class URIError/1 : Error
+fn uri_error(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_error(a, P_URIError, 0)? }
+
+// js class AggregateError/2 : Error
+fn aggregate_error(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let e = j.make_error(a, P_AggregateError, 1)?
+    let xs = j.collect(j.arg(a, 0))?
+    let l = j.array(xs)
+    if e is .Obj(o) { j.put_hidden(o, K_errors, l, HIDDEN) }
+    e
+}
+
+// js Error.prototype.toString/0
+fn error_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !(t is .Obj(_)) { fail j.type_error("Error.prototype.toString requires that 'this' be a JSReceiver") }
+    let n = j.get(t, K_name)?
+    let m = j.get(t, K_message)?
+    let name: str = if n is .Undef { "Error" } else { j.to_text(n)? }
+    let msg: str = if m is .Undef { "" } else { j.to_text(m)? }
+    j.str(if name == "" { msg } else if msg == "" { name } else { "$name: $msg" })
+}
+
+/// What an uncaught exception reads as.
+pub fn Js.exception_text(mut j: Js) -> str {
+    let v = j.exc
+    let s = j.to_text(v) catch { _ => "Error" }
+    j.exc = .Undef
+    s
+}
+
+// Symbols.
+
+// js class Symbol/0
+fn symbol(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if !(j.target is .Undef) { fail j.type_error("Symbol is not a constructor") }
+    let d = j.arg(a, 0)
+    let text: Val = if d is .Undef { .Undef } else { .Str(j.to_str(d)?) }
+    .Sym(j.symbol(text, false))
+}
+
+// js Symbol.for/1
+fn symbol_for(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.to_str(j.arg(a, 0))?
+    let k = j.atom_of(s)
+    if j.registry.get_cloned(k) is .Some(n) { return .Sym(n) }
+    let n = j.symbol(.Str(s), false)
+    j.registry.insert(k, n)
+    .Sym(n)
+}
+
+// js Symbol.keyFor/1
+fn symbol_key_for(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let .Sym(s) = j.arg(a, 0) else { fail j.type_error("${j.show(j.arg(a, 0))} is not a symbol") }
+    if j.syms[s.to_u64()].text is .Str(x) {
+        let k = j.atom_of(x)
+        if j.registry.get_cloned(k) is .Some(n) { if n == s { return .Str(x) } }
+    }
+    .Undef
+}
+
+fn Js.this_symbol(mut j: Js, t: Val) -> u32 fails { Stop } {
+    if j.unwrap(t) is .Sym(s) { return s }
+    fail j.type_error("${j.show(t)} is not a symbol")
+}
+
+/// The primitive inside a wrapper object.
+fn Js.unwrap(j: Js, v: Val) -> Val {
+    if v is .Obj(o) { if j.objs[o.to_u64()].kind is .Wrap { return j.objs[o.to_u64()].elems[0] } }
+    v
+}
+
+// js Symbol.prototype.toString/0
+fn symbol_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_symbol(t)?
+    j.str(j.key_text(KEY_SYM | s.to_u64()))
+}
+
+// js Symbol.prototype.valueOf/0
+// js Symbol.prototype.@@toPrimitive/1 readonly
+fn symbol_value_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Sym(j.this_symbol(t)?) }
+
+// js get Symbol.prototype.description
+fn symbol_description(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s = j.this_symbol(t)?
+    j.syms[s.to_u64()].text
+}
+
+// Booleans.
+
+// js class Boolean/1
+fn boolean(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let v: Val = .Bool(j.truthy(j.arg(a, 0)))
+    if j.target is .Undef { return v }
+    j.boxed(v, P_Boolean)?
+}
+
+/// A wrapper made by `new`.
+fn Js.boxed(mut j: Js, v: Val, proto: u64) -> Val fails { Stop } {
+    let p = j.new_proto(proto)?
+    let o = j.wrap(v)
+    j.objs[o.to_u64()].proto = p
+    .Obj(o)
+}
+
+// js Boolean.prototype.toString/0
+fn boolean_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let .Bool(b) = j.unwrap(t) else { fail j.type_error("Boolean.prototype.toString requires that 'this' be a Boolean") }
+    j.str(if b { "true" } else { "false" })
+}
+
+// js Boolean.prototype.valueOf/0
+fn boolean_value_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let .Bool(b) = j.unwrap(t) else { fail j.type_error("Boolean.prototype.valueOf requires that 'this' be a Boolean") }
+    .Bool(b)
+}
+
+// Reflect.
+
+// js object Reflect
+
+fn Js.reflected(mut j: Js, a: Args, what: str) -> u32 fails { Stop } {
+    if j.arg(a, 0) is .Obj(o) { return o }
+    fail j.type_error("Reflect.$what called on non-object")
+}
+
+// js Reflect.apply/3
+fn reflect_apply(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let f = j.arg(a, 0)
+    if !j.callable(f) { fail j.type_error("Function.prototype.apply was called on ${j.show(f)}, which is ${j.type_name(f)} and not a function") }
+    let xs = j.arg_list(j.arg(a, 2))?
+    j.call(f, j.arg(a, 1), xs)?
+}
+
+// js Reflect.construct/2
+fn reflect_construct(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let f = j.arg(a, 0)
+    let n = if a.n > 2 { j.arg(a, 2) } else { f }
+    if !j.is_ctor(f) { fail j.type_error("${j.show(f)} is not a constructor") }
+    if !j.is_ctor(n) { fail j.type_error("${j.show(n)} is not a constructor") }
+    let xs = j.arg_list(j.arg(a, 1))?
+    j.construct(f, xs, n)?
+}
+
+// js Reflect.defineProperty/3
+fn reflect_define_property(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "defineProperty")?
+    let k = j.to_key(j.arg(a, 1))?
+    let d = j.to_desc(j.arg(a, 2))?
+    .Bool(j.define_desc(o, k, d)?)
+}
+
+// js Reflect.deleteProperty/2
+fn reflect_delete_property(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "deleteProperty")?
+    let k = j.to_key(j.arg(a, 1))?
+    .Bool(j.remove(o, k)?)
+}
+
+// js Reflect.get/2
+fn reflect_get(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "get")?
+    let k = j.to_key(j.arg(a, 1))?
+    j.get_from(o, k, if a.n > 2 { j.arg(a, 2) } else { .Obj(o) })?
+}
+
+// js Reflect.set/3
+fn reflect_set(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "set")?
+    let k = j.to_key(j.arg(a, 1))?
+    .Bool(j.set_on(o, k, j.arg(a, 2), if a.n > 3 { j.arg(a, 3) } else { .Obj(o) })?)
+}
+
+// js Reflect.getOwnPropertyDescriptor/2
+fn reflect_get_own_property_descriptor(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "getOwnPropertyDescriptor")?
+    let k = j.to_key(j.arg(a, 1))?
+    if j.own(o, k)? is .Some(s) { j.from_slot(s) } else { .Undef }
+}
+
+// js Reflect.getPrototypeOf/1
+fn reflect_get_prototype_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "getPrototypeOf")?
+    let p = j.proto_of(o)?
+    if p == NONE { .Null } else { .Obj(p) }
+}
+
+// js Reflect.setPrototypeOf/2
+fn reflect_set_prototype_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "setPrototypeOf")?
+    let p: u32 = match j.arg(a, 1) {
+        .Obj(x) => x
+        .Null => NONE
+        x => fail j.type_error("Object prototype may only be an Object or null: ${j.show(x)}")
+    }
+    .Bool(j.set_proto_of(o, p)?)
+}
+
+// js Reflect.has/2
+fn reflect_has(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "has")?
+    let k = j.to_key(j.arg(a, 1))?
+    .Bool(j.has(o, k)?)
+}
+
+// js Reflect.isExtensible/1
+fn reflect_is_extensible(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "isExtensible")?
+    .Bool(j.is_open(o)?)
+}
+
+// js Reflect.preventExtensions/1
+fn reflect_prevent_extensions(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "preventExtensions")?
+    .Bool(j.close_off(o)?)
+}
+
+// js Reflect.ownKeys/1
+fn reflect_own_keys(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.reflected(a, "ownKeys")?
+    let out: Vec<Val> = []
+    for k in j.own_keys(o)? { out.push(j.key_val(k)) }
+    j.array(out)
+}
+
+// Proxy.
+
+// js class Proxy/2
+fn proxy(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.target is .Undef { fail j.type_error("Constructor Proxy requires 'new'") }
+    j.new_proxy(j.arg(a, 0), j.arg(a, 1))?
+}
+
+fn Js.new_proxy(mut j: Js, v: Val, h: Val) -> Val fails { Stop } {
+    if v is .Obj(target) { if h is .Obj(handler) { return .Obj(j.make(.Proxy { target, handler }, NONE)) } }
+    fail j.type_error("Cannot create proxy with a non-object as target or handler")
+}
+
+// js Proxy.revocable/2
+fn proxy_revocable(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let p = j.new_proxy(j.arg(a, 0), j.arg(a, 1))?
+    let o = j.plain()
+    j.put(o, "proxy", p)
+    let f = j.native_fn(.ProxyRevoke, [p])
+    j.put(o, "revoke", f)
+    .Obj(o)
+}
+
+// js internal/0
+fn proxy_revoke(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.kept(0) is .Obj(p) { if j.objs[p.to_u64()].kind is .Proxy { target, .. } { j.objs[p.to_u64()].kind = .Proxy { target, handler: NONE } } }
+    .Undef
+}
+
+/// A proxy's target, handler and the trap of that name, which may be undefined.
+fn Js.trap(mut j: Js, p: u32, name: str) -> (u32, Val, Val) fails { Stop } {
+    let .Proxy { target, handler } = j.objs[p.to_u64()].kind else { return (p, .Undef, .Undef) }
+    if handler == NONE { fail j.type_error("Cannot perform '$name' on a proxy that has been revoked") }
+    if j.nested > NESTING { fail j.range_error("Maximum call stack size exceeded") }
+    let f = j.at(handler, name)?
+    if !is_nothing(f) && !j.callable(f) { fail j.type_error("${j.show(f)} returned for property '$name' of object '#<Object>' is not a function") }
+    (target, .Obj(handler), if f is .Null { .Undef } else { f })
+}
+
+/// Counts proxies inside proxies, which take room on the machine's own stack.
+fn Js.deeper(mut j: Js) fails { Stop } {
+    j.nested += 1
+    if j.nested > NESTING { fail j.range_error("Maximum call stack size exceeded") }
+}
+
+fn Js.proxy_get(mut j: Js, p: u32, k: u64, this: Val) -> Val fails { Stop } {
+    let (t, h, f) = j.trap(p, "get")?
+    let deep = j.nested
+    j.deeper()?
+    let r = if f is .Undef { try j.get_from(t, k, this) } else { try j.call(f, h, [.Obj(t), j.key_val(k), this]) }
+    j.nested = deep
+    let v = r?
+    if !(f is .Undef) {
+        if j.own(t, k)? is .Some(s) {
+            if s.flags & (CONFIG | WRITE | ACCESS) == 0 && !j.same_value(s.v, v) { fail j.type_error("'get' on proxy: property '${j.key_text(k)}' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value") }
+        }
+    }
+    v
+}
+
+fn Js.proxy_set(mut j: Js, p: u32, k: u64, v: Val, this: Val) -> bool fails { Stop } {
+    let (t, h, f) = j.trap(p, "set")?
+    let deep = j.nested
+    j.deeper()?
+    if f is .Undef {
+        let r = try j.set_on(t, k, v, this)
+        j.nested = deep
+        return r?
+    }
+    let r = try j.call(f, h, [.Obj(t), j.key_val(k), v, this])
+    j.nested = deep
+    j.truthy(r?)
+}
+
+fn Js.proxy_has(mut j: Js, p: u32, k: u64) -> bool fails { Stop } {
+    let (t, h, f) = j.trap(p, "has")?
+    if f is .Undef { return j.has(t, k)? }
+    let r = j.call(f, h, [.Obj(t), j.key_val(k)])?
+    j.truthy(r)
+}
+
+fn Js.proxy_delete(mut j: Js, p: u32, k: u64) -> bool fails { Stop } {
+    let (t, h, f) = j.trap(p, "deleteProperty")?
+    if f is .Undef { return j.remove(t, k)? }
+    let r = j.call(f, h, [.Obj(t), j.key_val(k)])?
+    j.truthy(r)
+}
+
+fn Js.proxy_own(mut j: Js, p: u32, k: u64) -> Option<Slot> fails { Stop } {
+    let (t, h, f) = j.trap(p, "getOwnPropertyDescriptor")?
+    if f is .Undef { return j.own(t, k)? }
+    let r = j.call(f, h, [.Obj(t), j.key_val(k)])?
+    if r is .Undef { return .None }
+    if !(r is .Obj(_)) { fail j.type_error("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property '${j.key_text(k)}'") }
+    let d = j.to_desc(r)?
+    if d.get is .Some(_) || d.set is .Some(_) { return .Some(Slot { v: d.get ?? .Undef, set: if d.set is .Some(s) { if s is .Obj(x) { x } else { NONE } } else { NONE }, flags: d.flags | ACCESS }) }
+    .Some(Slot { v: d.v ?? .Undef, set: NONE, flags: d.flags })
+}
+
+fn Js.proxy_define(mut j: Js, p: u32, k: u64, s: Slot) -> bool fails { Stop } {
+    let d = Desc { v: .None, get: .None, set: .None, flags: s.flags & PLAIN, given: ENUM | CONFIG }
+    if s.flags & ACCESS != 0 {
+        d.get = .Some(s.v)
+        d.set = .Some(if s.set == NONE { .Undef } else { .Obj(s.set) })
+    } else {
+        d.v = .Some(s.v)
+        d.given = PLAIN
+    }
+    j.proxy_define_desc(p, k, d)?
+}
+
+fn Js.proxy_define_desc(mut j: Js, p: u32, k: u64, d: Desc) -> bool fails { Stop } {
+    let (t, h, f) = j.trap(p, "defineProperty")?
+    if f is .Undef { return j.define_desc(t, k, d)? }
+    let o = j.plain()
+    if d.v is .Some(v) { j.put(o, "value", v) }
+    if d.given & WRITE != 0 { j.put(o, "writable", .Bool(d.flags & WRITE != 0)) }
+    if d.get is .Some(v) { j.put(o, "get", v) }
+    if d.set is .Some(v) { j.put(o, "set", v) }
+    if d.given & ENUM != 0 { j.put(o, "enumerable", .Bool(d.flags & ENUM != 0)) }
+    if d.given & CONFIG != 0 { j.put(o, "configurable", .Bool(d.flags & CONFIG != 0)) }
+    let r = j.call(f, h, [.Obj(t), j.key_val(k), .Obj(o)])?
+    j.truthy(r)
+}
+
+fn Js.proxy_keys(mut j: Js, p: u32) -> Vec<u64> fails { Stop } {
+    let (t, h, f) = j.trap(p, "ownKeys")?
+    if f is .Undef { return j.own_keys(t)? }
+    let r = j.call(f, h, [.Obj(t)])?
+    let out: Vec<u64> = []
+    for v in j.arg_list(r)? {
+        if !(v is .Str(_) | .Sym(_)) { fail j.type_error("${j.show(v)} is not a valid property name") }
+        let k = j.to_key(v)?
+        if out.contains(k) { fail j.type_error("'ownKeys' on proxy: trap returned duplicate entries") }
+        out.push(k)
+    }
+    out
+}
+
+fn Js.proxy_proto(mut j: Js, p: u32) -> u32 fails { Stop } {
+    let (t, h, f) = j.trap(p, "getPrototypeOf")?
+    if f is .Undef { return j.proto_of(t)? }
+    match j.call(f, h, [.Obj(t)])? {
+        .Obj(o) => o
+        .Null => NONE
+        _ => fail j.type_error("'getPrototypeOf' on proxy: trap returned neither object nor null")
+    }
+}
+
+fn Js.proxy_set_proto(mut j: Js, p: u32, to: u32) -> bool fails { Stop } {
+    let (t, h, f) = j.trap(p, "setPrototypeOf")?
+    if f is .Undef { return j.set_proto_of(t, to)? }
+    let r = j.call(f, h, [.Obj(t), if to == NONE { .Null } else { .Obj(to) }])?
+    j.truthy(r)
+}
+
+/// `isExtensible` and `preventExtensions`.
+fn Js.proxy_flag(mut j: Js, p: u32, name: str) -> bool fails { Stop } {
+    let (t, h, f) = j.trap(p, name)?
+    if f is .Undef { return if name == "isExtensible" { j.is_open(t)? } else { j.close_off(t)? } }
+    let r = j.call(f, h, [.Obj(t)])?
+    let b = j.truthy(r)
+    if name == "isExtensible" && b != j.is_open(t)? { fail j.type_error("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '${j.is_open(t)?}')") }
+    b
+}
+
+fn Js.proxy_call(mut j: Js, p: u32, at: u64, target: Val, made: bool) -> Val fails { Stop } {
+    let v: Val = .Obj(p)
+    if !j.callable(v) || (made && !j.is_ctor(v)) { fail j.not_callable(v, made) }
+    let (t, h, f) = j.trap(p, if made { "construct" } else { "apply" })?
+    let xs = j.stack.view_of()[at + 2..].to_vec()
+    let new_target: Val = if j.strict_eq(target, v) && f is .Undef { .Obj(t) } else { target }
+    if f is .Undef { return if made { j.construct(.Obj(t), xs, new_target)? } else { j.call(.Obj(t), j.stack[at], xs)? } }
+    let l = j.array(xs)
+    if made {
+        let r = j.call(f, h, [.Obj(t), l, target])?
+        if !(r is .Obj(_)) { fail j.type_error("proxy [[Construct]] must return an object") }
+        return r
+    }
+    j.call(f, h, [.Obj(t), j.stack[at], l])?
+}
+
+/// Says if a value is an array, looking through proxies.
+fn Js.is_array(mut j: Js, v: Val) -> bool fails { Stop } {
+    let .Obj(o) = v else { return false }
+    match j.objs[o.to_u64()].kind {
+        .Array(_) => true
+        .Proxy { target, handler } => {
+            if handler == NONE { fail j.type_error("Cannot perform 'IsArray' on a proxy that has been revoked") }
+            j.is_array(.Obj(target))?
+        }
+        _ => false
+    }
+}

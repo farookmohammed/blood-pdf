@@ -1,0 +1,1125 @@
+/// JavaScript: Array, Map, Set and their weak forms.
+namespace bloodpdf.js
+
+fn Js.place_key(mut j: Js, i: u64) -> u64 { if i < 0xFFFF_FFFF { key_index(i.to_u32()) } else { j.intern("$i").to_u64() } }
+
+pub fn Js.length_of(mut j: Js, o: u32) -> u64 fails { Stop } {
+    match j.objs[o.to_u64()].kind {
+        .Array(n) => n.to_u64()
+        .View { len, of, .. } if of != VIEW_DATA => len.to_u64()
+        _ => {
+            let v = j.get_from(o, K_length, .Obj(o))?
+            j.to_length(v)?
+        }
+    }
+}
+
+fn Js.item(mut j: Js, o: u32, i: u64) -> Val fails { Stop } {
+    let n = o.to_u64()
+    if j.objs[n].kind is .Array(_) && i < j.objs[n].elems.len() {
+        let v = j.objs[n].elems[i]
+        if !(v is .Hole) { return v }
+    }
+    j.get_from(o, j.place_key(i), .Obj(o))?
+}
+
+fn Js.put_item(mut j: Js, o: u32, i: u64, v: Val) fails { Stop } { j.set(.Obj(o), j.place_key(i), v, true)? }
+
+fn Js.set_length(mut j: Js, o: u32, n: u64) fails { Stop } { j.set(.Obj(o), K_length, .Num(n.to_f64()), true)? }
+
+fn Js.has_item(mut j: Js, o: u32, i: u64) -> bool fails { Stop } { j.has(o, j.place_key(i))? }
+
+/// Adds a property to something being built, failing when it refuses.
+fn Js.make_item(mut j: Js, o: u32, i: u64, v: Val) fails { Stop } {
+    if j.objs[o.to_u64()].kind is .Array(n) {
+        if n.to_u64() == i && j.objs[o.to_u64()].elems.len() == i && j.objs[o.to_u64()].flags & (FIXED | SPARSE | LENGTH_FIXED) == 0 {
+            j.objs[o.to_u64()].elems.push(v)
+            j.objs[o.to_u64()].kind = .Array(n + 1)
+            if i & 255 == 0 { j.made += 8 }
+            return
+        }
+    }
+    let k = j.place_key(i)
+    if !j.define_desc(o, k, Desc { v: .Some(v), get: .None, set: .None, flags: PLAIN, given: PLAIN })? { fail j.type_error("Cannot add property $i, object is not extensible") }
+}
+
+/// A new array of the class that `o` is of.
+fn Js.array_like(mut j: Js, o: u32, len: u64) -> u32 fails { Stop } {
+    let c: Val = .Undef
+    if j.is_array(.Obj(o))? {
+        c = j.get_from(o, K_constructor, .Obj(o))?
+        if c is .Obj(_) {
+            c = j.get(c, KEY_SYM | SYM_species)?
+            if c is .Null { c = .Undef }
+        }
+    }
+    if c is .Undef || j.strict_eq(c, .Obj(j.ctors[P_Array])) {
+        if len > 0xFFFF_FFFF { fail j.range_error("Invalid array length") }
+        let v = j.array([])
+        return if v is .Obj(x) { x } else { 0 }
+    }
+    if !j.is_ctor(c) { fail j.type_error("object.constructor[Symbol.species] is not a constructor") }
+    let r = j.construct(c, [.Num(len.to_f64())], c)?
+    if r is .Obj(x) { x } else { 0 }
+}
+
+fn Js.need_fn(mut j: Js, a: Args, i: u64) -> Val fails { Stop } {
+    let f = j.arg(a, i)
+    if !j.callable(f) { fail j.type_error("${j.brief(f)} is not a function") }
+    f
+}
+
+// js class Array/1
+fn array(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let p = j.new_proto(P_Array)?
+    let xs: Vec<Val> = []
+    let len: f64 = -1.0
+    if a.n == 1 { if j.arg(a, 0) is .Num(n) { len = n } }
+    if len < 0.0 && a.n == 1 && j.arg(a, 0) is .Num(_) { fail j.range_error("Invalid array length") }
+    if len < 0.0 { for i in 0..a.n { xs.push(j.arg(a, i)) } } else if len.to_u32().to_f64() != len { fail j.range_error("Invalid array length") }
+    let v = j.array(xs)
+    if v is .Obj(o) {
+        j.objs[o.to_u64()].proto = p
+        if len > 0.0 { let _ = j.resize(o.to_u64(), len.to_u32()) }
+    }
+    v
+}
+
+// js get Array.@@species
+// js get Map.@@species
+// js get Set.@@species
+// js get Promise.@@species
+// js get RegExp.@@species
+// js get ArrayBuffer.@@species
+// js get TypedArray.@@species
+fn species(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { t }
+
+// js Array.isArray/1
+fn array_is_array(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Bool(j.is_array(j.arg(a, 0))?) }
+
+// js Array.of/0
+fn array_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.made_by(t, a.n)?
+    for i in 0..a.n { j.make_item(o, i, j.arg(a, i))? }
+    j.set_length(o, a.n)?
+    .Obj(o)
+}
+
+fn Js.made_by(mut j: Js, c: Val, n: u64) -> u32 fails { Stop } {
+    let v: Val = if j.is_ctor(c) && !j.strict_eq(c, .Obj(j.ctors[P_Array])) { if n == NO { j.construct(c, [], c)? } else { j.construct(c, [.Num(n.to_f64())], c)? } } else { j.array([]) }
+    if v is .Obj(o) { o } else { 0 }
+}
+
+// js Array.from/1
+fn array_from(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let src = j.arg(a, 0)
+    let f = j.arg(a, 1)
+    if !(f is .Undef) && !j.callable(f) { fail j.type_error("${j.show(f)} is not a function") }
+    if is_nothing(src) { fail j.type_error("${j.show(src)} is not iterable") }
+    let m = j.get(src, KEY_SYM | SYM_iterator)?
+    let i: u64 = 0
+    if !is_nothing(m) {
+        let o = j.made_by(t, NO)?
+        let (it, next) = j.iterate(src)?
+        while j.step(it, next)? is .Some(v) {
+            let x = v
+            if !(f is .Undef) {
+                let r = try j.call(f, j.arg(a, 2), [v, .Num(i.to_f64())])
+                if r is .Err(e) {
+                    let x = j.exc
+                    if e is .Throw { let _ = try j.close_iter(it) }
+                    j.exc = x
+                    fail e
+                }
+                x = r?
+            }
+            j.make_item(o, i, x)?
+            i += 1
+        }
+        j.set_length(o, i)?
+        return .Obj(o)
+    }
+    let s = j.to_obj(src)?
+    let n = j.length_of(s)?
+    let o = j.made_by(t, n)?
+    while i < n {
+        let v = j.item(s, i)?
+        if !(f is .Undef) { v = j.call(f, j.arg(a, 2), [v, .Num(i.to_f64())])? }
+        j.make_item(o, i, v)?
+        i += 1
+    }
+    j.set_length(o, n)?
+    .Obj(o)
+}
+
+// js Array.prototype.at/1
+fn array_at(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let x = j.to_int(j.arg(a, 0))?
+    if x < 0.0 { x += n.to_f64() }
+    if x < 0.0 || x >= n.to_f64() { .Undef } else { j.item(o, x.to_u64())? }
+}
+
+// js Array.prototype.push/1
+fn array_push(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    if n + a.n > 9007199254740991 { fail j.type_error("Pushing ${a.n} elements on an array-like of length $n is disallowed by ECMA-262") }
+    for i in 0..a.n { j.put_item(o, n + i, j.arg(a, i))? }
+    if !(j.objs[o.to_u64()].kind is .Array(_)) || a.n == 0 { j.set_length(o, n + a.n)? }
+    .Num((n + a.n).to_f64())
+}
+
+// js Array.prototype.pop/0
+fn array_pop(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    if n == 0 {
+        j.set_length(o, 0)?
+        return .Undef
+    }
+    let v = j.item(o, n - 1)?
+    j.drop_item(o, n - 1)?
+    j.set_length(o, n - 1)?
+    v
+}
+
+fn Js.drop_item(mut j: Js, o: u32, i: u64) fails { Stop } {
+    let k = j.place_key(i)
+    if !j.remove(o, k)? { fail j.type_error("Cannot delete property '$i' of ${j.brief(.Obj(o))}") }
+}
+
+/// An array whose elements can be handled as one run.
+fn Js.dense(j: Js, o: u32) -> bool {
+    let n = o.to_u64()
+    if !(j.objs[n].kind is .Array(_)) || j.objs[n].flags & (SPARSE | FIXED | LENGTH_FIXED) != 0 { return false }
+    for v in j.objs[n].elems { if v is .Hole { return false } }
+    true
+}
+
+fn Js.recount(mut j: Js, o: u32) { j.objs[o.to_u64()].kind = .Array(j.objs[o.to_u64()].elems.len().to_u32()) }
+
+// js Array.prototype.shift/0
+fn array_shift(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    if n == 0 {
+        j.set_length(o, 0)?
+        return .Undef
+    }
+    if j.dense(o) {
+        let v = j.objs[o.to_u64()].elems.remove_copy(0) ?? .Undef
+        j.recount(o)
+        return v
+    }
+    let v = j.item(o, 0)?
+    j.shift_items(o, 1, 0, n - 1)?
+    j.drop_item(o, n - 1)?
+    j.set_length(o, n - 1)?
+    v
+}
+
+/// Moves `count` items from place `from` to place `to`, keeping gaps.
+fn Js.shift_items(mut j: Js, o: u32, from: u64, to: u64, count: u64) fails { Stop } {
+    for s in 0..count {
+        let i = if from < to { count - 1 - s } else { s }
+        if j.has_item(o, from + i)? {
+            let v = j.item(o, from + i)?
+            j.put_item(o, to + i, v)?
+        } else { j.drop_item(o, to + i)? }
+    }
+}
+
+// js Array.prototype.unshift/1
+fn array_unshift(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    if a.n > 0 {
+        if j.dense(o) {
+            let xs: Vec<Val> = []
+            for i in 0..a.n { xs.push(j.arg(a, i)) }
+            xs.append_copy(j.objs[o.to_u64()].elems)
+            j.objs[o.to_u64()].elems = xs
+            j.recount(o)
+            return .Num((n + a.n).to_f64())
+        }
+        j.shift_items(o, 0, a.n, n)?
+        for i in 0..a.n { j.put_item(o, i, j.arg(a, i))? }
+    }
+    j.set_length(o, n + a.n)?
+    .Num((n + a.n).to_f64())
+}
+
+// js Array.prototype.slice/2
+fn array_slice(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let from = j.to_place(j.arg(a, 0), n, 0)?
+    let to = j.to_place(j.arg(a, 1), n, n)?
+    let count = if to > from { to - from } else { 0 }
+    let out = j.array_like(o, count)?
+    let k: u64 = 0
+    while k < count {
+        if j.has_item(o, from + k)? {
+            let v = j.item(o, from + k)?
+            j.make_item(out, k, v)?
+        }
+        k += 1
+    }
+    j.set_length(out, count)?
+    .Obj(out)
+}
+
+// js Array.prototype.splice/2
+fn array_splice(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let from = j.to_place(j.arg(a, 0), n, 0)?
+    let add = if a.n > 2 { a.n - 2 } else { 0 }
+    let gone: u64 = if a.n == 0 { 0 } else { n - from }
+    if a.n > 1 {
+        let x = j.to_int(j.arg(a, 1))?
+        gone = std.f64.min(std.f64.max(x, 0.0), gone.to_f64()).to_u64()
+    }
+    let out = j.array_like(o, gone)?
+    if j.dense(o) && j.dense(out) && from + gone <= j.objs[o.to_u64()].elems.len() {
+        let xs = std.mem.replace(mut j.objs[o.to_u64()].elems, [])
+        let ys: Vec<Val> = xs.view_of()[0..from].to_vec()
+        for i in 0..add { ys.push(j.arg(a, i + 2)) }
+        more(mut ys, xs.view_of()[from + gone..])
+        j.objs[out.to_u64()].elems = xs.view_of()[from..from + gone].to_vec()
+        j.objs[o.to_u64()].elems = ys
+        j.recount(o)
+        j.recount(out)
+        return .Obj(out)
+    }
+    for i in 0..gone {
+        if j.has_item(o, from + i)? {
+            let v = j.item(o, from + i)?
+            j.make_item(out, i, v)?
+        }
+    }
+    j.set_length(out, gone)?
+    if add != gone { j.shift_items(o, from + gone, from + add, n - gone - from)? }
+    let k = n
+    while add < gone && k > n - gone + add {
+        k -= 1
+        j.drop_item(o, k)?
+    }
+    for i in 0..add { j.put_item(o, from + i, j.arg(a, i + 2))? }
+    j.set_length(o, n - gone + add)?
+    .Obj(out)
+}
+
+// js Array.prototype.concat/1
+fn array_concat(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let out = j.array_like(o, 0)?
+    let k: u64 = 0
+    for i in 0..a.n + 1 {
+        let v: Val = if i == 0 { .Obj(o) } else { j.arg(a, i - 1) }
+        let spread = false
+        if v is .Obj(_) {
+            let s = j.get(v, KEY_SYM | SYM_isConcatSpreadable)?
+            spread = if s is .Undef { j.is_array(v)? } else { j.truthy(s) }
+        }
+        if !spread {
+            j.make_item(out, k, v)?
+            k += 1
+            continue
+        }
+        if v is .Obj(x) {
+            let n = j.length_of(x)?
+            for m in 0..n {
+                if j.has_item(x, m)? {
+                    let y = j.item(x, m)?
+                    j.make_item(out, k + m, y)?
+                }
+            }
+            k += n
+        }
+    }
+    j.set_length(out, k)?
+    .Obj(out)
+}
+
+fn Js.join_items(mut j: Js, o: u32, sep: Vec<u16>, local: bool) -> Val fails { Stop } {
+    // An array inside itself reads as empty.
+    for v in j.joining { if v == o { return j.str("") } }
+    j.joining.push(o)
+    let r = try j.join_each(o, sep, local)
+    j.joining.truncate(j.joining.len() - 1)
+    r?
+}
+
+fn Js.join_each(mut j: Js, o: u32, sep: Vec<u16>, local: bool) -> Val fails { Stop } {
+    let n = j.length_of(o)?
+    let out: Vec<u16> = []
+    for i in 0..n {
+        if i > 0 { out.append_copy(sep) }
+        let v = j.item(o, i)?
+        if !is_nothing(v) {
+            if local { v = j.invoke(v, K_toLocaleString, [])? }
+            let s = j.to_str(v)?
+            j.flat(s)
+            out.append_copy(j.strs[s.to_u64()].u)
+        }
+        if out.len() > 0x1FFF_FFE8 { fail j.range_error("Invalid string length") }
+    }
+    j.str16(out)
+}
+
+// js Array.prototype.join/1
+fn array_join(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let sep: Vec<u16> = if j.arg(a, 0) is .Undef { [','] } else { j.to_units(j.arg(a, 0))? }
+    j.join_items(o, sep, false)?
+}
+
+// js Array.prototype.toString/0
+fn array_to_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let f = j.get_from(o, K_join, .Obj(o))?
+    if j.callable(f) { j.call(f, .Obj(o), [])? } else { object_to_string(mut j, .Obj(o), a)? }
+}
+
+// js Array.prototype.toLocaleString/0
+fn array_to_locale_string(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    j.join_items(o, [','], true)?
+}
+
+// js Array.prototype.reverse/0
+fn array_reverse(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    for i in 0..n / 2 {
+        let k = n - 1 - i
+        let (p, q) = (j.has_item(o, i)?, j.has_item(o, k)?)
+        let (x, y) = (j.item(o, i)?, j.item(o, k)?)
+        if q { j.put_item(o, i, y)? } else if p { j.drop_item(o, i)? }
+        if p { j.put_item(o, k, x)? } else if q { j.drop_item(o, k)? }
+    }
+    .Obj(o)
+}
+
+/// Finds a value from the front or the back; `NO` when it isn't there.
+fn Js.index_of(mut j: Js, t: Val, a: Args, back: bool) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    if n == 0 { return .Num(-1.0) }
+    let v = j.arg(a, 0)
+    if back {
+        let k = n.to_f64() - 1.0
+        if a.n > 1 {
+            let x = j.to_int(j.arg(a, 1))?
+            k = if x < 0.0 { n.to_f64() + x } else { std.f64.min(x, k) }
+        }
+        while k >= 0.0 {
+            if j.has_item(o, k.to_u64())? {
+                let x = j.item(o, k.to_u64())?
+                if j.strict_eq(x, v) { return .Num(k) }
+            }
+            k -= 1.0
+        }
+        return .Num(-1.0)
+    }
+    for i in j.to_place(j.arg(a, 1), n, 0)?..n {
+        if j.has_item(o, i)? {
+            let x = j.item(o, i)?
+            if j.strict_eq(x, v) { return .Num(i.to_f64()) }
+        }
+    }
+    .Num(-1.0)
+}
+
+// js Array.prototype.indexOf/1
+fn array_index_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.index_of(t, a, false)? }
+
+// js Array.prototype.lastIndexOf/1
+fn array_last_index_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.index_of(t, a, true)? }
+
+/// Equality that finds NaN and takes both zeros as one.
+fn Js.same_zero(mut j: Js, a: Val, b: Val) -> bool {
+    if a is .Num(x) { if b is .Num(y) { return x == y || (x.is_nan() && y.is_nan()) } }
+    j.strict_eq(a, b)
+}
+
+// js Array.prototype.includes/1
+// js TypedArray.prototype.includes/1
+fn array_includes(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    for i in j.to_place(j.arg(a, 1), n, 0)?..n {
+        let x = j.item(o, i)?
+        if j.same_zero(x, j.arg(a, 0)) { return .Bool(true) }
+    }
+    .Bool(false)
+}
+
+/// The methods that call a function on every item, by number.
+fn Js.each(mut j: Js, t: Val, a: Args, way: u8) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let f = j.need_fn(a, 0)?
+    let this = j.arg(a, 1)
+    let out: u32 = 0
+    if way == 3 { out = j.array_like(o, n)? }
+    if way == 4 { out = j.array_like(o, 0)? }
+    let k: u64 = 0
+    for i in 0..n {
+        if !j.has_item(o, i)? { continue }
+        let v = j.item(o, i)?
+        let r = j.call(f, this, [v, .Num(i.to_f64()), .Obj(o)])?
+        match way {
+            1 => if j.truthy(r) { return .Bool(true) }
+            2 => if !j.truthy(r) { return .Bool(false) }
+            3 => j.make_item(out, i, r)?
+            4 => {
+                if j.truthy(r) {
+                    j.make_item(out, k, v)?
+                    k += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    if way == 3 { if j.objs[out.to_u64()].kind is .Array(m) { if m.to_u64() < n { j.set_length(out, n)? } } }
+    match way {
+        0 => .Undef
+        1 => .Bool(false)
+        2 => .Bool(true)
+        _ => .Obj(out)
+    }
+}
+
+// js Array.prototype.forEach/1
+// js TypedArray.prototype.forEach/1
+fn array_for_each(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.each(t, a, 0)? }
+
+// js Array.prototype.some/1
+// js TypedArray.prototype.some/1
+fn array_some(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.each(t, a, 1)? }
+
+// js Array.prototype.every/1
+// js TypedArray.prototype.every/1
+fn array_every(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.each(t, a, 2)? }
+
+// js Array.prototype.map/1
+fn array_map(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.each(t, a, 3)? }
+
+// js Array.prototype.filter/1
+fn array_filter(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.each(t, a, 4)? }
+
+fn Js.find_item(mut j: Js, t: Val, a: Args, back: bool, index: bool) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let f = j.need_fn(a, 0)?
+    for s in 0..n {
+        let i = if back { n - 1 - s } else { s }
+        let v = j.item(o, i)?
+        let r = j.call(f, j.arg(a, 1), [v, .Num(i.to_f64()), .Obj(o)])?
+        if j.truthy(r) { return if index { .Num(i.to_f64()) } else { v } }
+    }
+    if index { .Num(-1.0) } else { .Undef }
+}
+
+// js Array.prototype.find/1
+// js TypedArray.prototype.find/1
+fn array_find(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.find_item(t, a, false, false)? }
+
+// js Array.prototype.findIndex/1
+// js TypedArray.prototype.findIndex/1
+fn array_find_index(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.find_item(t, a, false, true)? }
+
+// js Array.prototype.findLast/1
+// js TypedArray.prototype.findLast/1
+fn array_find_last(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.find_item(t, a, true, false)? }
+
+// js Array.prototype.findLastIndex/1
+// js TypedArray.prototype.findLastIndex/1
+fn array_find_last_index(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.find_item(t, a, true, true)? }
+
+fn Js.reduce(mut j: Js, t: Val, a: Args, back: bool) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let f = j.need_fn(a, 0)?
+    let acc: Val = if a.n > 1 { j.arg(a, 1) } else { .Hole }
+    for s in 0..n {
+        let i = if back { n - 1 - s } else { s }
+        if !j.has_item(o, i)? { continue }
+        let v = j.item(o, i)?
+        acc = if acc is .Hole { v } else { j.call(f, .Undef, [acc, v, .Num(i.to_f64()), .Obj(o)])? }
+    }
+    if acc is .Hole { fail j.type_error("Reduce of empty array with no initial value") }
+    acc
+}
+
+// js Array.prototype.reduce/1
+// js TypedArray.prototype.reduce/1
+fn array_reduce(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.reduce(t, a, false)? }
+
+// js Array.prototype.reduceRight/1
+// js TypedArray.prototype.reduceRight/1
+fn array_reduce_right(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.reduce(t, a, true)? }
+
+// js Array.prototype.fill/1
+fn array_fill(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let from = j.to_place(j.arg(a, 1), n, 0)?
+    let to = j.to_place(j.arg(a, 2), n, n)?
+    for i in from..std.num.max(from, to) { j.put_item(o, i, j.arg(a, 0))? }
+    .Obj(o)
+}
+
+// js Array.prototype.copyWithin/2
+// js TypedArray.prototype.copyWithin/2
+fn array_copy_within(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let to = j.to_place(j.arg(a, 0), n, 0)?
+    let from = j.to_place(j.arg(a, 1), n, 0)?
+    let end = j.to_place(j.arg(a, 2), n, n)?
+    if end > from && n > to { j.shift_items(o, from, to, std.num.min(end - from, n - to))? }
+    .Obj(o)
+}
+
+/// A stable merge sort, which lets the comparison fail or misbehave.
+fn Js.merge_sort(mut j: Js, move xs: Vec<Val>, f: Val) -> Vec<Val> fails { Stop } {
+    let n = xs.len()
+    let from = move xs
+    // Insertion runs of eight first.
+    let texts: Vec<Vec<u16>> = []
+    let order: Vec<u64> = []
+    let numeric = false
+    if f is .Undef {
+        numeric = true
+        for v in from { if !(v is .Num(_)) { numeric = false } }
+        for i in 0..n {
+            texts.push(j.to_units(from[i])?)
+            order.push(i)
+        }
+        order.sort_by(|a, b| if units_less(texts[a], texts[b]) { .Less } else if units_less(texts[b], texts[a]) { .Greater } else { .Equal })
+        let out: Vec<Val> = []
+        for i in order { out.push(from[i]) }
+        return out
+    }
+    let width: u64 = 1
+    while width < n {
+        let out: Vec<Val> = Vec.with_capacity<Val>(n)
+        let at: u64 = 0
+        while at < n {
+            let mid = std.num.min(at + width, n)
+            let end = std.num.min(at + width * 2, n)
+            let (p, q) = (at, mid)
+            while p < mid && q < end {
+                let r = j.call(f, .Undef, [from[p], from[q]])?
+                let c = j.to_num(r)?
+                if c > 0.0 {
+                    out.push(from[q])
+                    q += 1
+                } else {
+                    out.push(from[p])
+                    p += 1
+                }
+            }
+            while p < mid {
+                out.push(from[p])
+                p += 1
+            }
+            while q < end {
+                out.push(from[q])
+                q += 1
+            }
+            at = end
+        }
+        from = out
+        width *= 2
+    }
+    from
+}
+
+/// Sorts what `o` holds: values, then undefined ones. Gaps are left out.
+fn Js.sorted(mut j: Js, o: u32, n: u64, f: Val, holes: bool) -> Vec<Val> fails { Stop } {
+    let xs: Vec<Val> = []
+    let rest: u64 = 0
+    for i in 0..n {
+        if !holes && !j.has_item(o, i)? { continue }
+        let v = j.item(o, i)?
+        if v is .Undef { rest += 1 } else { xs.push(v) }
+    }
+    // Keep the values alive while the comparison runs.
+    let out = j.merge_sort(xs, f)?
+    for _ in 0..rest { out.push(.Undef) }
+    out
+}
+
+fn Js.need_order(mut j: Js, a: Args) -> Val fails { Stop } {
+    let f = j.arg(a, 0)
+    if !(f is .Undef) && !j.callable(f) { fail j.type_error("The comparison function must be either a function or undefined [${j.show(f)}]") }
+    f
+}
+
+// js Array.prototype.sort/1
+fn array_sort(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let f = j.need_order(a)?
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let xs = j.sorted(o, n, f, false)?
+    for i in 0..xs.len() { j.put_item(o, i, xs[i])? }
+    for i in xs.len()..n { if j.has_item(o, i)? { j.drop_item(o, i)? } }
+    .Obj(o)
+}
+
+// js Array.prototype.toSorted/1
+fn array_to_sorted(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let f = j.need_order(a)?
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let xs = j.sorted(o, n, f, true)?
+    j.array(xs)
+}
+
+// js Array.prototype.toReversed/0
+fn array_to_reversed(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let xs: Vec<Val> = []
+    for i in 0..n { xs.push(j.item(o, n - 1 - i)?) }
+    j.array(xs)
+}
+
+// js Array.prototype.toSpliced/2
+fn array_to_spliced(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let from = j.to_place(j.arg(a, 0), n, 0)?
+    let gone: u64 = if a.n == 0 { 0 } else { n - from }
+    if a.n > 1 { gone = std.f64.min(std.f64.max(j.to_int(j.arg(a, 1))?, 0.0), gone.to_f64()).to_u64() }
+    let xs: Vec<Val> = []
+    for i in 0..from { xs.push(j.item(o, i)?) }
+    for i in 2..std.num.max(a.n, 2) { xs.push(j.arg(a, i)) }
+    for i in from + gone..n { xs.push(j.item(o, i)?) }
+    j.array(xs)
+}
+
+// js Array.prototype.with/2
+fn array_with(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let n = j.length_of(o)?
+    let x = j.to_int(j.arg(a, 0))?
+    if x < 0.0 { x += n.to_f64() }
+    if x < 0.0 || x >= n.to_f64() { fail j.range_error("Invalid index : ${num_text(x)}") }
+    let xs: Vec<Val> = []
+    for i in 0..n { xs.push(if i == x.to_u64() { j.arg(a, 1) } else { j.item(o, i)? }) }
+    j.array(xs)
+}
+
+fn Js.flatten(mut j: Js, o: u32, mut out: Vec<Val>, depth: f64, f: Val, this: Val, level: u64) fails { Stop } {
+    if level > 200 { fail j.range_error("Maximum call stack size exceeded") }
+    let n = j.length_of(o)?
+    for i in 0..n {
+        if !j.has_item(o, i)? { continue }
+        let v = j.item(o, i)?
+        if !(f is .Undef) { v = j.call(f, this, [v, .Num(i.to_f64()), .Obj(o)])? }
+        if depth > 0.0 {
+            if v is .Obj(x) {
+                if j.is_array(v)? {
+                    j.flatten(x, mut out, depth - 1.0, .Undef, .Undef, level + 1)?
+                    continue
+                }
+            }
+        }
+        out.push(v)
+    }
+}
+
+// js Array.prototype.flat/0
+fn array_flat(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let depth = if j.arg(a, 0) is .Undef { 1.0 } else { j.to_int(j.arg(a, 0))? }
+    let out: Vec<Val> = []
+    j.flatten(o, mut out, depth, .Undef, .Undef, 0)?
+    j.array(out)
+}
+
+// js Array.prototype.flatMap/1
+fn array_flat_map(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    let f = j.arg(a, 0)
+    if !j.callable(f) { fail j.type_error("flatMap mapper function is not callable") }
+    let out: Vec<Val> = []
+    j.flatten(o, mut out, 1.0, f, j.arg(a, 1), 0)?
+    j.array(out)
+}
+
+// js Array.prototype.values/0
+// js alias Array.prototype.@@iterator = values
+fn array_values(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    j.new_iter(ITER_VALUES, P_ArrayIterator, .Obj(o))
+}
+
+// js Array.prototype.keys/0
+fn array_keys(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    j.new_iter(ITER_KEYS, P_ArrayIterator, .Obj(o))
+}
+
+// js Array.prototype.entries/0
+fn array_entries(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let o = j.to_obj(t)?
+    j.new_iter(ITER_PAIRS, P_ArrayIterator, .Obj(o))
+}
+
+// Tables.
+
+/// A number that equal keys share.
+fn Js.key_hash(mut j: Js, v: Val) -> u64 {
+    match v {
+        .Num(x) => if x == 0.0 { 1 } else if x.is_nan() { 2 } else { x.to_bits() ^ 0x55 }
+        .Str(s) => {
+            let a = j.atom_of(s)
+            0x7_0000_0000_0000 | a.to_u64()
+        }
+        .Obj(o) => 0x8_0000_0000_0000 | o.to_u64()
+        .Sym(o) => 0x9_0000_0000_0000 | o.to_u64()
+        .Big(n) => 0xA_0000_0000_0000 | (j.bigs[n.to_u64()].to_u64_wrapping() & 0xFFFF_FFFF)
+        .Bool(b) => if b { 3 } else { 4 }
+        .Null => 5
+        _ => 6
+    }
+}
+
+fn Js.table_find(mut j: Js, t: u64, k: Val) -> u64 {
+    let h = j.key_hash(k)
+    // Clashes are kept by trying the next number.
+    while true {
+        let at = j.tables[t].index.get_cloned(h) ?? NONE
+        if at == NONE { return NO }
+        let i = at.to_u64()
+        if !(j.tables[t].keys[i] is .Hole) { if j.same_zero(j.tables[t].keys[i], k) { return i } }
+        h = h.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    }
+    NO
+}
+
+fn Js.table_put(mut j: Js, t: u64, k: Val, v: Val) {
+    let i = j.table_find(t, k)
+    if i != NO {
+        j.tables[t].vals[i] = v
+        return
+    }
+    j.table_index(t, k, j.tables[t].keys.len().to_u32())
+    let key = k
+    if k is .Num(x) { if x == 0.0 { key = .Num(0.0) } }
+    j.tables[t].keys.push(key)
+    j.tables[t].vals.push(v)
+    j.tables[t].live += 1
+    j.made += 1
+}
+
+fn Js.table_index(mut j: Js, t: u64, k: Val, at: u32) {
+    let h = j.key_hash(k)
+    while j.tables[t].index.contains(h) { h = h.wrapping_add(0x9E37_79B9_7F4A_7C15) }
+    j.tables[t].index.insert(h, at)
+}
+
+fn Js.table_drop(mut j: Js, t: u64, k: Val) -> bool {
+    let i = j.table_find(t, k)
+    if i == NO { return false }
+    j.tables[t].live -= 1
+    j.tables[t].vals[i] = .Undef
+    j.tables[t].keys[i] = .Hole
+    // The entry keeps its number, so that others that clash with it are still found.
+    let h = j.key_hash(k)
+    let last = h
+    while true {
+        let next = last.wrapping_add(0x9E37_79B9_7F4A_7C15)
+        if !j.tables[t].index.contains(next) { break }
+        last = next
+    }
+    if last == h { let _ = j.tables[t].index.remove(h) }
+    // Places of iterators under way must stay, so gaps go only when the table is empty.
+    if j.tables[t].live == 0 { j.tables[t].index = Map.new() }
+    true
+}
+
+fn Js.new_table(mut j: Js) -> u32 {
+    let n = Table { keys: [], vals: [], index: Map.new(), live: 0 }
+    j.made += 4
+    let at = j.free_tables.pop() ?? NONE
+    if at == NONE {
+        j.tables.push(n)
+        return j.tables.len().to_u32() - 1
+    }
+    j.tables[at.to_u64()] = n
+    at
+}
+
+/// The table of a Map (0), Set (1), WeakMap (2) or WeakSet (3).
+fn Js.table_of(mut j: Js, t: Val, way: u8, what: str) -> u64 fails { Stop } {
+    if t is .Obj(o) {
+        let k: u32 = match j.objs[o.to_u64()].kind {
+            .Map(x) if way == 0 => x
+            .Set(x) if way == 1 => x
+            .WeakMap(x) if way == 2 => x
+            .WeakSet(x) if way == 3 => x
+            _ => NONE
+        }
+        if k != NONE { return k.to_u64() }
+    }
+    let c = match way { 0 => "Map", 1 => "Set", 2 => "WeakMap", _ => "WeakSet" }
+    fail j.type_error("Method $c.prototype.$what called on incompatible receiver ${j.show(t)}")
+}
+
+fn Js.make_table(mut j: Js, a: Args, way: u8, proto: u64) -> Val fails { Stop } {
+    if j.target is .Undef { fail j.type_error("Constructor ${match way { 0 => "Map", 1 => "Set", 2 => "WeakMap", _ => "WeakSet" }} requires 'new'") }
+    let p = j.new_proto(proto)?
+    let t = j.new_table()
+    let o = j.make(match way { 0 => .Map(t), 1 => .Set(t), 2 => .WeakMap(t), _ => .WeakSet(t) }, p)
+    let src = j.arg(a, 0)
+    if is_nothing(src) { return .Obj(o) }
+    let pairs = way == 0 || way == 2
+    let f = j.get_from(o, if pairs { K_set } else { K_add }, .Obj(o))?
+    if !j.callable(f) { fail j.type_error("'${j.show(f)}' returned for property '${if pairs { "set" } else { "add" }}' of object '#<Object>' is not a function") }
+    let (it, next) = j.iterate(src)?
+    while j.step(it, next)? is .Some(v) {
+        let r = try j.table_feed(f, .Obj(o), v, pairs)
+        if r is .Err(e) {
+            let x = j.exc
+            if e is .Throw { let _ = try j.close_iter(it) }
+            j.exc = x
+            fail e
+        }
+    }
+    .Obj(o)
+}
+
+fn Js.table_feed(mut j: Js, f: Val, o: Val, v: Val, pairs: bool) fails { Stop } {
+    if !pairs {
+        let _ = j.call(f, o, [v])?
+        return
+    }
+    if !(v is .Obj(_)) { fail j.type_error("Iterator value ${j.show(v)} is not an entry object") }
+    let k = j.get(v, key_index(0))?
+    let x = j.get(v, key_index(1))?
+    let _ = j.call(f, o, [k, x])?
+}
+
+// js class Map/0
+fn map(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_table(a, 0, P_Map)? }
+
+// js class Set/0
+fn set(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_table(a, 1, P_Set)? }
+
+// js class WeakMap/0
+fn weak_map(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_table(a, 2, P_WeakMap)? }
+
+// js class WeakSet/0
+fn weak_set(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.make_table(a, 3, P_WeakSet)? }
+
+// js Map.prototype.get/1
+fn map_get(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 0, "get")?
+    let i = j.table_find(m, j.arg(a, 0))
+    if i == NO { .Undef } else { j.tables[m].vals[i] }
+}
+
+// js Map.prototype.set/2
+fn map_set(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 0, "set")?
+    j.table_put(m, j.arg(a, 0), j.arg(a, 1))
+    t
+}
+
+// js Map.prototype.has/1
+fn map_has(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 0, "has")?
+    .Bool(j.table_find(m, j.arg(a, 0)) != NO)
+}
+
+// js Map.prototype.delete/1
+fn map_delete(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 0, "delete")?
+    .Bool(j.table_drop(m, j.arg(a, 0)))
+}
+
+fn Js.table_clear(mut j: Js, m: u64) {
+    for k in mut j.tables[m].keys { k = .Hole }
+    for k in mut j.tables[m].vals { k = .Undef }
+    j.tables[m].index = Map.new()
+    j.tables[m].live = 0
+}
+
+// js Map.prototype.clear/0
+fn map_clear(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    j.table_clear(j.table_of(t, 0, "clear")?)
+    .Undef
+}
+
+// js get Map.prototype.size
+fn map_size(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Num(j.tables[j.table_of(t, 0, "size")?].live.to_f64()) }
+
+fn Js.table_each(mut j: Js, m: u64, t: Val, a: Args, pairs: bool) -> Val fails { Stop } {
+    let f = j.need_fn(a, 0)?
+    let i: u64 = 0
+    while i < j.tables[m].keys.len() {
+        let k = j.tables[m].keys[i]
+        if !(k is .Hole) { let _ = j.call(f, j.arg(a, 1), [if pairs { j.tables[m].vals[i] } else { k }, k, t])? }
+        i += 1
+    }
+    .Undef
+}
+
+// js Map.prototype.forEach/1
+fn map_for_each(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.table_each(j.table_of(t, 0, "forEach")?, t, a, true)? }
+
+// js Map.prototype.keys/0
+fn map_keys(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let _ = j.table_of(t, 0, "keys")?
+    j.new_iter(ITER_MAP_KEYS, P_MapIterator, t)
+}
+
+// js Map.prototype.values/0
+fn map_values(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let _ = j.table_of(t, 0, "values")?
+    j.new_iter(ITER_MAP_VALUES, P_MapIterator, t)
+}
+
+// js Map.prototype.entries/0
+// js alias Map.prototype.@@iterator = entries
+fn map_entries(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let _ = j.table_of(t, 0, "entries")?
+    j.new_iter(ITER_MAP_PAIRS, P_MapIterator, t)
+}
+
+// js Map.groupBy/2
+fn map_group_by(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.new_table()
+    let o = j.make(.Map(m), j.protos[P_Map])
+    let f = j.need_fn(a, 1)?
+    let i: f64 = 0.0
+    for v in j.collect(j.arg(a, 0))? {
+        let k = j.call(f, .Undef, [v, .Num(i)])?
+        let at = j.table_find(m.to_u64(), k)
+        if at == NO {
+            let l = j.array([v])
+            j.table_put(m.to_u64(), k, l)
+        } else { j.append(j.tables[m.to_u64()].vals[at], v) }
+        i += 1.0
+    }
+    .Obj(o)
+}
+
+// js Set.prototype.add/1
+fn set_add(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "add")?
+    j.table_put(m, j.arg(a, 0), .Undef)
+    t
+}
+
+// js Set.prototype.has/1
+fn set_has(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "has")?
+    .Bool(j.table_find(m, j.arg(a, 0)) != NO)
+}
+
+// js Set.prototype.delete/1
+fn set_delete(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "delete")?
+    .Bool(j.table_drop(m, j.arg(a, 0)))
+}
+
+// js Set.prototype.clear/0
+fn set_clear(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    j.table_clear(j.table_of(t, 1, "clear")?)
+    .Undef
+}
+
+// js get Set.prototype.size
+fn set_size(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { .Num(j.tables[j.table_of(t, 1, "size")?].live.to_f64()) }
+
+// js Set.prototype.forEach/1
+fn set_for_each(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.table_each(j.table_of(t, 1, "forEach")?, t, a, false)? }
+
+// js Set.prototype.values/0
+// js alias Set.prototype.keys = values
+// js alias Set.prototype.@@iterator = values
+fn set_values(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let _ = j.table_of(t, 1, "values")?
+    j.new_iter(ITER_SET, P_SetIterator, t)
+}
+
+// js Set.prototype.entries/0
+fn set_entries(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let _ = j.table_of(t, 1, "entries")?
+    j.new_iter(ITER_SET_PAIRS, P_SetIterator, t)
+}
+
+fn Js.weak_key(mut j: Js, v: Val, what: str) fails { Stop } { if !(v is .Obj(_) | .Sym(_)) { fail j.type_error("Invalid value used $what") } }
+
+// js WeakMap.prototype.get/1
+fn weak_map_get(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 2, "get")?
+    let i = j.table_find(m, j.arg(a, 0))
+    if i == NO { .Undef } else { j.tables[m].vals[i] }
+}
+
+// js WeakMap.prototype.set/2
+fn weak_map_set(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 2, "set")?
+    j.weak_key(j.arg(a, 0), "as weak map key")?
+    j.table_put(m, j.arg(a, 0), j.arg(a, 1))
+    t
+}
+
+// js WeakMap.prototype.has/1
+fn weak_map_has(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 2, "has")?
+    .Bool(j.table_find(m, j.arg(a, 0)) != NO)
+}
+
+// js WeakMap.prototype.delete/1
+fn weak_map_delete(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 2, "delete")?
+    .Bool(j.table_drop(m, j.arg(a, 0)))
+}
+
+// js WeakSet.prototype.add/1
+fn weak_set_add(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 3, "add")?
+    j.weak_key(j.arg(a, 0), "in weak set")?
+    j.table_put(m, j.arg(a, 0), .Undef)
+    t
+}
+
+// js WeakSet.prototype.has/1
+fn weak_set_has(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 3, "has")?
+    .Bool(j.table_find(m, j.arg(a, 0)) != NO)
+}
+
+// js WeakSet.prototype.delete/1
+fn weak_set_delete(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 3, "delete")?
+    .Bool(j.table_drop(m, j.arg(a, 0)))
+}
+
+// js class WeakRef/1
+fn weak_ref(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if j.target is .Undef { fail j.type_error("Constructor WeakRef requires 'new'") }
+    j.weak_key(j.arg(a, 0), "as WeakRef target")?
+    let p = j.new_proto(P_WeakRef)?
+    let o = j.make(.WeakRef, p)
+    j.objs[o.to_u64()].elems = [j.arg(a, 0)]
+    .Obj(o)
+}
+
+// js WeakRef.prototype.deref/0
+fn weak_ref_deref(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    if t is .Obj(o) { if j.objs[o.to_u64()].kind is .WeakRef { return j.objs[o.to_u64()].elems[0] } }
+    fail j.type_error("Method WeakRef.prototype.deref called on incompatible receiver ${j.show(t)}")
+}

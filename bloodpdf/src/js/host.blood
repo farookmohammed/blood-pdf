@@ -1,0 +1,23 @@
+/// JavaScript: what the surroundings of a script provide.
+namespace bloodpdf.js
+
+pub struct Host { pub out: Vec<str> }
+
+fn Js.host_own(mut j: Js, what: u8, id: u32, o: u32, k: u64) -> Option<Slot> fails { Stop } { .None }
+fn Js.host_set(mut j: Js, what: u8, id: u32, o: u32, k: u64, v: Val) -> bool fails { Stop } { false }
+fn Js.host_delete(mut j: Js, what: u8, id: u32, k: u64) -> bool { false }
+fn Js.host_keys(mut j: Js, what: u8, id: u32) -> Vec<u64> { [] }
+fn Js.host_roots(j: Js, mut todo: Vec<Val>) {}
+fn Js.host_global(mut j: Js, a: u32) -> Option<Val> fails { Stop } { .None }
+fn Js.host_set_global(mut j: Js, a: u32, v: Val) -> bool fails { Stop } { false }
+
+// js print/1
+fn host_print(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let s: str = ""
+    for i in 0..a.n {
+        if i > 0 { s.push(" ") }
+        s.push(j.to_text(j.arg(a, i))?)
+    }
+    j.host.out.push(s)
+    .Undef
+}

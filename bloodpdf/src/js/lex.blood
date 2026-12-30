@@ -1,0 +1,558 @@
+/// JavaScript: the scanner. Source text is UTF-16 code units, as the language defines it.
+namespace bloodpdf.js
+
+
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// The table of interned strings. The first ones are the fixed names of `atoms.blood`.
+pub struct Atoms {
+    pub map: Map<Vec<u16>, u32>
+    pub text: Vec<Vec<u16>>
+}
+
+pub fn Atoms.new() -> Atoms {
+    let t = Atoms { map: Map.new(), text: [] }
+    for w in ATOM_NAMES { let _ = t.add(utf16(w)) }
+    t
+}
+
+pub fn Atoms.add(mut t: Atoms, u: [u16]) -> u32 {
+    let k: Vec<u16> = u.to_vec()
+    if t.map.get_view(k) is .Some(n) { return n.to_owned() }
+    let n = t.text.len().to_u32()
+    t.text.push(k.clone())
+    t.map.insert(move k, n)
+    n
+}
+
+pub fn Atoms.str(t: Atoms, a: u32) -> str { utf8(t.text[a.to_u64()]) }
+
+pub fn utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let raw: [u8] = s
+    out.reserve(raw.len())
+    for c in s.chars() {
+        let n: u32 = c
+        if n < 0x10000 { out.push(n.to_u16()) } else {
+            out.push((0xD800 + ((n - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((n - 0x10000) & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+/// UTF-8 text; a surrogate without its partner becomes U+FFFD.
+pub fn utf8(u: [u16]) -> str {
+    let s: str = ""
+    let i: u64 = 0
+    while i < u.len() {
+        let (c, n) = code_at(u, i)
+        i += n
+        if c < 128 { s.push_byte(c.to_u8()) } else { bloodpdf.push_cp(mut s, if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c }) }
+    }
+    s
+}
+
+/// The code point at `i` and how many units it takes.
+pub fn code_at(u: [u16], i: u64) -> (u32, u64) {
+    let a = u[i].to_u32()
+    if a >= 0xD800 && a < 0xDC00 && i + 1 < u.len() {
+        let b = u[i + 1].to_u32()
+        if b >= 0xDC00 && b < 0xE000 { return (0x10000 + ((a - 0xD800) << 10) + (b - 0xDC00), 2) }
+    }
+    (a, 1)
+}
+
+/// A copy of a field, to pass next to its owner.
+fn cp<T: std.Copy>(x: T) -> T { x }
+
+/// Adds a run of plain values to a list.
+pub fn more<T: std.Copy>(mut v: Vec<T>, xs: [T]) { v.append_copy(xs.to_vec()) }
+
+pub fn push_code(mut u: Vec<u16>, c: u32) {
+    if c < 0x10000 { u.push(c.to_u16()) } else {
+        u.push((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+        u.push((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+    }
+}
+
+/// A script that isn't valid JavaScript.
+pub struct Bad { pub msg: str, pub at: u64 }
+
+@derive(Copy, Eq)
+pub enum Tk { Eof, Word, Private, Punct, Num, Big, Str, Template, Regex }
+
+@derive(Copy)
+pub struct Tok {
+    pub kind: Tk
+    /// Up to four ASCII characters of a punctuator, packed.
+    pub punct: u32 = 0
+    pub atom: u32 = 0
+    /// The raw text of a template part, or the flags of a regular expression.
+    pub raw: u32 = 0
+    pub num: f64 = 0.0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    /// A line break comes before it.
+    pub nl: bool = false
+    /// Written with an escape, so it isn't a keyword; or a string or number in the old octal form.
+    pub esc: bool = false
+    /// The last part of a template; or a template part with a bad escape.
+    pub tail: bool = false
+    pub bad: bool = false
+}
+
+pub struct Lexer {
+    pub src: Vec<u16>
+    pub at: u64
+    pub atoms: Atoms
+}
+
+pub fn pack(s: str) -> u32 {
+    let b: [u8] = s
+    let n: u32 = 0
+    for c in b { n = n << 8 | c.to_u32() }
+    n
+}
+
+pub fn is_line_end(c: u16) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+pub fn is_js_space(c: u16) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xA0 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+pub fn is_digit(c: u16) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_name_start(c: u32) -> bool {
+    if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' }
+    if c >= 0xD800 && c < 0xE000 { return false }
+    c == 0x2118 || c == 0x212E || c == 0x309B || c == 0x309C || is_letter(c)
+}
+
+pub fn is_name_part(c: u32) -> bool {
+    if c < 128 { return is_name_start(c) || (c >= '0' && c <= '9') }
+    if c >= 0xD800 && c < 0xE000 { return false }
+    c == 0x200C || c == 0x200D || c == 0x203F || c == 0x2040 || c == 0xB7 || (c >= 0x300 && c <= 0x36F) || std.text.is_alphanumeric(std.text.Char(c))
+}
+
+/// The value of a digit in bases up to 36, or 99.
+pub fn digit_of(c: u16) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 10 }
+    else if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() + 10 }
+    else { 99 }
+}
+
+fn Lexer.peek(l: Lexer, k: u64) -> u16 { if l.at + k < l.src.len() { l.src[l.at + k] } else { 0 } }
+
+fn Lexer.bad(l: Lexer, msg: str) -> Bad { Bad { msg: msg.clone(), at: l.at } }
+
+/// Skips white space and comments; says if a line ended.
+fn Lexer.skip(mut l: Lexer) -> bool fails { Bad } {
+    let nl = l.at == 0
+    while l.at < l.src.len() {
+        let c = l.src[l.at]
+        if is_line_end(c) {
+            nl = true
+            l.at += 1
+        } else if is_js_space(c) { l.at += 1 }
+        else if c == '/' && l.peek(1) == '/' { l.skip_line() }
+        else if c == '/' && l.peek(1) == '*' {
+            l.at += 2
+            while l.at < l.src.len() && !(l.src[l.at] == '*' && l.peek(1) == '/') {
+                if is_line_end(l.src[l.at]) { nl = true }
+                l.at += 1
+            }
+            if l.at >= l.src.len() { fail l.bad("Invalid or unexpected token") }
+            l.at += 2
+        } else if c == '<' && l.peek(1) == '!' && l.peek(2) == '-' && l.peek(3) == '-' { l.skip_line() }
+        else if nl && c == '-' && l.peek(1) == '-' && l.peek(2) == '>' { l.skip_line() }
+        else if l.at == 0 && c == '#' && l.peek(1) == '!' { l.skip_line() }
+        else { break }
+    }
+    nl
+}
+
+fn Lexer.skip_line(mut l: Lexer) { while l.at < l.src.len() && !is_line_end(l.src[l.at]) { l.at += 1 } }
+
+/// Reads the next token. A `/` is always read as a punctuator; see `regex`.
+pub fn Lexer.next(mut l: Lexer) -> Tok fails { Bad } {
+    let nl = l.skip()?
+    let start = l.at
+    if start >= l.src.len() { return Tok { kind: .Eof, start, end: start, nl } }
+    let c = l.src[start]
+    if is_digit(c) || (c == '.' && is_digit(l.peek(1))) {
+        let t = l.number()?
+        t.start = start
+        t.end = l.at
+        t.nl = nl
+        let (n, _) = if l.at < l.src.len() { code_at(l.src, l.at) } else { (0u32, 1u64) }
+        if is_name_part(n) || n == 92 { fail l.bad("Invalid or unexpected token") }
+        return t
+    }
+    if c == '"' || c == 39 {
+        let t = l.string(c)?
+        t.start = start
+        t.end = l.at
+        t.nl = nl
+        return t
+    }
+    if c == '`' {
+        l.at += 1
+        let t = l.template()?
+        t.start = start
+        t.nl = nl
+        return t
+    }
+    if c == '#' {
+        l.at += 1
+        let (a, _) = l.word()?
+        return Tok { kind: .Private, atom: a, start, end: l.at, nl }
+    }
+    let (cp, _) = code_at(l.src, start)
+    if is_name_start(cp) || c == 92 {
+        let (a, esc) = l.word()?
+        return Tok { kind: .Word, atom: a, start, end: l.at, nl, esc }
+    }
+    let n = l.punct_len(c)
+    if n == 0 { fail l.bad("Invalid or unexpected token") }
+    let p: u32 = 0
+    for i in 0..n { p = p << 8 | l.src[start + i].to_u32() }
+    // `>>>=` is the only one of four characters, and packs as they all do.
+    l.at += n
+    Tok { kind: .Punct, punct: p, start, end: l.at, nl }
+}
+
+fn Lexer.punct_len(l: Lexer, c: u16) -> u64 {
+    let (b, d, e) = (l.peek(1), l.peek(2), l.peek(3))
+    if c > 127 { return 0 }
+    match c.to_u8() {
+        '{' | '}' | '(' | ')' | '[' | ']' | ';' | ',' | '~' | ':' => 1
+        '.' => if b == '.' && d == '.' { 3 } else { 1 }
+        '?' => if b == '?' { if d == '=' { 3 } else { 2 } } else if b == '.' && !is_digit(d) { 2 } else { 1 }
+        '<' => if b == '<' { if d == '=' { 3 } else { 2 } } else if b == '=' { 2 } else { 1 }
+        '>' => {
+            if b == '>' {
+                if d == '>' { if e == '=' { 4 } else { 3 } } else if d == '=' { 3 } else { 2 }
+            } else if b == '=' { 2 } else { 1 }
+        }
+        '=' => if b == '=' { if d == '=' { 3 } else { 2 } } else if b == '>' { 2 } else { 1 }
+        '!' => if b == '=' { if d == '=' { 3 } else { 2 } } else { 1 }
+        '+' | '-' => if b == c || b == '=' { 2 } else { 1 }
+        '*' => if b == '*' { if d == '=' { 3 } else { 2 } } else if b == '=' { 2 } else { 1 }
+        '&' | '|' => if b == c { if d == '=' { 3 } else { 2 } } else if b == '=' { 2 } else { 1 }
+        '/' | '%' | '^' => if b == '=' { 2 } else { 1 }
+        _ => 0
+    }
+}
+
+fn Lexer.word(mut l: Lexer) -> (u32, bool) fails { Bad } {
+    let esc = false
+    let out: Vec<u16> = []
+    let first = true
+    while l.at < l.src.len() {
+        let (c, n) = code_at(l.src, l.at)
+        let cp = c
+        if c == 92 {
+            if l.peek(1) != 'u' { fail l.bad("Invalid Unicode escape sequence") }
+            l.at += 2
+            esc = true
+            match l.unicode_escape() {
+                .Some(v) => cp = v
+                .None => fail l.bad("Invalid Unicode escape sequence")
+            }
+            if !(if first { is_name_start(cp) } else { is_name_part(cp) }) { fail l.bad("Invalid Unicode escape sequence") }
+        } else {
+            if !(if first { is_name_start(cp) } else { is_name_part(cp) }) { break }
+            l.at += n
+        }
+        push_code(mut out, cp)
+        first = false
+    }
+    if out.len() == 0 { fail l.bad("Invalid or unexpected token") }
+    (l.atoms.add(out), esc)
+}
+
+/// The rest of `\u`, after the `u`.
+fn Lexer.unicode_escape(mut l: Lexer) -> Option<u32> {
+    let v: u32 = 0
+    if l.peek(0) == '{' {
+        l.at += 1
+        let n: u64 = 0
+        while digit_of(l.peek(0)) < 16 {
+            v = v * 16 + digit_of(l.peek(0))
+            if v > 0x10FFFF { return .None }
+            l.at += 1
+            n += 1
+        }
+        if n == 0 || l.peek(0) != '}' { return .None }
+        l.at += 1
+        return .Some(v)
+    }
+    for _ in 0..4u64 {
+        let x = digit_of(l.peek(0))
+        if x > 15 { return .None }
+        v = v * 16 + x
+        l.at += 1
+    }
+    .Some(v)
+}
+
+fn Lexer.number(mut l: Lexer) -> Tok fails { Bad } {
+    let c = l.peek(0)
+    let b = l.peek(1)
+    let radix: u32 = 10
+    if c == '0' {
+        if b == 'x' || b == 'X' { radix = 16 } else if b == 'o' || b == 'O' { radix = 8 } else if b == 'b' || b == 'B' { radix = 2 }
+    }
+    let digits: str = ""
+    if radix != 10 {
+        l.at += 2
+        l.digits(radix, mut digits)?
+        if digits == "" { fail l.bad("Invalid or unexpected token") }
+        if l.peek(0) == 'n' {
+            l.at += 1
+            return Tok { kind: .Big, atom: l.atoms.add(utf16("${radix_prefix(radix)}$digits")) }
+        }
+        return Tok { kind: .Num, num: parse_radix(digits, radix) }
+    }
+    if c == '0' && is_digit(b) {
+        // The old octal form, or a decimal with a leading zero.
+        let octal = true
+        let k = l.at
+        while k < l.src.len() && is_digit(l.src[k]) {
+            if l.src[k] >= '8' { octal = false }
+            digits.push_byte(l.src[k].to_u8())
+            k += 1
+        }
+        if octal {
+            l.at = k
+            return Tok { kind: .Num, num: parse_radix(digits, 8), esc: true }
+        }
+        digits = ""
+        let t = l.decimal()?
+        t.esc = true
+        return t
+    }
+    l.decimal()?
+}
+
+fn Lexer.decimal(mut l: Lexer) -> Tok fails { Bad } {
+    let s: str = ""
+    l.digits(10, mut s)?
+    if l.peek(0) == 'n' {
+        l.at += 1
+        return Tok { kind: .Big, atom: l.atoms.add(utf16(s)) }
+    }
+    if l.peek(0) == '.' {
+        l.at += 1
+        if s == "" { s.push("0") }
+        s.push(".")
+        let f: str = ""
+        l.digits(10, mut f)?
+        s.push(if f == "" { "0" } else { f })
+    }
+    if l.peek(0) == 'e' || l.peek(0) == 'E' {
+        l.at += 1
+        s.push("e")
+        if l.peek(0) == '+' || l.peek(0) == '-' {
+            s.push_byte(l.peek(0).to_u8())
+            l.at += 1
+        }
+        let e: str = ""
+        l.digits(10, mut e)?
+        if e == "" { fail l.bad("Invalid or unexpected token") }
+        s.push(e)
+    }
+    Tok { kind: .Num, num: std.num.parse_f64(s) ?? 0.0 }
+}
+
+fn Lexer.digits(mut l: Lexer, radix: u32, mut out: str) fails { Bad } {
+    let sep = false
+    while digit_of(l.peek(0)) < radix || (l.peek(0) == '_' && out != "") {
+        let c = l.peek(0)
+        if c == '_' {
+            if sep { fail l.bad("Only one underscore is allowed as numeric separator") }
+            sep = true
+        } else {
+            sep = false
+            out.push_byte(c.to_u8())
+        }
+        l.at += 1
+    }
+    if sep { fail l.bad("Numeric separators are not allowed at the end of numeric literals") }
+}
+
+fn radix_prefix(r: u32) -> str { if r == 16 { "0x" } else if r == 8 { "0o" } else if r == 2 { "0b" } else { "" } }
+
+/// Digits in a base other than ten, rounded the way the language asks: exactly, half to even.
+pub fn parse_radix(s: str, radix: u32) -> f64 {
+    let v = 0.0
+    let r = radix.to_f64()
+    let b: [u8] = s
+    for c in b { v = v * r + digit_of(c.to_u16()).to_f64() }
+    if v < 9007199254740992.0 { return v }
+    let n = std.bigint.BigInt.parse_radix(s, radix) catch { _ => return v }
+    big_to_f64(n)
+}
+
+/// The nearest number to a big integer, ties to even.
+pub fn big_to_f64(n: std.bigint.BigInt) -> f64 {
+    let bits = n.bit_len()
+    if bits > 1024 { return if n.is_neg() { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    let a = n.abs()
+    if bits <= 64 {
+        let x = a.to_u64_wrapping().to_f64()
+        return if n.is_neg() { -x } else { x }
+    }
+    // The top 64 bits, the last one set if anything below was; the conversion then rounds right.
+    let drop = bits - 64
+    let top = a.shr(drop)
+    let m = top.to_u64_wrapping()
+    if top.shl(drop) != a { m |= 1 }
+    let x = m.to_f64() * std.f64.pow(2.0, drop.to_f64())
+    if n.is_neg() { -x } else { x }
+}
+
+fn Lexer.string(mut l: Lexer, quote: u16) -> Tok fails { Bad } {
+    l.at += 1
+    let out: Vec<u16> = []
+    let octal = false
+    while true {
+        if l.at >= l.src.len() { fail l.bad("Invalid or unexpected token") }
+        let c = l.src[l.at]
+        if c == quote { break }
+        if c == 10 || c == 13 { fail l.bad("Invalid or unexpected token") }
+        if c == 92 {
+            l.at += 1
+            match l.escape(mut out, false) {
+                .None => {}
+                .Some(m) => { if m == "octal" { octal = true } else { fail l.bad(m) } }
+            }
+            continue
+        }
+        out.push(c)
+        l.at += 1
+    }
+    l.at += 1
+    Tok { kind: .Str, atom: l.atoms.add(out), esc: octal }
+}
+
+/// Reads what follows a backslash. Answers a complaint, or `octal` for the old octal form.
+fn Lexer.escape(mut l: Lexer, mut out: Vec<u16>, in_template: bool) -> Option<str> {
+    if l.at >= l.src.len() { return .Some("Invalid or unexpected token") }
+    let c = l.src[l.at]
+    l.at += 1
+    if c == 13 {
+        if l.peek(0) == 10 { l.at += 1 }
+        return .None
+    }
+    if is_line_end(c) { return .None }
+    if c > 127 {
+        out.push(c)
+        return .None
+    }
+    match c.to_u8() {
+        'n' => out.push(10)
+        't' => out.push(9)
+        'r' => out.push(13)
+        'b' => out.push(8)
+        'f' => out.push(12)
+        'v' => out.push(11)
+        'x' => {
+            let (a, b) = (digit_of(l.peek(0)), digit_of(l.peek(1)))
+            if a > 15 || b > 15 { return .Some("Invalid hexadecimal escape sequence") }
+            out.push((a * 16 + b).to_u16())
+            l.at += 2
+        }
+        'u' => {
+            let .Some(v) = l.unicode_escape() else { return .Some("Invalid Unicode escape sequence") }
+            push_code(mut out, v)
+        }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            if c == '0' && !is_digit(l.peek(0)) {
+                out.push(0)
+                return .None
+            }
+            if in_template { return .Some("Octal escape sequences are not allowed in template strings") }
+            let v = digit_of(c)
+            if digit_of(l.peek(0)) < 8 {
+                v = v * 8 + digit_of(l.peek(0))
+                l.at += 1
+                if v < 32 && digit_of(l.peek(0)) < 8 {
+                    v = v * 8 + digit_of(l.peek(0))
+                    l.at += 1
+                }
+            }
+            out.push(v.to_u16())
+            return .Some("octal")
+        }
+        '8' | '9' => {
+            if in_template { return .Some("\\8 and \\9 are not allowed in template strings") }
+            out.push(c)
+            return .Some("octal")
+        }
+        _ => out.push(c)
+    }
+    .None
+}
+
+/// Reads a template part up to `${` or the closing backquote; `at` is just inside.
+pub fn Lexer.template(mut l: Lexer) -> Tok fails { Bad } {
+    let start = l.at
+    let out: Vec<u16> = []
+    let raw: Vec<u16> = []
+    let bad = false
+    while true {
+        if l.at >= l.src.len() { fail l.bad("Unterminated template literal") }
+        let c = l.src[l.at]
+        if c == '`' || (c == '$' && l.peek(1) == '{') {
+            let tail = c == '`'
+            l.at += if tail { 1 } else { 2 }
+            return Tok { kind: .Template, atom: l.atoms.add(out), raw: l.atoms.add(raw), start, end: l.at, tail, bad }
+        }
+        let from = l.at
+        if c == 92 {
+            l.at += 1
+            if l.escape(mut out, true) is .Some(_) { bad = true }
+        } else if c == 13 {
+            l.at += 1
+            if l.peek(0) == 10 { l.at += 1 }
+            out.push(10)
+        } else {
+            out.push(c)
+            l.at += 1
+        }
+        let k = from
+        while k < l.at {
+            let r = l.src[k]
+            if r == 13 {
+                raw.push(10)
+                if k + 1 < l.at && l.src[k + 1] == 10 { k += 1 }
+            } else { raw.push(r) }
+            k += 1
+        }
+    }
+    fail l.bad("Unterminated template literal")
+}
+
+/// Reads a regular expression whose `/` starts at `start`.
+pub fn Lexer.regex(mut l: Lexer, start: u64) -> Tok fails { Bad } {
+    l.at = start + 1
+    let class = false
+    while true {
+        if l.at >= l.src.len() || is_line_end(l.src[l.at]) { fail l.bad("Invalid regular expression: missing /") }
+        let c = l.src[l.at]
+        if c == 92 {
+            l.at += 1
+            if l.at >= l.src.len() || is_line_end(l.src[l.at]) { fail l.bad("Invalid regular expression: missing /") }
+        } else if c == '[' { class = true } else if c == ']' { class = false } else if c == '/' && !class { break }
+        l.at += 1
+    }
+    let body = l.atoms.add(l.src[start + 1..l.at].to_vec())
+    l.at += 1
+    let f = l.at
+    while l.at < l.src.len() && is_name_part(l.src[l.at].to_u32()) { l.at += 1 }
+    let flags = l.atoms.add(l.src[f..l.at].to_vec())
+    Tok { kind: .Regex, atom: body, raw: flags, start, end: l.at }
+}
