@@ -44,6 +44,8 @@ pub struct Crypt {
     pub owner: bool
     /// Entries of the `/Encrypt` dictionary, ready to write back.
     pub dict: Dict
+    /// The object with that dictionary in the source file; updates go on using it.
+    pub place: Option<Id> = .None
 }
 
 /// How to encrypt a document on save.

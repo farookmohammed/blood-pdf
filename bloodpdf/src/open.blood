@@ -342,7 +342,11 @@ priv fn load_all(d: [u8], x: Xref, mut doc: Doc, password: str, key: Option<Sign
             for n in more { if x.locs[n.to_u64()] is .At(off) { doc.objs[n.to_u64()] = load_one(d, off, x.locs) } }
         }
         let e: Dict = if doc.get(doc.trailer, "Encrypt") is .Dict(m) { m.clone() } else { Dict.new() }
-        if e.len() > 0 { crypt = .Some(if is_pubsec(doc, e) { open_pubsec(doc, e, key)? } else { open_crypt(doc, e, password)? }) }
+        if e.len() > 0 {
+            let c = if is_pubsec(doc, e) { open_pubsec(doc, e, key)? } else { open_crypt(doc, e, password)? }
+            if enc_num > 0 && enc_num < x.gens.len() { c.place = .Some(Id { num: enc_num.to_u32(), gen: x.gens[enc_num] }) }
+            crypt = .Some(move c)
+        }
     }
     let rng = Rng.new([])
     for n in 1..std.num.max(x.locs.len(), 1) {

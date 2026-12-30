@@ -428,11 +428,13 @@ fn Doc.save_update(d: Doc, sig: Option<Id>) -> Vec<u8> fails { Error } {
     t.set("ID", .Arr([.Str(move id0), .Str(move id1)]))
     let size = d.objs.len()
     if crypt is .Some(c) {
-        rows.push((size, out.len(), 0, true))
-        write_indirect(mut out, size, 0, .Dict(c.dict.clone()))
-        t.set("Encrypt", .Ref(size.to_u32(), 0))
+        if c.place is .Some(id) { t.set("Encrypt", id.obj()) } else {
+            rows.push((size, out.len(), 0, true))
+            write_indirect(mut out, size, 0, .Dict(c.dict.clone()))
+            t.set("Encrypt", .Ref(size.to_u32(), 0))
+            size += 1
+        }
         c.reserve_mac(mut t, sig)
-        size += 1
     }
     t.set("Prev", .Int(d.startxref.to_i64()))
     let start = out.len()

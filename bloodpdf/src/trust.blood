@@ -181,6 +181,9 @@ fn Certificate.usages(c: Certificate) -> Option<Vec<str>> fails { Error } {
     .Some(out)
 }
 
+/// Whether `c` says that `by` issued it. Only the names are compared, no signature is checked.
+pub fn Certificate.names_issuer(c: Certificate, by: Certificate) -> bool { same_name(c.issuer_der, by.subject_der) }
+
 /// Whether someone can encrypt to this certificate: its key is of a kind that can, and it
 /// doesn't say that the key is for something else.
 pub fn Certificate.can_encrypt(c: Certificate) -> bool {
