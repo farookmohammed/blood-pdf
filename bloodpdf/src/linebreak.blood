@@ -1,0 +1,182 @@
+/// Where lines may break (UAX #14).
+namespace bloodpdf
+
+/// Line breaking classes, as numbered in the packed table.
+const LB_BK: u8 = 1
+const LB_CR: u8 = 2
+const LB_LF: u8 = 3
+const LB_CM: u8 = 4
+const LB_NL: u8 = 5
+const LB_WJ: u8 = 7
+const LB_ZW: u8 = 8
+const LB_GL: u8 = 9
+const LB_SP: u8 = 10
+const LB_ZWJ: u8 = 11
+const LB_B2: u8 = 12
+const LB_BA: u8 = 13
+const LB_BB: u8 = 14
+const LB_HY: u8 = 15
+const LB_CB: u8 = 16
+const LB_CL: u8 = 17
+const LB_CP: u8 = 18
+const LB_EX: u8 = 19
+const LB_IN: u8 = 20
+const LB_NS: u8 = 21
+const LB_OP: u8 = 22
+const LB_QU: u8 = 23
+const LB_IS: u8 = 24
+const LB_NU: u8 = 25
+const LB_PO: u8 = 26
+const LB_PR: u8 = 27
+const LB_SY: u8 = 28
+const LB_AI: u8 = 29
+const LB_AL: u8 = 30
+const LB_CJ: u8 = 31
+const LB_EB: u8 = 32
+const LB_EM: u8 = 33
+const LB_H2: u8 = 34
+const LB_H3: u8 = 35
+const LB_HL: u8 = 36
+const LB_ID: u8 = 37
+const LB_JL: u8 = 38
+const LB_JV: u8 = 39
+const LB_JT: u8 = 40
+const LB_RI: u8 = 41
+const LB_SA: u8 = 42
+const LB_AK: u8 = 43
+const LB_AP: u8 = 44
+const LB_AS: u8 = 45
+const LB_VF: u8 = 46
+const LB_VI: u8 = 47
+const LB_HH: u8 = 48
+
+/// Stands for the start and the end of the text.
+priv const LB_NONE: u8 = 255
+
+priv const GC_PF: u8 = 19
+priv const GC_PI: u8 = 20
+
+/// One character with the marks on it.
+@derive(Copy)
+priv struct Unit {
+    cls: u8
+    at: u64
+    wide: bool
+    pi: bool
+    pf: bool
+    /// U+25CC, which stands in for a letter.
+    dotted: bool
+    /// Unassigned, but set aside for pictures.
+    picture: bool
+    /// The marks end in a joiner.
+    joins: bool
+}
+
+priv fn hard(c: u8) -> bool { c == LB_BK || c == LB_CR || c == LB_LF || c == LB_NL }
+priv fn letter(c: u8) -> bool { c == LB_AL || c == LB_HL }
+priv fn jamo(c: u8) -> bool { c == LB_JL || c == LB_JV || c == LB_JT || c == LB_H2 || c == LB_H3 }
+priv fn picture(c: u8) -> bool { c == LB_ID || c == LB_EB || c == LB_EM }
+priv fn hyphen(c: u8) -> bool { c == LB_HY || c == LB_HH }
+priv fn Unit.akshara(x: Unit) -> bool { x.cls == LB_AK || x.dotted || x.cls == LB_AS }
+
+/// For each character, whether a line may begin with it. The first never counts.
+fn Unicode.line_breaks(u: Unicode, text: [u32]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(text.len(), false)
+    let x: Vec<Unit> = []
+    for i in 0..text.len() {
+        let cp = text[i]
+        let gc = u.category(cp)
+        let c = u.line_class(cp)
+        if c == 0 || c == 6 || c == LB_AI { c = LB_AL }
+        if c == LB_CJ { c = LB_NS }
+        if c == LB_SA { c = if gc == GC_MN || gc == GC_MC { LB_CM } else { LB_AL } }
+        if (c == LB_CM || c == LB_ZWJ) && x.len() > 0 {
+            let l = x.len() - 1
+            let p = x[l].cls
+            if !(hard(p) || p == LB_SP || p == LB_ZW) {
+                x[l].joins = c == LB_ZWJ
+                continue
+            }
+        }
+        let joins = c == LB_ZWJ
+        if c == LB_CM || c == LB_ZWJ { c = LB_AL }
+        x.push(Unit {
+            cls: c, at: i, wide: u.flags(cp) & FLAG_WIDE != 0, pi: c == LB_QU && gc == GC_PI, pf: c == LB_QU && gc == GC_PF, dotted: cp == 0x25CC
+            picture: gc == GC_CN && u.flags(cp) & FLAG_PICTOGRAPHIC != 0, joins
+        })
+    }
+    let flags: u64 = 0
+    for i in 1..std.num.max(x.len(), 1) {
+        flags = if x[i - 1].cls == LB_RI { flags + 1 } else { 0 }
+        out[x[i].at] = may_break(x, i, flags)
+    }
+    out
+}
+
+priv fn class_at(x: [Unit], k: u64) -> u8 { if k < x.len() { x[k].cls } else { LB_NONE } }
+
+priv fn may_break(x: [Unit], i: u64, flags: u64) -> bool {
+    let n = x.len()
+    let (a, b) = (x[i - 1], x[i])
+    let (p, q) = (a.cls, b.cls)
+    let q2 = class_at(x, i + 1)
+    let p2 = if i >= 2 { x[i - 2].cls } else { LB_NONE }
+    if p == LB_CR && q == LB_LF { return false }
+    if hard(p) { return true }
+    if hard(q) || q == LB_SP || q == LB_ZW { return false }
+    // What stands before the spaces, if any.
+    let k = i - 1
+    while k > 0 && x[k].cls == LB_SP { k -= 1 }
+    let s = x[k].cls
+    let sb = if k > 0 { x[k - 1].cls } else { LB_NONE }
+    if s == LB_ZW { return true }
+    if a.joins { return false }
+    if q == LB_WJ || p == LB_WJ || p == LB_GL { return false }
+    if q == LB_GL && !(p == LB_SP || hyphen(p)) { return false }
+    if q == LB_CL || q == LB_CP || q == LB_EX || q == LB_SY { return false }
+    if s == LB_OP { return false }
+    if x[k].pi && (sb == LB_NONE || hard(sb) || sb == LB_OP || sb == LB_QU || sb == LB_GL || sb == LB_SP || sb == LB_ZW) { return false }
+    if b.pf && (q2 == LB_NONE || hard(q2) || q2 == LB_SP || q2 == LB_GL || q2 == LB_WJ || q2 == LB_CL || q2 == LB_QU || q2 == LB_CP || q2 == LB_EX || q2 == LB_IS || q2 == LB_SY || q2 == LB_ZW) { return false }
+    if p == LB_SP && q == LB_IS && q2 == LB_NU { return true }
+    if q == LB_IS { return false }
+    if (s == LB_CL || s == LB_CP) && q == LB_NS { return false }
+    if s == LB_B2 && q == LB_B2 { return false }
+    if p == LB_SP { return true }
+    if q == LB_QU && (!b.pi || !a.wide || i + 1 >= n || !x[i + 1].wide) { return false }
+    if p == LB_QU && (!a.pf || !b.wide || i < 2 || !x[i - 2].wide) { return false }
+    if p == LB_CB || q == LB_CB { return true }
+    if hyphen(p) && letter(q) && (p2 == LB_NONE || hard(p2) || p2 == LB_SP || p2 == LB_ZW || p2 == LB_CB || p2 == LB_GL) { return false }
+    if q == LB_BA || hyphen(q) || q == LB_NS || p == LB_BB { return false }
+    if p2 == LB_HL && hyphen(p) && q != LB_HL { return false }
+    if p == LB_SY && q == LB_HL { return false }
+    if q == LB_IN { return false }
+    if letter(p) && q == LB_NU || p == LB_NU && letter(q) { return false }
+    if p == LB_PR && picture(q) || picture(p) && q == LB_PO { return false }
+    if (p == LB_PR || p == LB_PO) && letter(q) || letter(p) && (q == LB_PR || q == LB_PO) { return false }
+    // Numbers.
+    if q == LB_PO || q == LB_PR || q == LB_NU {
+        let j = i
+        if q != LB_NU && (p == LB_CL || p == LB_CP) { j -= 1 }
+        while j > 0 && (x[j - 1].cls == LB_SY || x[j - 1].cls == LB_IS) { j -= 1 }
+        if j > 0 && x[j - 1].cls == LB_NU { return false }
+    }
+    if (p == LB_PO || p == LB_PR) && q == LB_OP && (q2 == LB_NU || q2 == LB_IS && class_at(x, i + 2) == LB_NU) { return false }
+    if q == LB_NU && (p == LB_PO || p == LB_PR || p == LB_HY || p == LB_IS) { return false }
+    // Korean syllables.
+    if p == LB_JL && (q == LB_JL || q == LB_JV || q == LB_H2 || q == LB_H3) { return false }
+    if (p == LB_JV || p == LB_H2) && (q == LB_JV || q == LB_JT) { return false }
+    if (p == LB_JT || p == LB_H3) && q == LB_JT { return false }
+    if jamo(p) && q == LB_PO || p == LB_PR && jamo(q) { return false }
+    if letter(p) && letter(q) { return false }
+    // Brahmic syllables.
+    if p == LB_AP && b.akshara() { return false }
+    if a.akshara() && (q == LB_VF || q == LB_VI) { return false }
+    if p == LB_VI && i >= 2 && x[i - 2].akshara() && (q == LB_AK || b.dotted) { return false }
+    if a.akshara() && b.akshara() && q2 == LB_VF { return false }
+    if p == LB_IS && letter(q) { return false }
+    if (letter(p) || p == LB_NU) && q == LB_OP && !b.wide { return false }
+    if p == LB_CP && !a.wide && (letter(q) || q == LB_NU) { return false }
+    if p == LB_RI && q == LB_RI && flags % 2 == 1 { return false }
+    if q == LB_EM && (p == LB_EB || a.picture) { return false }
+    true
+}

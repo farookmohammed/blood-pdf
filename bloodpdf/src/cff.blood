@@ -5,14 +5,14 @@ namespace bloodpdf
 pub struct Cff {
     pub data: Vec<u8>
     /// (offset, length) of each charstring in `data`.
-    priv chars: Vec<(u64, u64)>
-    priv gsubrs: Vec<(u64, u64)>
+    chars: Vec<(u64, u64)>
+    gsubrs: Vec<(u64, u64)>
     /// One per font dictionary.
-    priv subrs: Vec<Vec<(u64, u64)>>
+    subrs: Vec<Vec<(u64, u64)>>
     priv nominal: Vec<f64>
     priv default_w: Vec<f64>
     priv fd_matrix: Vec<Matrix>
-    priv fd_select: Vec<u8>
+    fd_select: Vec<u8>
     /// Glyph names, or empty for a CID-keyed font.
     pub names: Vec<str>
     /// CIDs by glyph for a CID-keyed font.
@@ -43,7 +43,7 @@ pub fn Cff.glyph_for_cid(f: Cff, cid: u32) -> u32 {
 
 struct Index { items: Vec<(u64, u64)>, end: u64 }
 
-priv fn read_index(d: [u8], at: u64) -> Index fails { Error } {
+fn read_index(d: [u8], at: u64) -> Index fails { Error } {
     let n = u16_at(d, at)
     if n == 0 { return Index { items: [], end: at + 2 } }
     if at + 3 > d.len() { fail .Invalid("CFF index ends early") }
@@ -62,7 +62,7 @@ priv fn read_index(d: [u8], at: u64) -> Index fails { Error } {
 }
 
 /// A DICT as (operator, operands); escaped operators are 1200 + second byte.
-priv fn read_dict(d: [u8]) -> Vec<(u64, Vec<f64>)> {
+fn read_dict(d: [u8]) -> Vec<(u64, Vec<f64>)> {
     let out: Vec<(u64, Vec<f64>)> = []
     let ops: Vec<f64> = []
     let i: u64 = 0
@@ -110,17 +110,17 @@ priv fn read_dict(d: [u8]) -> Vec<(u64, Vec<f64>)> {
     out
 }
 
-priv fn dict_num(m: Vec<(u64, Vec<f64>)>, op: u64, other: f64) -> f64 {
+fn dict_num(m: Vec<(u64, Vec<f64>)>, op: u64, other: f64) -> f64 {
     for e in m { if e.0 == op && e.1.len() > 0 { return e.1[0] } }
     other
 }
 
-priv fn dict_ops(m: Vec<(u64, Vec<f64>)>, op: u64) -> Vec<f64> {
+fn dict_ops(m: Vec<(u64, Vec<f64>)>, op: u64) -> Vec<f64> {
     for e in m { if e.0 == op { return e.1.clone() } }
     []
 }
 
-priv fn span(d: [u8], s: (u64, u64)) -> [u8] { d[s.0..s.0 + s.1] }
+fn span(d: [u8], s: (u64, u64)) -> [u8] { d[s.0..s.0 + s.1] }
 
 pub fn Cff.parse(move data: Vec<u8>) -> Cff fails { Error } {
     if data.len() < 4 { fail .Invalid("CFF data too short") }
@@ -438,9 +438,13 @@ struct Pen {
     in_flex: bool = false
     done: bool = false
     steps: u64 = 0
+    /// Subroutines called: 0 for global or 1 for the glyph's own, and the number.
+    calls: Vec<(u64, u64)>
+    /// The accents of the old composite form.
+    composite: bool = false
 }
 
-priv fn Pen.new() -> Pen { Pen { path: Path.new(), stack: [], ps: [], trans: Vec.filled(32, 0.0), flex: [] } }
+fn Pen.new() -> Pen { Pen { path: Path.new(), stack: [], ps: [], trans: Vec.filled(32, 0.0), flex: [], calls: [] } }
 
 priv fn Pen.mv(mut p: Pen, dx: f64, dy: f64) {
     p.x += dx
@@ -506,12 +510,12 @@ priv fn Pen.take_width(mut p: Pen, want: u64, even: bool) {
     }
 }
 
-priv fn bias(n: u64) -> i64 { if n < 1240 { 107 } else if n < 33900 { 1131 } else { 32768 } }
+fn bias(n: u64) -> i64 { if n < 1240 { 107 } else if n < 33900 { 1131 } else { 32768 } }
 
 priv fn pop(mut s: Vec<f64>) -> f64 { s.pop() ?? 0.0 }
 
 /// Type 2 charstrings.
-priv fn Cff.run2(f: Cff, at: (u64, u64), fd: u64, mut p: Pen, depth: u64) {
+fn Cff.run2(f: Cff, at: (u64, u64), fd: u64, mut p: Pen, depth: u64) {
     if depth > 10 { return }
     let d = span(f.data, at)
     let i: u64 = 0
@@ -540,7 +544,10 @@ priv fn Cff.run2(f: Cff, at: (u64, u64), fd: u64, mut p: Pen, depth: u64) {
         if b == 10 || b == 29 {
             let subs: [(u64, u64)] = if b == 10 { f.subrs[fd].view_of() } else { f.gsubrs.view_of() }
             let k = pop(mut p.stack).to_i64() + bias(subs.len())
-            if k >= 0 && k.to_u64() < subs.len() { f.run2(subs[k.to_u64()], fd, mut p, depth + 1) }
+            if k >= 0 && k.to_u64() < subs.len() {
+                p.calls.push((if b == 10 { 1 } else { 0 }, k.to_u64()))
+                f.run2(subs[k.to_u64()], fd, mut p, depth + 1)
+            }
             continue
         }
         if b == 11 { return }
@@ -569,6 +576,7 @@ priv fn Cff.run2(f: Cff, at: (u64, u64), fd: u64, mut p: Pen, depth: u64) {
                 // The deprecated accented-character form.
                 let s = p.stack.clone()
                 p.done = true
+                p.composite = true
                 f.seac(mut p, s[0], s[1], s[2].to_u64(), s[3].to_u64())
             }
             p.done = true

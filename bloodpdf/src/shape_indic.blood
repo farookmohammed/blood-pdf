@@ -105,6 +105,7 @@ fn ShapeFont.pause(f: ShapeFont, p: Plan, mut b: Buf, what: Pause, around: Aroun
     if b.g.len() == 0 { return }
     match what {
         .None => {}
+        .Stretched => b.note_tiles()
         .ArabicForms => f.apply_forms(p, mut b)
         .IndicSyllables => b.find_syllables(f.indic)
         .IndicFirst => {

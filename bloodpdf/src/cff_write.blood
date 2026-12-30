@@ -1,0 +1,257 @@
+/// Writes parts of CFF fonts as CID-keyed fonts of their own.
+namespace bloodpdf
+
+priv fn put_num(mut o: Vec<u8>, v: f64) {
+    if v == std.f64.floor(v) && fabs(v) < 2147483647.0 {
+        let n = v.to_i64()
+        if n >= -107 && n <= 107 { o.push((n + 139).to_u8()) }
+        else if n >= -32768 && n <= 32767 {
+            o.push(28)
+            o.push_u16_be(((n + 65536) % 65536).to_u16())
+        } else { put_offset(mut o, n) }
+        return
+    }
+    // Decimal digits, two to a byte.
+    let nibs: Vec<u8> = []
+    let s: Vec<u8> = std.bytes.of_str("$v")
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c >= '0' && c <= '9' { nibs.push(c - '0') }
+        else if c == '.' { nibs.push(10) }
+        else if c == '-' { nibs.push(14) }
+        else if c == 'e' || c == 'E' {
+            let minus = i + 1 < s.len() && s[i + 1] == '-'
+            nibs.push(if minus { 12 } else { 11 })
+            if minus || (i + 1 < s.len() && s[i + 1] == '+') { i += 1 }
+        }
+        i += 1
+    }
+    nibs.push(15)
+    if nibs.len() % 2 == 1 { nibs.push(15) }
+    o.push(30)
+    for k in 0..nibs.len() / 2 { o.push(nibs[k * 2] << 4 | nibs[k * 2 + 1]) }
+}
+
+/// An integer in five bytes whatever its size, so that offsets can be filled in later.
+priv fn put_offset(mut o: Vec<u8>, n: i64) {
+    o.push(29)
+    o.push_u32_be(((n + 4294967296) % 4294967296).to_u32())
+}
+
+priv fn put_op(mut o: Vec<u8>, op: u64) {
+    if op >= 1200 {
+        o.push(12)
+        o.push((op - 1200).to_u8())
+    } else { o.push(op.to_u8()) }
+}
+
+priv fn put_entry(mut o: Vec<u8>, op: u64, v: [f64]) {
+    for x in v { put_num(mut o, x) }
+    put_op(mut o, op)
+}
+
+priv fn put_index(mut o: Vec<u8>, items: Vec<Vec<u8>>) {
+    o.push_u16_be(items.len().to_u16())
+    if items.len() == 0 { return }
+    let total: u64 = 1
+    for x in items { total += x.len() }
+    let size: u64 = if total < 256 { 1 } else if total < 65536 { 2 } else if total < 16777216 { 3 } else { 4 }
+    o.push(size.to_u8())
+    let at: u64 = 1
+    for i in 0..items.len() + 1 {
+        for k in 0..size { o.push((at >> ((size - 1 - k) * 8).to_u32() & 255).to_u8()) }
+        if i < items.len() { at += items[i].len() }
+    }
+    for x in items { o.push_bytes(x) }
+}
+
+/// A charstring that draws a path without hints, for glyphs that can't be copied.
+priv fn path_charstring(p: Path, width: Option<f64>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let (cx, cy): (f64, f64) = (0.0, 0.0)
+    let first = true
+    for s in p.segs {
+        match s {
+            .Move(x, y) => {
+                if first { if width is .Some(w) { put_num(mut o, w) } }
+                first = false
+                put_num(mut o, std.f64.round(x) - cx)
+                put_num(mut o, std.f64.round(y) - cy)
+                o.push(21)
+                cx = std.f64.round(x)
+                cy = std.f64.round(y)
+            }
+            .Line(x, y) => {
+                put_num(mut o, std.f64.round(x) - cx)
+                put_num(mut o, std.f64.round(y) - cy)
+                o.push(5)
+                cx = std.f64.round(x)
+                cy = std.f64.round(y)
+            }
+            .Cubic(a, b, c, d, x, y) => {
+                for q in [(a, b), (c, d), (x, y)] {
+                    put_num(mut o, std.f64.round(q.0) - cx)
+                    put_num(mut o, std.f64.round(q.1) - cy)
+                    cx = std.f64.round(q.0)
+                    cy = std.f64.round(q.1)
+                }
+                o.push(8)
+            }
+            .Close => {}
+        }
+    }
+    if first { if width is .Some(w) { put_num(mut o, w) } }
+    o.push(14)
+    o
+}
+
+/// The subroutines that are called for; the rest become empty ones, so that numbers don't change.
+priv fn kept_subrs(d: [u8], subs: [(u64, u64)], used: Vec<bool>) -> Vec<Vec<u8>> {
+    let last: u64 = 0
+    let any = false
+    for i in 0..used.len() {
+        if used[i] {
+            last = i + 1
+            any = true
+        }
+    }
+    if !any { return [] }
+    // The count decides how subroutine numbers are read, so it stays in its class.
+    let n = std.num.max(last, if subs.len() < 1240 { 0 } else if subs.len() < 33900 { 1240 } else { 33900 })
+    let out: Vec<Vec<u8>> = []
+    for i in 0..n { out.push(if used[i] { span(d, subs[i]).to_vec() } else { [11] }) }
+    out
+}
+
+/// A CID-keyed font with the given glyphs as `(CID, glyph)`, in order of CID and beginning with `(0, 0)`.
+fn Cff.subset(f: Cff, full: str, pairs: [(u32, u32)]) -> Vec<u8> fails { Error } {
+    let d = f.data.view_of()
+    let tops = read_index(d, read_index(d, d[2].to_u64())?.end)?
+    let top = read_dict(span(d, tops.items[0]))
+    let fds: Vec<Vec<(u64, Vec<f64>)>> = []
+    if f.is_cid {
+        for it in read_index(d, dict_num(top, 1236, 0.0).to_u64())?.items { fds.push(read_dict(span(d, it))) }
+    } else { fds.push(top.clone()) }
+    let gused: Vec<bool> = Vec.filled(f.gsubrs.len(), false)
+    let lused: Vec<Vec<bool>> = []
+    for s in f.subrs { lused.push(Vec.filled(s.len(), false)) }
+    let renumbered: Vec<u64> = Vec.filled(fds.len(), 999)
+    let kept: Vec<u64> = []
+    let programs: Vec<Vec<u8>> = []
+    let select: Vec<u64> = []
+    for p in pairs {
+        let g = p.1.to_u64()
+        let fd: u64 = if f.is_cid && g < f.fd_select.len() { f.fd_select[g].to_u64() } else { 0 }
+        if g >= f.chars.len() || fd >= fds.len() { fail .Invalid("a glyph is missing from the font") }
+        if renumbered[fd] == 999 {
+            renumbered[fd] = kept.len()
+            kept.push(fd)
+        }
+        select.push(renumbered[fd])
+        let pen = Pen.new()
+        f.run2(f.chars[g], fd, mut pen, 0)
+        if pen.composite {
+            programs.push(path_charstring(pen.path, pen.width))
+            continue
+        }
+        for c in pen.calls { if c.0 == 0 { gused[c.1] = true } else { lused[fd][c.1] = true } }
+        programs.push(span(d, f.chars[g]).to_vec())
+    }
+    // Everything after the top dictionary.
+    let strings: Vec<u8> = []
+    put_index(mut strings, [std.bytes.of_str("Adobe"), std.bytes.of_str("Identity")])
+    let globals: Vec<u8> = []
+    put_index(mut globals, kept_subrs(d, f.gsubrs, gused))
+    let charset: Vec<u8> = [0]
+    for p in pairs { if p.0 != 0 { charset.push_u16_be(p.0.to_u16()) } }
+    let picks: Vec<u8> = []
+    let ranges: u64 = 0
+    for i in 0..select.len() {
+        if i > 0 && select[i] == select[i - 1] { continue }
+        picks.push_u16_be(i.to_u16())
+        picks.push(select[i].to_u8())
+        ranges += 1
+    }
+    let fdsel: Vec<u8> = [3]
+    fdsel.push_u16_be(ranges.to_u16())
+    fdsel.push_bytes(picks)
+    fdsel.push_u16_be(select.len().to_u16())
+    let glyphs: Vec<u8> = []
+    put_index(mut glyphs, programs)
+    let names: Vec<u8> = []
+    put_index(mut names, [std.bytes.of_str(full)])
+    let head: Vec<u8> = [1, 0, 4, 4]
+    head.push_bytes(names)
+    let last_cid = pairs[pairs.len() - 1].0
+    let size = top_dict(f, top, last_cid, 0, 0, 0, 0).len()
+    // One entry's index: count, offset size, two offsets.
+    let after = head.len() + 2 + 1 + (if size + 1 < 256 { 2 } else { 4 }) + size + strings.len() + globals.len()
+    let charset_at = after
+    let select_at = charset_at + charset.len()
+    let glyphs_at = select_at + fdsel.len()
+    let array_at = glyphs_at + glyphs.len()
+    // Private dictionaries, each with its subroutines right behind it.
+    let privs: Vec<(u64, Vec<u8>)> = []
+    for fd in kept {
+        let at = dict_ops(fds[fd], 18)
+        let own: Vec<u8> = []
+        if at.len() == 2 {
+            let a = at[1].to_u64()
+            let n = at[0].to_u64()
+            if a + n <= d.len() { for e in read_dict(d[a..a + n]) { if e.0 != 19 { put_entry(mut own, e.0, e.1) } } }
+        }
+        let subs: Vec<u8> = []
+        let keep = kept_subrs(d, f.subrs[fd], lused[fd])
+        if keep.len() > 0 {
+            put_offset(mut own, (own.len() + 6).to_i64())
+            own.push(19)
+            put_index(mut subs, keep)
+        }
+        let len = own.len()
+        own.push_bytes(subs)
+        privs.push((len, own))
+    }
+    let array: Vec<u8> = []
+    let at = array_at + font_dicts(f, fds, kept, privs, 0).len()
+    array = font_dicts(f, fds, kept, privs, at)
+    let out = head
+    put_index(mut out, [top_dict(f, top, last_cid, charset_at, select_at, glyphs_at, array_at)])
+    for part in [strings, globals, charset, fdsel, glyphs, array] { out.push_bytes(part) }
+    for p in privs { out.push_bytes(p.1) }
+    out
+}
+
+priv fn top_dict(f: Cff, top: Vec<(u64, Vec<f64>)>, last_cid: u32, charset: u64, select: u64, glyphs: u64, array: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    put_entry(mut o, 1230, [391.0, 392.0, 0.0])
+    for op in [1202u64, 1203, 1204, 5] {
+        let v = dict_ops(top, op)
+        if v.len() > 0 { put_entry(mut o, op, v) }
+    }
+    if f.is_cid && dict_ops(top, 1207).len() == 6 { put_entry(mut o, 1207, dict_ops(top, 1207)) }
+    put_entry(mut o, 1234, [last_cid.to_f64() + 1.0])
+    for e in [(15u64, charset), (1237, select), (17, glyphs), (1236, array)] {
+        put_offset(mut o, e.1.to_i64())
+        put_op(mut o, e.0)
+    }
+    o
+}
+
+priv fn font_dicts(f: Cff, fds: Vec<Vec<(u64, Vec<f64>)>>, kept: [u64], privs: Vec<(u64, Vec<u8>)>, from: u64) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = []
+    let at = from
+    for i in 0..kept.len() {
+        let o: Vec<u8> = []
+        let m = dict_ops(fds[kept[i]], 1207)
+        if m.len() == 6 { put_entry(mut o, 1207, m) }
+        put_offset(mut o, privs[i].0.to_i64())
+        put_offset(mut o, at.to_i64())
+        o.push(18)
+        at += privs[i].1.len()
+        items.push(o)
+    }
+    let out: Vec<u8> = []
+    put_index(mut out, items)
+    out
+}

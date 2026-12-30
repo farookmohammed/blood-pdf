@@ -11,7 +11,7 @@ enum Shaper { Plain, Arabic, Hebrew, Thai, Hangul, Indic, Khmer, Myanmar, Univer
 /// What happens between two groups of lookups.
 @derive(Copy)
 enum Pause {
-    None, ArabicForms, IndicSyllables, IndicFirst, IndicLast, KhmerSyllables, KhmerOrder, MyanmarSyllables, MyanmarOrder
+    None, Stretched, ArabicForms, IndicSyllables, IndicFirst, IndicLast, KhmerSyllables, KhmerOrder, MyanmarSyllables, MyanmarOrder
     UseSyllables, UseClear, UseRepha, UsePrebase, UseOrder
 }
 
@@ -224,7 +224,8 @@ fn ShapeFont.plan(f: ShapeFont, script: str, language: str, rtl: bool, features:
     let synthesize = arabic
     match shaper {
         .Arabic => {
-            b.pause(.None)
+            b.on("stch", 0)
+            b.pause(.Stretched)
             b.on("ccmp locl", F_MANUAL_ZWJ)
             b.pause(.None)
             for t in ARABIC_FEATURES.split(" ") {
@@ -538,6 +539,7 @@ fn ShapeFont.shape(f: ShapeFont, p: Plan, text: [u32], rtl: bool, around: Around
     }
     f.position(p, mut b)
     f.hide_ignorables(mut b)
+    if p.shaper is .Arabic { f.stretch(mut b) }
     if b.rtl { b.g.reverse() }
     b.g
 }
@@ -1226,6 +1228,88 @@ fn ShapeFont.apply_forms(f: ShapeFont, p: Plan, mut b: Buf) {
 }
 
 // ---- Positioning
+
+/// Signs that enclose the letters after them, such as the Syriac abbreviation mark, come as tiles: those at
+/// odd places repeat until the sign is as wide as the word.
+const TILE_FIXED: u8 = 100
+const TILE_REPEATING: u8 = 101
+
+fn Buf.note_tiles(mut b: Buf) {
+    for i in 0..b.g.len() {
+        if b.g[i].is_multiplied() { b.g[i].action = if b.g[i].component() % 2 == 1 { TILE_REPEATING } else { TILE_FIXED } }
+    }
+}
+
+priv fn G.is_tile(g: G) -> bool { g.action == TILE_FIXED || g.action == TILE_REPEATING }
+
+priv fn in_word(gc: u8) -> bool {
+    // Letters without case, marks, numbers, symbols, and characters of private or no use.
+    gc == 2 || gc == 3 || gc == 6 || gc == 7 || (gc >= 10 && gc <= 15) || (gc >= 23 && gc <= 26)
+}
+
+priv fn ShapeFont.stretch(f: ShapeFont, mut b: Buf) {
+    let any = false
+    for g in b.g { if g.is_tile() { any = true } }
+    if !any { return }
+    let out: Vec<G> = []
+    let n = b.g.len()
+    let i: u64 = 0
+    while i < n {
+        if !b.g[i].is_tile() {
+            out.push(b.g[i])
+            i += 1
+            continue
+        }
+        let start = i
+        let fixed: i64 = 0
+        let repeating: i64 = 0
+        let tiles: i64 = 0
+        while i < n && b.g[i].is_tile() {
+            let w = f.advance(b.g[i].gid)
+            if b.g[i].action == TILE_FIXED { fixed += w } else {
+                repeating += w
+                tiles += 1
+            }
+            i += 1
+        }
+        let total: i64 = 0
+        let k = i
+        while k < n && !b.g[k].is_tile() && (b.g[k].ignorable || in_word(b.g[k].gc)) {
+            total += b.g[k].xa
+            k += 1
+        }
+        let room = total - fixed
+        let copies: i64 = if room > repeating && repeating > 0 { room / repeating - 1 } else { 0 }
+        let overlap: i64 = 0
+        let short = room - repeating * (copies + 1)
+        let left = room
+        if short <= 0 { left = -short }
+        else if tiles > 0 {
+            copies += 1
+            let excess = (copies + 1) * repeating - room
+            if excess > 0 {
+                overlap = excess / (copies * tiles)
+                left = 0
+            }
+        }
+        if tiles > 0 { copies = std.num.min(copies, std.num.max(256 - (i - start).to_i64(), 0) / tiles) }
+        let x = if b.rtl { left / 2 } else { -(left / 2) }
+        for t in start..i {
+            let g = b.g[t]
+            let w = f.advance(g.gid)
+            let times: i64 = if g.action == TILE_REPEATING { copies + 1 } else { 1 }
+            g.xa = 0
+            for c in 0..times {
+                let step = if c > 0 { w - overlap } else { w }
+                if b.rtl { x -= step }
+                g.xo = x
+                out.push(g)
+                if !b.rtl { x += step }
+            }
+        }
+    }
+    b.g = out
+}
 
 priv fn ShapeFont.position(f: ShapeFont, p: Plan, mut b: Buf) {
     for i in 0..b.g.len() {

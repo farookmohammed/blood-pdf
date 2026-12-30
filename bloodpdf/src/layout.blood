@@ -1,0 +1,352 @@
+/// Lines of new text: cuts them into runs of one script and direction, shapes those, and writes them.
+namespace bloodpdf
+
+/// One glyph, with lengths in 1/1000 em.
+struct Put { gid: u32, cp: u32, xa: f64, xo: f64, yo: f64 }
+
+/// The glyphs of characters that can't be told apart any more, from left to right.
+struct Piece {
+    glyphs: Vec<Put>
+    /// The characters, from `from` up to `to`.
+    from: u64
+    to: u64
+    text: str
+    advance: f64
+    rtl: bool
+}
+
+/// What goes between `BT` and `ET`.
+enum Part { Array(Vec<Obj>), Rise(f64), Open(str), Close }
+
+fn code_points(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let v: u32 = c
+        out.push(v)
+    }
+    out
+}
+
+fn joined_points(cps: [u32]) -> str {
+    let s: str = ""
+    for c in cps { push_cp(mut s, c) }
+    s
+}
+
+fn OutFont.base(f: OutFont) -> u8 { match f.direction { .Auto => 2, .LeftToRight => 0, .RightToLeft => 1 } }
+
+/// The direction of a paragraph: 0 for left to right, 1 for right to left.
+fn OutFont.paragraph(f: OutFont, text: [u32]) -> u8 {
+    let b = f.base()
+    if b < 2 { return b }
+    if !has_rtl(text) { return 0 }
+    f.levels(text, 2).1
+}
+
+priv fn has_rtl(text: [u32]) -> bool {
+    for c in text { if c >= 0x590 && !(c >= 0x900 && c < 0x200F) && !(c >= 0x2100 && c < 0xD800) { return true } }
+    false
+}
+
+priv fn OutFont.levels(f: OutFont, text: [u32], base: u8) -> (Vec<u8>, u8) {
+    if base != 1 && !has_rtl(text) { return (Vec.filled(text.len(), 0), 0) }
+    if f.shaping is .Some(s) { return s.uni.levels(text, base) }
+    Unicode.load().levels(text, base)
+}
+
+/// A run of one script and direction.
+priv struct Run { from: u64, to: u64, level: u8, script: str }
+
+/// Cuts a line where the direction or the script changes. Characters that many scripts share, such as
+/// spaces and digits, go with the letters before them.
+priv fn runs_of(u: Unicode, text: [u32], levels: [u8]) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let from: u64 = 0
+    let script: str = ""
+    for i in 0..text.len() {
+        let s = u.script(text[i])
+        let shared = s == "Zyyy" || s == "Zinh" || s == "Zzzz"
+        if i > from {
+            if levels[i] != levels[from] {
+                out.push(Run { from, to: i, level: levels[from], script: script.clone() })
+                from = i
+                script = ""
+            } else if !shared && script != "" && s != script {
+                // An accent belongs to its letter whatever the script it is listed under.
+                out.push(Run { from, to: i, level: levels[from], script: script.clone() })
+                from = i
+                script = ""
+            }
+        }
+        if !shared && script == "" { script = s }
+    }
+    if text.len() > 0 { out.push(Run { from, to: text.len(), level: levels[from], script }) }
+    // A run without letters follows the one before it, or the one after.
+    let last: str = ""
+    for i in 0..out.len() {
+        if out[i].script == "" { out[i].script = last.clone() } else { last = out[i].script.clone() }
+    }
+    for r in 0..out.len() {
+        let i = out.len() - 1 - r
+        if out[i].script == "" { out[i].script = last.clone() } else { last = out[i].script.clone() }
+        if out[i].script == "" { out[i].script = "Zyyy" }
+    }
+    out
+}
+
+priv fn OutFont.plan_key(r: Run) -> str { "${r.script}${r.level % 2}" }
+
+/// The pieces of a line in the order they stand in, from left to right.
+fn OutFont.lay(f: OutFont, text: [u32], base: u8) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if text.len() == 0 { return out }
+    let (levels, _) = f.levels(text, base)
+    let .Some(sf) = f.shaping else {
+        for i in visual_order(levels) {
+            let cp = text[i]
+            if cp >= 0x200B && (cp <= 0x200F || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)) && f.code(cp) is .None { continue }
+            let c = f.code(cp) ?? f.fallback()
+            let w = f.code_width(c)
+            out.push(Piece { glyphs: [Put { gid: c, cp, xa: w, xo: 0.0, yo: 0.0 }], from: i, to: i + 1, text: joined_points([cp]), advance: w, rtl: levels[i] % 2 == 1 })
+        }
+        return out
+    }
+    let runs = runs_of(sf.uni, text, levels)
+    let of_run: Vec<u8> = []
+    for r in runs { of_run.push(r.level) }
+    for k in visual_order(of_run) {
+        let r: view Run = runs[k]
+        if f.plan_keys.lookup(OutFont.plan_key(r)) is .Some(p) { f.lay_run(sf, f.plans[p], text, r, mut out) }
+        else {
+            let p = sf.plan(r.script, f.language, r.level % 2 == 1, f.features)
+            f.lay_run(sf, p, text, r, mut out)
+        }
+    }
+    out
+}
+
+/// Works out and keeps the plans that `lay` will want for a line.
+fn OutFont.prepare(mut f: OutFont, text: [u32], base: u8) {
+    if f.shaping is .None || text.len() == 0 { return }
+    let levels = f.levels(text, base).0
+    let made: Vec<(str, Plan)> = []
+    if f.shaping is .Some(sf) {
+        for r in runs_of(sf.uni, text, levels) {
+            let key = OutFont.plan_key(r)
+            let known = f.plan_keys.contains(key)
+            for m in made { if m.0 == key { known = true } }
+            if !known { made.push((key, sf.plan(r.script, f.language, r.level % 2 == 1, f.features))) }
+        }
+    }
+    for m in made {
+        f.plan_keys.insert(m.0.clone(), f.plans.len())
+        f.plans.push(m.1.clone())
+    }
+}
+
+priv fn OutFont.lay_run(f: OutFont, sf: ShapeFont, p: Plan, text: [u32], r: Run, mut out: Vec<Piece>) {
+    let around = Around { before: [], after: [], first: false }
+    for i in 0..5u64 {
+        if r.from > i { around.before.push(text[r.from - 1 - i]) }
+        if r.to + i < text.len() { around.after.push(text[r.to + i]) }
+    }
+    let rtl = r.level % 2 == 1
+    let g = sf.shape(p, text[r.from..r.to], rtl, around)
+    let k = 1000.0 / sf.ttf.units
+    let blank = sf.glyph(32)
+    let i: u64 = 0
+    while i < g.len() {
+        let e = i + 1
+        while e < g.len() && g[e].cluster == g[i].cluster { e += 1 }
+        // The cluster reaches to the next one in reading order.
+        let to = r.to
+        if rtl { if i > 0 { to = r.from + g[i - 1].cluster.to_u64() } } else if e < g.len() { to = r.from + g[e].cluster.to_u64() }
+        let from = r.from + g[i].cluster.to_u64()
+        let piece = Piece { glyphs: [], from, to, text: joined_points(text[from..std.num.max(to, from)]), advance: 0.0, rtl }
+        for j in i..e {
+            piece.advance += g[j].xa.to_f64() * k
+            if g[j].can_ignore() { continue }
+            piece.glyphs.push(Put { gid: g[j].gid, cp: g[j].cp, xa: g[j].xa.to_f64() * k, xo: g[j].xo.to_f64() * k, yo: g[j].yo.to_f64() * k })
+        }
+        if piece.glyphs.len() == 0 {
+            // Joiners change how words read, so they stay in the text as blanks without width.
+            let keep = false
+            for c in text[from..std.num.max(to, from)] { if c == 0x200C || c == 0x200D { keep = true } }
+            if keep && blank != 0 { piece.glyphs.push(Put { gid: blank, cp: 0x200C, xa: 0.0, xo: 0.0, yo: 0.0 }) }
+        }
+        out.push(piece)
+        i = e
+    }
+}
+
+/// Whether the glyphs of a piece stand for one character each, in reading order.
+priv fn Piece.plain(p: Piece) -> bool {
+    let n = p.glyphs.len()
+    let i: u64 = 0
+    for c in p.text.chars() {
+        let v: u32 = c
+        if i >= n { return false }
+        let g: view Put = p.glyphs[if p.rtl { n - 1 - i } else { i }]
+        if g.cp != v { return false }
+        i += 1
+    }
+    i == n
+}
+
+/// What writes a line. `extra` is added to each space.
+fn OutFont.parts(mut f: OutFont, text: [u32], base: u8, extra: f64) -> Vec<Part> {
+    f.prepare(text, base)
+    let out: Vec<Part> = []
+    let arr: Vec<Obj> = []
+    let run: Vec<u8> = []
+    // How far the pen is behind where it should be.
+    let owed: f64 = 0.0
+    let rise: f64 = 0.0
+    let wide = f.shaping is .Some(_)
+    for p in f.lay(text, base) {
+        let codes: Vec<u32> = []
+        let spoken = false
+        if !wide {
+            let cp = p.glyphs[0].cp
+            if f.code(cp) is .None { let _ = f.missing.insert(cp) }
+            codes.push(p.glyphs[0].gid)
+        } else {
+            for g in p.glyphs {
+                if g.gid != 0 { continue }
+                for c in text[p.from..std.num.max(p.to, p.from)] { if f.code(c) is .None { let _ = f.missing.insert(c) } }
+            }
+            let one = p.glyphs.len() == 1
+            let plain = one || p.plain()
+            if !plain { spoken = true }
+            for g in p.glyphs {
+                let (c, sure) = f.cid(g.gid, if one { p.text.clone() } else { joined_points([g.cp]) })
+                if !sure { spoken = true }
+                codes.push(c)
+            }
+        }
+        if spoken && codes.len() > 0 {
+            if run.len() > 0 { arr.push(.Str(std.mem.replace(mut run, []))) }
+            if arr.len() > 0 { out.push(.Array(std.mem.replace(mut arr, []))) }
+            out.push(.Open(p.text.clone()))
+        }
+        for i in 0..codes.len() {
+            let g: view Put = p.glyphs[i]
+            if fabs(g.yo - rise) > 0.001 {
+                if run.len() > 0 { arr.push(.Str(std.mem.replace(mut run, []))) }
+                if arr.len() > 0 { out.push(.Array(std.mem.replace(mut arr, []))) }
+                out.push(.Rise(g.yo))
+                rise = g.yo
+            }
+            let gap = owed + g.xo
+            if fabs(gap) > 0.05 {
+                if run.len() > 0 { arr.push(.Str(std.mem.replace(mut run, []))) }
+                let move_by = std.f64.round(gap * 100.0) / 100.0
+                arr.push(.Real(-move_by))
+                owed -= move_by
+            }
+            if wide { run.push_u16_be(codes[i].to_u16()) } else { run.push(codes[i].to_u8()) }
+            owed += g.xa - (if wide { f.written_width(g.gid) } else { g.xa })
+        }
+        if spoken && codes.len() > 0 {
+            if run.len() > 0 { arr.push(.Str(std.mem.replace(mut run, []))) }
+            if arr.len() > 0 { out.push(.Array(std.mem.replace(mut arr, []))) }
+            out.push(.Close)
+        }
+        if p.text == " " { owed += extra }
+    }
+    if run.len() > 0 { arr.push(.Str(run)) }
+    if arr.len() > 0 { out.push(.Array(arr)) }
+    if rise != 0.0 { out.push(.Rise(0.0)) }
+    out
+}
+
+/// Whether a line may break next to a character without a space: the scripts of East and South-East Asia
+/// do that, and so does a zero-width space.
+priv fn breaks_freely(cp: u32) -> bool { cp == 0x200B || (cp >= 0xE00 && !(cp >= 0x1E00 && cp < 0x3000)) }
+
+struct WrappedLine {
+    text: str
+    /// Whether the space after it was dropped.
+    spaced: bool
+    /// Whether the paragraph ends here.
+    last: bool
+    /// The paragraph's direction.
+    base: u8
+}
+
+/// Breaks one paragraph into lines.
+fn OutFont.wrap(f: OutFont, size: f64, width: f64, para: str) -> Vec<WrappedLine> {
+    let text = code_points(para)
+    let n = text.len()
+    let base = f.paragraph(text)
+    let out: Vec<WrappedLine> = []
+    // Where each cluster begins, and the width before each character.
+    let starts: Vec<bool> = Vec.filled(n + 1, false)
+    let wide: Vec<f64> = Vec.filled(n + 1, 0.0)
+    for p in f.lay(text, base) {
+        starts[p.from] = true
+        wide[p.from] += p.advance * size / 1000.0
+    }
+    let sum: Vec<f64> = [0.0]
+    for i in 0..n { sum.push(sum[i] + wide[i]) }
+    let may: Vec<bool> = []
+    let free = false
+    for c in text { if breaks_freely(c) { free = true } }
+    if free {
+        may = if f.shaping is .Some(s) { s.uni.line_breaks(text) } else { Unicode.load().line_breaks(text) }
+        for i in 1..n { if !(breaks_freely(text[i]) || breaks_freely(text[i - 1])) || text[i] == 32 || text[i - 1] == 32 { may[i] = false } }
+    }
+    // Pieces that stay together: from, to, and whether a space goes before.
+    let words: Vec<(u64, u64, bool)> = []
+    let from: u64 = 0
+    let spaced = false
+    for i in 0..n {
+        if text[i] == 32 {
+            words.push((from, i, spaced))
+            from = i + 1
+            spaced = true
+        } else if free && i > from && may[i] {
+            words.push((from, i, spaced))
+            from = i
+            spaced = false
+        }
+    }
+    words.push((from, n, spaced))
+    let limit = width + 1e-9
+    let i: u64 = 0
+    // Where the line begins when that's inside a word.
+    let inside: Option<u64> = .None
+    while i < words.len() {
+        let a = inside ?? words[i].0
+        let e = i + 1
+        while e < words.len() && sum[words[e].1] - sum[a] <= limit { e += 1 }
+        // Letters at the ends can take other forms, so the line itself has the last word.
+        while e > i + 1 && f.span_width(text, a, words[e - 1].1, base, size) > limit { e -= 1 }
+        if e == i + 1 && sum[words[i].1] - sum[a] > limit {
+            // Too long by itself: as many characters as fit, but at least one.
+            let stop = a + 1
+            while stop < words[i].1 && !starts[stop] { stop += 1 }
+            loop {
+                let next = stop + 1
+                while next < words[i].1 && !starts[next] { next += 1 }
+                if next > words[i].1 || sum[next] - sum[a] > limit { break }
+                stop = next
+            }
+            if stop < words[i].1 {
+                out.push(WrappedLine { text: joined_points(text[a..stop]), spaced: false, last: false, base })
+                inside = .Some(stop)
+                continue
+            }
+        }
+        out.push(WrappedLine { text: joined_points(text[a..words[e - 1].1]), spaced: e < words.len() && words[e].2, last: e == words.len(), base })
+        inside = .None
+        i = e
+    }
+    out
+}
+
+priv fn OutFont.span_width(f: OutFont, text: [u32], a: u64, b: u64, base: u8, size: f64) -> f64 {
+    let w: f64 = 0.0
+    for p in f.lay(text[a..b], base) { w += p.advance }
+    w * size / 1000.0
+}

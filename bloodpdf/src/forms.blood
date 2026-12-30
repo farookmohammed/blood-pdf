@@ -202,10 +202,14 @@ priv fn Doc.widget_font(d: Doc, form: Dict, w: Dict, n: str, s: str, mut c: Canv
 
 /// Draws a widget with the given value. `state` picks a check box's or radio button's state;
 /// empty means its current one.
-pub fn Doc.widget_look(d: Doc, w: Dict, value: [str], state: str) -> Option<Stream> { d.widget_look_with(w, value, state, .None) }
+pub fn Doc.widget_look(d: Doc, w: Dict, value: [str], state: str) -> Option<Stream> {
+    let none: Option<OutFont> = .None
+    d.widget_look_with(w, value, state, mut none)
+}
 
-priv fn Doc.widget_look_with(d: Doc, w: Dict, value: [str], state: str, font: Option<OutFont>) -> Option<Stream> {
+priv fn Doc.widget_look_with(d: Doc, w: Dict, value: [str], state: str, mut font: Option<OutFont>) -> Option<Stream> {
     let form = d.acro()
+    let given = font is .Some(_)
     let r = Rect.from_nums(d.get_nums(w, "Rect"))?
     let flags = d.field_attr(w, "Ff").as_int() ?? 0
     let kind = field_kind(d.field_attr(w, "FT").name_str(), flags)
@@ -311,7 +315,7 @@ priv fn Doc.widget_look_with(d: Doc, w: Dict, value: [str], state: str, font: Op
             }
             c.op([], "/Tx BMC")
             if s != "" {
-                let f = c.pick_font(d, form, w, look.font, s, font)?
+                let f = c.pick_font(d, form, w, look.font, s, mut font)?
                 let align = d.field_attr(w, "Q").as_int() ?? (d.get_int(form, "Q", 0))
                 let n = d.field_attr(w, "MaxLen").as_int() ?? 0
                 c.save()
@@ -353,6 +357,7 @@ priv fn Doc.widget_look_with(d: Doc, w: Dict, value: [str], state: str, font: Op
                     }
                 }
                 c.restore()
+                if given { font = .Some(move f) }
             }
             c.op([], "EMC")
         }
@@ -370,7 +375,7 @@ priv fn Doc.widget_look_with(d: Doc, w: Dict, value: [str], state: str, font: Op
             if shown.len() > 0 {
                 let every: str = ""
                 for x in shown { every.push(x.0) }
-                let f = c.pick_font(d, form, w, look.font, every, font)?
+                let f = c.pick_font(d, form, w, look.font, every, mut font)?
                 let size = if look.size > 0.0 { look.size } else { 12.0 }
                 let step = size * 1.15
                 c.save()
@@ -390,6 +395,7 @@ priv fn Doc.widget_look_with(d: Doc, w: Dict, value: [str], state: str, font: Op
                     y -= step
                 }
                 c.restore()
+                if given { font = .Some(move f) }
             }
             c.op([], "EMC")
         }
@@ -407,8 +413,9 @@ priv fn Doc.widget_look_with(d: Doc, w: Dict, value: [str], state: str, font: Op
     .Some(Stream { dict: m, data: c.out.clone() })
 }
 
-priv fn Canvas.pick_font(mut c: Canvas, d: Doc, form: Dict, w: Dict, n: str, s: str, given: Option<OutFont>) -> Option<OutFont> {
-    if given is .Some(f) { return .Some(f.clone()) }
+/// The given font, which the caller puts back afterwards with what it has learned, or the field's own.
+priv fn Canvas.pick_font(mut c: Canvas, d: Doc, form: Dict, w: Dict, n: str, s: str, mut given: Option<OutFont>) -> Option<OutFont> {
+    if given is .Some(_) { return std.mem.replace(mut given, .None) }
     d.widget_font(form, w, n, s, mut c)
 }
 
@@ -443,16 +450,21 @@ priv fn Doc.option_text(d: Doc, w: Dict, v: str) -> str {
 /// Fills in a field and redraws it. Text takes one value; a check box takes `Yes`/`On`/`true`,
 /// its own state name, or `Off`; a radio group takes a state or export value; choices take
 /// export values or shown texts.
-pub fn Doc.set_field(mut d: Doc, full: str, value: [str]) fails { Error } { d.fill(full, value, .None)? }
+pub fn Doc.set_field(mut d: Doc, full: str, value: [str]) fails { Error } {
+    let none: Option<OutFont> = .None
+    d.fill(full, value, mut none)?
+}
 
 /// Like `set_field`, with an embedded font for text the form's own fonts can't show. Call
 /// `finish_font` afterwards.
 pub fn Doc.set_field_with(mut d: Doc, full: str, value: [str], mut f: OutFont) fails { Error } {
-    for v in value { let _ = f.show(v) }
-    d.fill(full, value, .Some(f.clone()))?
+    let hold: Option<OutFont> = .Some(f.clone())
+    d.fill(full, value, mut hold)?
+    // The copy knows which glyphs the field shows.
+    if move hold is .Some(used) { f = used }
 }
 
-priv fn Doc.fill(mut d: Doc, full: str, value: [str], font: Option<OutFont>) fails { Error } {
+priv fn Doc.fill(mut d: Doc, full: str, value: [str], mut font: Option<OutFont>) fails { Error } {
     let .Some(f) = d.field(full) else { fail .Invalid("no field named $full") }
     match f.kind {
         .Text => {
@@ -460,7 +472,7 @@ priv fn Doc.fill(mut d: Doc, full: str, value: [str], font: Option<OutFont>) fai
             if f.max_len is .Some(n) { if n > 0 && chars_count(s) > n { fail .Invalid("$full takes at most $n characters") } }
             d.set_at(f.id, "V", text(s))
             d.remove_at(f.id, "RV")
-            d.redraw(f, [s], font)
+            d.redraw(f, [s], mut font)
         }
         .Combo | .List => {
             let picked: Vec<str> = []
@@ -488,7 +500,7 @@ priv fn Doc.fill(mut d: Doc, full: str, value: [str], font: Option<OutFont>) fai
                 d.set_at(f.id, "V", .Arr(xs))
             }
             if index.len() > 0 && index.len() == picked.len() { d.set_at(f.id, "I", .Arr(index)) } else { d.remove_at(f.id, "I") }
-            d.redraw(f, picked, font)
+            d.redraw(f, picked, mut font)
         }
         .Checkbox | .Radio => {
             let v: str = if value.len() > 0 { value[0].clone() } else { "Off" }
@@ -532,10 +544,10 @@ priv fn Doc.make_states(mut d: Doc, w: Id, on: str) {
     d.set_at(w, "AP", .Dict(move ap))
 }
 
-priv fn Doc.redraw(mut d: Doc, f: Field, value: [str], font: Option<OutFont>) {
+priv fn Doc.redraw(mut d: Doc, f: Field, value: [str], mut font: Option<OutFont>) {
     for w in f.widgets {
         let s: Option<Stream> = .None
-        if d.dict_at(w) is .Some(m) { s = d.widget_look_with(m, value, "", font) }
+        if d.dict_at(w) is .Some(m) { s = d.widget_look_with(m, value, "", mut font) }
         if move s is .Some(x) {
             let id = d.add(.Stream(x))
             d.set_appearance(w, id)
@@ -546,7 +558,8 @@ priv fn Doc.redraw(mut d: Doc, f: Field, value: [str], font: Option<OutFont>) {
 /// Redraws every field from its value, for forms filled in without appearances.
 pub fn Doc.refresh_form(mut d: Doc) {
     for f in d.fields() {
-        if f.kind is .Text | .Combo | .List { d.redraw(f, f.value, .None) }
+        let none: Option<OutFont> = .None
+        if f.kind is .Text | .Combo | .List { d.redraw(f, f.value, mut none) }
     }
     if d.root() is .Some(root) {
         let a = d.own_dict(root, "AcroForm", "")
@@ -561,7 +574,8 @@ pub fn Doc.reset_form(mut d: Doc) fails { Error } {
             .Text | .Combo | .List => {
                 if f.default.len() > 0 { d.set_field(f.name, f.default)? } else {
                     d.remove_at(f.id, "V")
-                    d.redraw(f, [], .None)
+                    let none: Option<OutFont> = .None
+                    d.redraw(f, [], mut none)
                 }
             }
             .Checkbox | .Radio => {
@@ -742,7 +756,8 @@ pub fn Doc.add_button(mut d: Doc, page: Id, r: Rect, full: str, caption: str, o:
     mk.set("CA", text(caption))
     d.set_at(w, "MK", .Dict(move mk))
     d.register(w, full)?
-    if d.field(full) is .Some(f) { d.redraw(f, [], .None) }
+    let none: Option<OutFont> = .None
+    if d.field(full) is .Some(f) { d.redraw(f, [], mut none) }
     w
 }
 
