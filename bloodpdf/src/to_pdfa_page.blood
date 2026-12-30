@@ -279,7 +279,13 @@ priv fn Kit.fix_content(mut k: Kit, mut d: Doc, data: [u8], h: Holder, how: Pass
         // Layers that are off, in part 1, which has none.
         if o is "BMC" | "BDC" {
             let off = false
-            if k.part == 1 && o == "BDC" && args[0].is_name("OC") { off = !d.layer_visible(found, k.hidden) }
+            if k.part == 1 && o == "BDC" && args[0].is_name("OC") { 
+                off = !d.layer_visible(found, k.hidden)
+                // Nothing says any more which layers are off, so readers mustn't look.
+                o = "BMC"
+                args = [name("Span")]
+                changed = true
+            }
             hide.push(off)
         }
         let hidden = hide.contains(true)
@@ -767,22 +773,22 @@ fn Kit.picture(mut k: Kit, mut d: Doc, page: Id, notes: [u32]) -> bool {
     d.remove_at(page, "Group")
     for a in some {
         let .Some(id) = a.as_ref() else { continue }
-        k.empty_look(mut d, id)
+        k.empty_look(mut d, id, false)
     }
     true
 }
 
 /// An appearance that shows nothing, in the shape the annotation's kind needs.
-priv fn Kit.empty_look(mut k: Kit, mut d: Doc, id: Id) {
+priv fn Kit.empty_look(mut k: Kit, mut d: Doc, id: Id, signs: bool) {
     let a = d.dict_copy(id)
     let form = Dict.typed("XObject")
     form.set("Subtype", name("Form"))
     let r = Rect.from_nums(d.get_nums(a, "Rect")) ?? Rect.new(0.0, 0.0, 0.0, 0.0)
     form.set("BBox", reals([0.0, 0.0, r.width(), r.height()]))
     form.set("Resources", .Dict(Dict.new()))
-    // Readers draw a sign of their own for a note without a look; it must stay findable.
+    // Readers draw a sign of their own for an attachment without a look; it must stay findable.
     let sign: Vec<u8> = []
-    if d.get_name(a, "Subtype") is "Text" | "FileAttachment" {
+    if signs && d.get_name(a, "Subtype") == "FileAttachment" {
         let c = d.get_nums(a, "C")
         sign.push_str(if c.len() == 3 { "${c[0]} ${c[1]} ${c[2]} rg" } else { "1 0.9 0.3 rg" })
         sign.push_str(" 0 0 0 RG\n${r.width() / 20.0} 0 0 ${r.height() / 20.0} 0 0 cm\n1 w 1 5 18 14 re B\n4 15 m 16 15 l 4 12 m 16 12 l 4 9 m 12 9 l S\n5 5 m 7 1 l 9 5 l B\n")
@@ -874,7 +880,7 @@ priv fn Kit.fix_annotation(mut k: Kit, mut d: Doc, id: Id, page: u64) {
         k.fix_action_at(mut d, id, "PA")
     }
     if off {
-        k.empty_look(mut d, id)
+        k.empty_look(mut d, id, false)
         k.note("page $page: hidden annotations were kept, but show nothing")
         return
     }
@@ -906,7 +912,7 @@ priv fn Kit.fix_annotation(mut k: Kit, mut d: Doc, id: Id, page: u64) {
                 if move look is .Some(st) { one.set(s, d.add(.Stream(st)).obj()) }
             }
             if one.len() == 0 {
-                k.empty_look(mut d, id)
+                k.empty_look(mut d, id, true)
                 return
             }
             if now == "" { d.set_at(id, "AS", name("Off")) }
@@ -924,9 +930,17 @@ priv fn Kit.fix_annotation(mut k: Kit, mut d: Doc, id: Id, page: u64) {
                 if a.has("AP") { d.remove_at(id, "AP") }
                 return
             }
+            if kind is "Text" | "FileAttachment" {
+                // Readers show these at a size of their own, whatever the rectangle.
+                let r = Rect.from_nums(d.get_nums(a, "Rect")) ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+                if r.width() < 1.0 || r.height() < 1.0 {
+                    a.set("Rect", Rect.new(r.x0, r.y0, r.x0 + 20.0, r.y0 + 20.0).obj())
+                    d.set_at(id, "Rect", a.take_copy("Rect"))
+                }
+            }
             let look: Option<Stream> = if widget { d.widget_look(a, d.widget_value(a), "") } else { d.default_appearance(a) }
             let .Some(st) = move look else {
-                k.empty_look(mut d, id)
+                k.empty_look(mut d, id, true)
                 return
             }
             next = d.add(.Stream(st)).obj()

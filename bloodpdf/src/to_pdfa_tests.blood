@@ -1,0 +1,256 @@
+/// Tests of the conversion to PDF/A.
+namespace bloodpdf
+
+/// Converts every corpus file of one level that breaks rules. Lists the ones that still do.
+priv fn left_over(level: str) -> Vec<str> {
+    let all = unpack_data(PDFA_DATA)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let tried: u64 = 0
+    for line in PDFA_FILES.split("\n") {
+        let w = line.split(" ")
+        let len = std.text.parse_u64(w[2]) ?? 0
+        let from = at
+        at += len
+        if w[0] != level || w.len() < 4 { continue }
+        tried += 1
+        let r = try converted(all[from..at], PdfaLevel.from_name(level) ?? .A2b)
+        match move r {
+            .Ok(c) => {
+                let rules = c.report.rules()
+                // The claim comes only with a clean report, and says the same as a fresh check.
+                let again = check_pdfa(c.data, .None) catch { e => {
+                    out.push("${w[1]}: $e")
+                    continue
+                } }
+                if again.claimed.is_some() != (rules.len() == 0) { out.push("${w[1]}: wrong claim") }
+                if rules.len() == 0 && !again.conforms() { out.push("${w[1]}: ${again.rules()} on a fresh check") }
+                for x in rules { out.push("${w[1]}: $x") }
+            }
+            .Err(e) => out.push("${w[1]}: $e")
+        }
+    }
+    if tried == 0 { out.push("no files") }
+    out
+}
+
+priv fn converted(data: [u8], level: PdfaLevel) -> PdfaConversion fails { Error } {
+    let d = open(data)?
+    d.to_pdfa(PdfaOptions { level })?
+}
+
+/// A file of these objects, which the reader's repair puts together. Object 1 is the catalog.
+priv fn rough(objects: str) -> Vec<u8> { std.bytes.of_str("%PDF-1.7\n$objects\ntrailer <</Root 1 0 R>>\n%%EOF\n") }
+
+/// One page, 100 by 100, with this content and these resources; more objects may follow from 5 on.
+priv fn one_page(content: str, resources: str, page: str, more: str) -> Vec<u8> {
+    rough("1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<<$resources>>$page>> endobj\n4 0 obj <</Length ${content.len()}>> stream\n$content\nendstream endobj\n$more")
+}
+
+priv fn stream_obj(n: u64, dict: str, data: str) -> str { "$n 0 obj <<$dict/Length ${data.len()}>> stream\n$data\nendstream endobj\n" }
+
+/// The colour at a point of the first page, drawn with a dot for each unit; y counts from below.
+priv fn dot(data: [u8], x: u64, y: u64) -> (u8, u8, u8) fails { Error } {
+    let d = open(data)?
+    let r = d.render(d.page(0)?, RenderOptions { dpi: 72.0 })?
+    let i = ((r.h - 1 - y) * r.w + x) * 3
+    (r.data[i], r.data[i + 1], r.data[i + 2])
+}
+
+priv fn close(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    fabs(a.0.to_f64() - b.0.to_f64()) < 12.0 && fabs(a.1.to_f64() - b.1.to_f64()) < 12.0 && fabs(a.2.to_f64() - b.2.to_f64()) < 12.0
+}
+
+priv fn mentions(c: PdfaConversion, s: str) -> bool {
+    for x in c.changes { if x.contains(s) { return true } }
+    false
+}
+
+// Tags aren't made up, and a string or nesting that is too long can only be shortened in some places.
+test "to pdf/a-1a: every broken file is mended" { assert left_over("1a") == ["6-8-3-3-t01-fail-a: 6.8.3.3-1"] }
+test "to pdf/a-1b: every broken file is mended" { assert left_over("1b") == ["6-1-12-t08-fail-a: 6.1.12-8", "6-1-12-t03-fail-d: 6.1.12-3"] }
+test "to pdf/a-2a: every broken file is mended" { assert left_over("2a") == ["6-7-3-3-t01-fail-a: 6.7.3.3-1"] }
+test "to pdf/a-2b: every broken file is mended" { assert left_over("2b") == [] }
+test "to pdf/a-2u: every broken file is mended" { assert left_over("2u") == [] }
+test "to pdf/a-3b: every broken file is mended" { assert left_over("3b") == [] }
+test "to pdf/a-4: every broken file is mended" { assert left_over("4") == [] }
+test "to pdf/a-4e: every broken file is mended" { assert left_over("4e") == [] }
+test "to pdf/a-4f: every broken file is mended" { assert left_over("4f") == [] }
+
+test "to pdf/a: ordinary files look and read the same" {
+    for f in [FX_PDF_RL, FX_PDF_OBJSTM, FX_PDF_LINEAR] {
+        let data = unpack_data(f)
+        let old = open(data)?
+        for l in [PdfaLevel.A1b, .A2u, .A4] {
+            let c = converted(data, l)?
+            assert c.report.problems.len() == 0 && c.report.claimed == .Some(l)
+            let now = open(c.data)?
+            assert now.page_count() == old.page_count()
+            assert now.text(TextOptions {}) == old.text(TextOptions {})
+            let a = old.render(old.page(0)?, RenderOptions { dpi: 50.0 })?
+            let b = now.render(now.page(0)?, RenderOptions { dpi: 50.0 })?
+            let far: u64 = 0
+            for i in 0..a.data.len() { if fabs(a.data[i].to_f64() - b.data[i].to_f64()) > 40.0 { far += 1 } }
+            assert a.w == b.w && far * 500 < a.data.len()
+        }
+    }
+}
+
+test "to pdf/a: encryption goes" {
+    let d = open_with(unpack_data(FX_PDF_AES_256), "usr")?
+    let c = d.to_pdfa(PdfaOptions {})?
+    assert c.report.conforms() && mentions(c, "encryption")
+    assert open(c.data)?.crypt.is_none()
+}
+
+test "to pdf/a: fonts that aren't embedded get a substitute with the same widths" {
+    let data = one_page("BT /F 20 Tf 10 50 Td (Hi there) Tj ET", "/Font<</F 5 0 R>>", "", "5 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica>> endobj\n")
+    let c = converted(data, .A2u)?
+    assert c.report.conforms() && mentions(c, "Helvetica wasn't embedded")
+    let d = open(c.data)?
+    assert d.text(TextOptions {}).contains("Hi there")
+    let m = d.page_resources(d.page(0)?).dict_or_empty(d, "Font").dict_or_empty(d, "F")
+    assert d.get_dict(m, "FontDescriptor").is_some() && near(d.get_nums(m, "Widths")[0], 278.0)
+}
+
+test "to pdf/a: text without a font that has it stays unconverted, unless a fallback has it" {
+    // U+0416 isn't in the standard fonts.
+    let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <0041> endbfchar 1 beginbfchar <0002> <0416> endbfchar"
+    let more = "5 0 obj <</Type/Font/Subtype/Type0/BaseFont/Lost/Encoding/Identity-H/DescendantFonts[6 0 R]/ToUnicode 7 0 R>> endobj\n6 0 obj <</Type/Font/Subtype/CIDFontType2/BaseFont/Lost/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 600>> endobj\n${stream_obj(7, "", map)}"
+    let c = converted(one_page("BT /F 20 Tf 10 50 Td <00010002> Tj ET", "/Font<</F 5 0 R>>", "", more), .A2b)?
+    assert !c.report.conforms() && c.report.claimed.is_none() && mentions(c, "Ж")
+    assert check_pdfa(c.data, .None)?.claimed.is_none()
+    // With text that the standard fonts have, no fallback is needed.
+    let good = converted(one_page("BT /F 20 Tf 10 50 Td <0001> Tj ET", "/Font<</F 5 0 R>>", "", more), .A2b)?
+    assert good.report.conforms()
+    assert open(good.data)?.text(TextOptions {}).contains("A")
+}
+
+test "to pdf/a: a font whose codes mean nothing without it isn't guessed at" {
+    let more = "5 0 obj <</Type/Font/Subtype/Type0/BaseFont/Odd/Encoding/Identity-H/DescendantFonts[6 0 R]>> endobj\n6 0 obj <</Type/Font/Subtype/CIDFontType2/BaseFont/Odd/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 600>> endobj\n"
+    let c = converted(one_page("BT /F 20 Tf 10 50 Td <00240025> Tj ET", "/Font<</F 5 0 R>>", "", more), .A2b)?
+    assert !c.report.conforms() && mentions(c, "only that font itself")
+    // Microsoft's fonts number their glyphs in one known way.
+    let arial: str = ""
+    for p in more.split("Odd") { arial.push(if arial == "" { p.clone() } else { "Arial$p" }) }
+    let known = converted(one_page("BT /F 20 Tf 10 50 Td <00240025> Tj ET", "/Font<</F 5 0 R>>", "", arial), .A2u)?
+    assert known.report.conforms() && open(known.data)?.text(TextOptions {}).contains("AB")
+}
+
+test "to pdf/a-1: a transparent page becomes a picture with its text behind it" {
+    let res = "/Font<</F 5 0 R>>/ExtGState<</G <</ca 0.5>>>>"
+    let data = one_page("/G gs 1 0 0 rg 0 0 100 100 re f BT /F 20 Tf 10 50 Td (See me) Tj ET", res, "", "5 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica>> endobj\n")
+    let c = converted(data, .A1b)?
+    assert c.report.conforms() && mentions(c, "picture")
+    assert close(dot(c.data, 90, 10)?, (255, 128, 128))
+    assert open(c.data)?.text(TextOptions {}).contains("See me")
+    // Part 2 has transparency.
+    let two = converted(data, .A2b)?
+    assert two.report.conforms() && !mentions(two, "picture") && close(dot(two.data, 90, 10)?, (255, 128, 128))
+    let d = open(data)?
+    let kept = d.to_pdfa(PdfaOptions { level: .A1b, rasterize: false })?
+    assert !kept.report.conforms()
+}
+
+test "to pdf/a: transfer functions keep their effect" {
+    let data = one_page("/G gs 1 0 0 rg 0 0 100 100 re f", "/ExtGState<</G <</TR <</FunctionType 2/Domain[0 1]/C0[1]/C1[0]/N 1>>>>>>", "", "")
+    let c = converted(data, .A2b)?
+    assert c.report.conforms() && close(dot(c.data, 50, 50)?, (0, 255, 255))
+}
+
+test "to pdf/a-1: layers that are off stay hidden without layers" {
+    let more = "5 0 obj <</Type/OCG/Name(on)>> endobj\n6 0 obj <</Type/OCG/Name(off)>> endobj\n7 0 obj <</Type/OCMD/VE[/Not 6 0 R]>> endobj\n"
+    let page = one_page("/OC /B BDC 1 0 0 rg 0 0 50 100 re f EMC /OC /C BDC 0 0 1 rg 50 0 50 100 re f EMC", "/Properties<</A 5 0 R/B 6 0 R/C 7 0 R>>", "", more)
+    let whole: str = ""
+    for p in std.text.from_utf8_lossy(page).split("/Type/Catalog") {
+        whole.push(if whole == "" { p.clone() } else { "/Type/Catalog/OCProperties<</OCGs[5 0 R 6 0 R]/D<</OFF[6 0 R]>>>>$p" })
+    }
+    let d = open(std.bytes.of_str(whole))?
+    let c = d.to_pdfa(PdfaOptions { level: .A1b })?
+    assert c.report.conforms() && close(dot(c.data, 25, 50)?, (255, 255, 255)) && close(dot(c.data, 75, 50)?, (0, 0, 255))
+}
+
+test "to pdf/a: device colours get a meaning" {
+    let c = converted(one_page("0 1 0 0 k 0 0 50 100 re f 1 0 0 rg 50 0 50 100 re f", "", "", ""), .A2b)?
+    assert c.report.conforms() && mentions(c, "output intent for CMYK")
+    let mine = open(one_page("0 0 1 rg 0 0 50 100 re f", "", "", ""))?
+    let r = mine.to_pdfa(PdfaOptions { profile: srgb_profile() })?
+    assert r.report.conforms()
+    let bad = open(one_page("", "", "", ""))?
+    let e = try bad.to_pdfa(PdfaOptions { profile: [1, 2, 3] })
+    assert !(e is .Ok(_))
+}
+
+test "to pdf/a: the made profiles say what the colours look like" {
+    assert parse_icc(srgb_profile(), 3).is_some() && plain_profile(srgb_profile(), 3).is_some()
+    assert (icc_header(gray_profile()) ?? ("", "", 0u8)).1 == "GRAY" && (icc_header(cmyk_profile()) ?? ("", "", 0u8)).0 == "prtr"
+}
+
+test "to pdf/a: attached files stay where the level allows them" {
+    let d = open(one_page("", "", "", ""))?
+    let _ = d.attach("notes.txt", std.bytes.of_str("keep me"), "", "")
+    let data = d.save(SaveOptions {})?
+    let three = converted(data, .A3b)?
+    let now = open(three.data)?
+    assert three.report.conforms() && now.attachments().len() == 1
+    assert now.attachment_data(now.attachments()[0])? == std.bytes.of_str("keep me")
+    let f = converted(data, .A4f)?
+    assert f.report.conforms() && open(f.data)?.attachments().len() == 1
+    let two = converted(data, .A2b)?
+    assert two.report.conforms() && mentions(two, "notes.txt") && open(two.data)?.attachments().len() == 0
+    // A PDF/A file may be attached to a PDF/A-2 file.
+    let e = open(one_page("", "", "", ""))?
+    let _ = e.attach("a.pdf", two.data, "application/pdf", "")
+    let in_two = converted(e.save(SaveOptions {})?, .A2b)?
+    assert in_two.report.conforms() && open(in_two.data)?.attachments().len() == 1
+}
+
+test "to pdf/a: scripts and signatures go, links and notes stay" {
+    let annots = "/AA<</O<</S/JavaScript/JS(x)>>>>/Annots[<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/A<</S/URI/URI(http://example.com)/Next<</S/JavaScript/JS(y)>>>>>><</Type/Annot/Subtype/Text/Rect[50 50 50 50]/Contents(note)>>]"
+    let c = converted(one_page("", "", annots, ""), .A2b)?
+    assert c.report.conforms() && mentions(c, "scripts")
+    let d = open(c.data)?
+    let list = d.annotations(d.page(0)?)
+    assert list.len() == 2
+    let s = open(unpack_data(FX_SIGNED_RSA))?
+    let r = s.to_pdfa(PdfaOptions {})?
+    assert r.report.conforms() && mentions(r, "signatures")
+    assert open(r.data)?.signatures().len() == 0
+}
+
+test "to pdf/a: metadata and the information dictionary agree" {
+    let d = open(one_page("", "", "", ""))?
+    d.set_info("Title", " Tab\there ")
+    d.set_info("Author", "Zoë & <Co>")
+    let c = d.to_pdfa(PdfaOptions { level: .A1b })?
+    assert c.report.conforms()
+    let n = open(c.data)?
+    assert n.info("Title") == "Tab here" && n.info("Author") == "Zoë & <Co>"
+    let p = read_xmp(n.xmp())?
+    assert p.prop(NS_PDFAID, "part").is_some() && p.prop(NS_DC, "creator").is_some()
+}
+
+test "to pdf/a: odd page trees, sizes and a document without pages" {
+    let c = converted(rough("1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Kids[3 0 R 3 0 R 9 0 R]/Count 77/MediaBox[0 0 20000 100]>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/Contents 4 0 R>> endobj\n${stream_obj(4, "", "1 0 0 rg 0 0 10000 100 re f")}"), .A2b)?
+    let d = open(c.data)?
+    let (w, h) = d.page_size(d.page(0)?)
+    assert c.report.conforms() && d.page_count() == 1 && fabs(w - 20000.0) < 1.0 && fabs(h - 100.0) < 0.1
+    let none = open(rough("1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[]/Count 0>> endobj\n"))?
+    let r = try none.to_pdfa(PdfaOptions {})
+    assert !(r is .Ok(_))
+}
+
+test "cff: written glyphs come back" {
+    let p = Path.new()
+    p.move_to(0.0, 0.0)
+    p.line_to(500.0, 0.0)
+    p.curve_to(500.0, 300.0, 300.0, 700.0, 0.0, 700.0)
+    p.close()
+    for cid in [false, true] {
+        let c = Cff.parse(write_cff("Made", [NewGlyph { name: ".notdef", cid: 0, width: 0.0, path: Path.new() }, NewGlyph { name: "odd.name", cid: 7, width: 612.0, path: p.clone() }], cid))?
+        let g = if cid { c.glyph_for_cid(7) } else { c.glyph_named("odd.name") ?? 0 }
+        let (q, w) = c.outline(g)
+        let .Some(b) = q.bounds() else { fail Error.Invalid("no outline") }
+        assert g == 1 && near(w ?? 0.0, 612.0) && near(b.x1, 500.0) && near(b.y1, 700.0)
+    }
+}

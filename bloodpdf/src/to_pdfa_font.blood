@@ -283,6 +283,20 @@ priv fn Doc.rebuild_font(mut d: Doc, id: Id, f: Font, codes: [(u32, u64)], names
         chars.push(c)
     }
     if missing != "" { return missing }
+    // A program that draws nothing at all is damaged; other readers take a substitute too.
+    let blank = !f.substitute
+    for i in 0..rows.len() { if !(paths[i].bounds() is .None) { blank = false } }
+    if blank {
+        for i in 0..rows.len() {
+            if rows[i].2 == "" || is_blank(rows[i].2) { continue }
+            for s in spares {
+                if spare_outline(s, rows[i].2, chars[i].width, names) is .Some(q) {
+                    paths[i] = q.clone()
+                    break
+                }
+            }
+        }
+    }
     let base = old.dict_or_empty(d, "FontDescriptor")
     let fname = "${subset_tag(seed)}${if f.name == "" { "Unnamed" } else { ascii_name(f.name) }}"
     let m = Dict.typed("Font")
@@ -529,12 +543,10 @@ fn Kit.fix_fonts(mut k: Kit, mut d: Doc, v: Pdfa, w: PdfaWalk) -> bool {
             continue
         }
         let spares: Vec<Program> = []
-        if f.substitute {
-            for s in k.spares { spares.push(s.clone()) }
-            for n in [guess_core(f), "Symbol", "ZapfDingbats"] {
-                let c = try Cff.parse(core_font_program(n))
-                if move c is .Ok(x) { spares.push(.Cff(x)) }
-            }
+        for s in k.spares { spares.push(s.clone()) }
+        for n in [guess_core(f), "Symbol", "ZapfDingbats"] {
+            let c = try Cff.parse(core_font_program(n))
+            if move c is .Ok(x) { spares.push(.Cff(x)) }
         }
         let lost = d.rebuild_font(id, f, codes, w.names, spares, k.part)
         if lost != "" {
