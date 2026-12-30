@@ -1031,6 +1031,22 @@ fn ean8(d: [u8]) -> Barcode {
 
 // Drawing.
 
+/// A picture of a barcode, black on white with the space it needs around it. Each cell is `cell`
+/// pixels wide; bars in a line are `tall` pixels high.
+pub fn Barcode.picture(b: Barcode, cell: u64, tall: u64) -> Raster {
+    let c = std.num.max(cell, 1)
+    let line = b.h == 1
+    let high = if line { std.num.max(tall, 1) } else { c }
+    let side = if line { 10 * c } else { 4 * c }
+    let w = b.w * c + side * 2
+    let h = b.h * high + side * 2
+    let out = Raster { w, h, n: 1, data: Vec.filled(w * h, 255), alpha: [] }
+    for y in 0..b.h * high { for x in 0..b.w * c {
+        if b.cells[y / high * b.w + x / c] == 1 { out.data[(y + side) * w + x + side] = 0 }
+    } }
+    out
+}
+
 /// Draws a barcode in the color to fill with, in a rectangle whose `y` goes up. Leave four cells of
 /// space around it, ten beside bars in a line.
 pub fn Canvas.barcode(mut c: Canvas, b: Barcode, x: f64, y: f64, w: f64, h: f64) {

@@ -1,0 +1,123 @@
+/// Documents with scripts and XFA forms, and barcodes.
+namespace bloodpdf_cli
+
+priv fn session(mut d: bloodpdf.Doc, path: str, move answers: Vec<str>) -> bloodpdf.Session needs { std.sys.Clock } {
+    let now = (std.sys.Clock.wall().ns / 1_000_000).to_f64()
+    bloodpdf.Session.new(std.mem.replace(mut d, bloodpdf.Doc.new()), bloodpdf.SessionOptions { path: path.clone(), now, answers })
+}
+
+/// Lists what the scripts asked for.
+priv fn tell(mut s: bloodpdf.Session) needs { std.sys.Stdio } fails { std.sys.IoError } { for e in s.events() { say(e.show())? } }
+
+priv fn run_script(mut d: bloodpdf.Doc, a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, bloodpdf.Error } {
+    let answers: Vec<str> = []
+    for i in 3..a.len() { if a[i].starts_with("answer=") { answers.push(a[i][7..].clone()) } }
+    let s = session(mut d, a[1], answers)
+    s.open()
+    let page: u64 = 0
+    if s.page_count() > 0 { s.show_page(0) }
+    tell(mut s)?
+    for i in 3..a.len() {
+        let x = a[i]
+        let eq = x.find("=") catch { _ => x.len() }
+        let what = x[0..eq].clone()
+        let rest: str = if eq < x.len() { x[eq + 1..].clone() } else { "" }
+        match what {
+            "answer" => {}
+            "flatten" => s.flatten()
+            "press" => s.press(rest, 0)?
+            "wait" => s.wait((std.num.parse_u64(rest) ?? 0).to_f64())
+            "show" => {
+                let p = std.num.parse_u64(rest) ?? 0
+                if p > 0 && p <= s.page_count() {
+                    s.hide_page(page)
+                    page = p - 1
+                    s.show_page(page)
+                }
+            }
+            "run" => {
+                let r = s.run(rest)
+                match r {
+                    .Ok(v) => say("= $v")?
+                    .Err(e) => say("Error: $e")?
+                }
+            }
+            _ => s.fill(what, [rest])?
+        }
+        tell(mut s)?
+    }
+    if page < s.page_count() { s.hide_page(page) }
+    s.blur()
+    s.tell("WC")
+    tell(mut s)?
+    if a[2] != "-" { write(a[2], s.into_doc(), false)? }
+}
+
+/// The commands for forms, for a document with an XFA form; false if the plain way will do.
+priv fn use_xfa(mut d: bloodpdf.Doc, a: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, bloodpdf.Error } {
+    let s = session(mut d, a[1], [])
+    if a[0] != "fill" && !s.is_dynamic() {
+        d = s.into_doc()
+        return false
+    }
+    s.open()
+    if a[0] == "fill" && a.len() >= 4 {
+        for i in 3..a.len() {
+            let eq = a[i].find("=") catch { _ => fail bloodpdf.Error.Invalid("${a[i]} is not NAME=VALUE") }
+            s.fill(a[i][0..eq], [a[i][eq + 1..].clone()])?
+        }
+        s.blur()
+        for e in s.events() { if e is .Alert { .. } { say(e.show())? } }
+        write(a[2], s.into_doc(), false)?
+        return true
+    }
+    if s.is_dynamic() && a[0] == "fields" {
+        for f in s.fields() {
+            // A picture is long and no use on a screen.
+            let v = s.value(f) ?? ""
+            say("$f\t${if v.len() > 1000 { "(${v.len()} characters)" } else { v }}")?
+        }
+        return true
+    }
+    if s.is_dynamic() && a[0] == "flatten" && a.len() == 3 {
+        s.flatten()
+        write(a[2], s.into_doc(), false)?
+        return true
+    }
+    false
+}
+
+priv fn barcode_kind(s: str) -> Option<bloodpdf.BarcodeKind> {
+    .Some(match std.text.lower(s) {
+        "qr" => .Qr
+        "pdf417" => .Pdf417
+        "datamatrix" => .DataMatrix
+        "code128" => .Code128
+        "code39" => .Code39
+        "ean13" => .Ean13
+        "ean8" => .Ean8
+        "upca" => .UpcA
+        "codabar" => .Codabar
+        _ => return .None
+    })
+}
+
+priv fn write_barcode(a: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, bloodpdf.Error } {
+    let .Some(kind) = barcode_kind(a[2]) else { fail bloodpdf.Error.Unsupported("barcodes of kind ${a[2]}") }
+    let b = bloodpdf.make_barcode(kind, a[3], bloodpdf.BarcodeOptions { level: if a.len() > 4 { std.num.parse_i64(a[4]) ?? -1 } else { -1 } })?
+    if !a[1].ends_with(".pdf") {
+        std.sys.Fs.write(a[1], bloodpdf.encode_png(b.picture(4, 120), 0.0))?
+        return
+    }
+    let cell = 2.0
+    let line = b.h == 1
+    let side = if line { 10.0 * cell } else { 4.0 * cell }
+    let w = b.w.to_f64() * cell
+    let h = if line { 60.0 } else { b.h.to_f64() * cell }
+    let d = bloodpdf.Doc.new()
+    let page = d.add_page(w + side * 2.0, h + side * 2.0)
+    let c = bloodpdf.Canvas.new()
+    c.barcode(b, side, side, w, h)
+    d.draw(page, c, false)
+    write(a[1], d, false)?
+}

@@ -405,6 +405,7 @@ pub fn Dom.form_markup(d: Dom, n: u32) -> Markup {
 
 fn Dom.element_markup(d: Dom, n: u32, depth: u64) -> Markup {
     let x = d.nodes[n.to_u64()]
+    if x.tag == "#text" { return Markup.of_text(x.text) }
     let m = Markup { name: x.tag.clone(), attrs: [], kids: [], text: "" }
     if depth > 200 { return m }
     let names: Vec<str> = []
@@ -419,6 +420,34 @@ fn Dom.element_markup(d: Dom, n: u32, depth: u64) -> Markup {
     m
 }
 
+/// Fills in what was saved with the form because it is bound to no data. The form must be merged.
+pub fn Dom.restore(mut d: Dom) {
+    let saved = d.head.clone()
+    for m in saved.kids { if m.name != "" && local_name(m.name) == "form" { d.restore_part(d.form, m, 0) } }
+}
+
+/// Matches elements to what was saved for them, by kind, name and turn.
+fn Dom.restore_part(mut d: Dom, n: u32, m: Markup, depth: u64) {
+    if depth > 200 { return }
+    let used: Set<u32> = Set.new()
+    for k in m.kids {
+        if k.name == "" { continue }
+        let tag = local_name(k.name)
+        if !(tag is "subform" | "subformSet" | "area" | "exclGroup" | "field") { continue }
+        let found = NIL
+        for c in d.kids(n) { if found == NIL && d.nodes[c.to_u64()].tag == tag && d.name(c) == (k.attr("name") ?? "") && !used.contains(c) { found = c } }
+        if found == NIL { continue }
+        let _ = used.insert(found)
+        if tag == "field" {
+            if d.nodes[found.to_u64()].data != NIL { continue }
+            for v in k.kids { if v.name != "" && local_name(v.name) == "value" { for x in v.kids { if x.name != "" && !(local_name(x.name) is "image" | "exData") {
+                let text = x.all_text()
+                if text != d.raw(found) { d.put(found, text) }
+            } } } }
+        } else { d.restore_part(found, k, depth + 1) }
+    }
+}
+
 /// The whole form with its data, as an XDP file.
 pub fn Dom.xdp_text(d: Dom) -> str {
     let m = Markup { name: d.head.name.clone(), attrs: d.head.attrs.clone(), kids: [], text: "" }
@@ -429,6 +458,7 @@ pub fn Dom.xdp_text(d: Dom) -> str {
         match local_name(k.name) {
             "datasets" => {
                 if !data { m.kids.push(d.datasets_markup()) }
+    if !form { m.kids.push(d.form_markup(d.form)) }
                 data = true
             }
             "form" => {
@@ -439,6 +469,7 @@ pub fn Dom.xdp_text(d: Dom) -> str {
         }
     }
     if !data { m.kids.push(d.datasets_markup()) }
+    if !form { m.kids.push(d.form_markup(d.form)) }
     let out: str = ""
     write_markup(mut out, m)
     out

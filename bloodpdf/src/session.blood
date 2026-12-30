@@ -6,7 +6,11 @@
 /// passes with `wait`.
 namespace bloodpdf
 
-pub struct Session { pub js: js.Js }
+pub struct Session {
+    pub js: js.Js
+    /// The XFA form's data once it was open, to tell whether it has to be saved.
+    priv before: str
+}
 
 pub struct SessionOptions {
     /// The file's path, for scripts that ask.
@@ -38,7 +42,7 @@ pub fn Session.new(move d: Doc, o: SessionOptions) -> Session {
         j.add_xfa(x)
         j.host.x.faces.learn(j.host.doc)
     } }
-    Session { js: move j }
+    Session { js: move j, before: "" }
 }
 
 /// The XFA form of the document as one XDP file; none when it has only a plain form, or none.
@@ -76,7 +80,72 @@ pub fn Session.open(mut s: Session) {
         // It may be a plain destination instead of an action.
         if s.js.host.doc.resolve(o) is .Dict(_) { s.act(o, .DocOpen) }
     } }
+    s.before = s.xfa_state()
 }
+
+/// The data and the state of the XFA form, as markup; empty without such a form.
+fn Session.xfa_state(s: Session) -> str {
+    let out: str = ""
+    if !s.js.host.x.on || s.js.host.x.stage < 2 { return out }
+    xfa.write_markup(mut out, s.js.host.x.dom.datasets_markup())
+    xfa.write_markup(mut out, s.js.host.x.dom.form_markup(s.js.host.x.dom.form))
+    out
+}
+
+/// Puts what was filled in into the document's XFA packets. A form nobody changed keeps its own.
+fn Session.save_xfa(mut s: Session) {
+    if s.before == "" { return }
+    let now = s.xfa_state()
+    if now == s.before { return }
+    s.before = now
+    let whole = s.js.host.x.dom.xdp_text()
+    let data: str = ""
+    let form: str = ""
+    xfa.write_markup(mut data, s.js.host.x.dom.datasets_markup())
+    xfa.write_markup(mut form, s.js.host.x.dom.form_markup(s.js.host.x.dom.form))
+    s.js.host.doc.put_xfa(whole, data, form)
+}
+
+/// Replaces the XFA form's data and state. A form kept in one stream becomes `whole`.
+fn Doc.put_xfa(mut d: Doc, whole: str, data: str, form: str) {
+    let root = d.root() ?? return
+    let l: Vec<Obj> = []
+    let one = false
+    match d.get(d.acro(), "XFA") {
+        .Arr(v) => for x in v { l.push(x.clone()) }
+        .Stream(_) => one = true
+        _ => return
+    }
+    let at = d.own_dict(root, "AcroForm", "")
+    if one {
+        let id = d.add(packet(whole))
+        d.set_at(at, "XFA", .Ref(id.num, id.gen))
+        return
+    }
+    for p in [("datasets", data.clone()), ("form", form.clone())] {
+        let id = d.add(packet(p.1))
+        let found = false
+        let i: u64 = 0
+        while i + 1 < l.len() {
+            if !found && d.name_of_packet(l[i]) == p.0 {
+                l[i + 1] = .Ref(id.num, id.gen)
+                found = true
+            }
+            i += 2
+        }
+        if !found {
+            // Before the closing tag of the whole, which is the last packet.
+            let to = if l.len() >= 2 { l.len() - 2 } else { l.len() }
+            l.insert(to, .Ref(id.num, id.gen)) ?? {}
+            l.insert(to, .Str(std.bytes.of_str(p.0))) ?? {}
+        }
+    }
+    d.set_at(at, "XFA", .Arr(l))
+}
+
+fn Doc.name_of_packet(d: Doc, o: Obj) -> str { if d.resolve(o) is .Str(b) { decode_text(b) } else { "" } }
+
+fn packet(text: str) -> Obj { .Stream(Stream { dict: Dict.new(), data: std.bytes.of_str(text) }) }
 
 fn Session.act(mut s: Session, o: Obj, why: js.Cause) {
     if o is .Null { return }
@@ -163,7 +232,10 @@ pub fn Session.close(move s: Session) -> Doc {
 }
 
 /// The document as it is now.
-pub fn Session.into_doc(move s: Session) -> Doc { std.mem.replace(mut s.js.host.doc, Doc.new()) }
+pub fn Session.into_doc(move s: Session) -> Doc {
+    s.save_xfa()
+    std.mem.replace(mut s.js.host.doc, Doc.new())
+}
 
 /// Runs a script and answers its value as text, or the text of its error.
 pub fn Session.run(mut s: Session, code: str) -> std.Result<str, str> {
@@ -388,8 +460,13 @@ pub fn Session.is_dynamic(s: Session) -> bool { s.js.dynamic() }
 /// in place of the page or pages the file came with.
 pub fn Session.flatten(mut s: Session) {
     s.blur()
+    s.before = ""
     if s.is_dynamic() { s.draw_pages() } else { s.js.host.doc.flatten_form() }
-    s.js.host.form = []
+    // What scripts still run find no fields.
+    s.js.load_form()
+    s.js.host.hover = .None
+    s.js.host.order = []
+    s.js.host.x.on = false
 }
 
 fn Session.draw_pages(mut s: Session) {

@@ -32,6 +32,14 @@ and keypass=SECRET if that is locked; integrity=ignore opens files whose integri
   importdata IN FDF OUT        fill in fields from FDF or XFDF
   exportdata IN OUT.fdf|.xfdf  form values
   flatten IN OUT               turn fields and annotations into page content
+  script IN OUT [STEP...]      open the document with its JavaScript running, take the steps, close and
+                               save it (OUT may be -), and list what the scripts asked for. Steps:
+                               NAME=VALUE fills a field, press=NAME clicks one, run=CODE runs JavaScript,
+                               show=PAGE turns to a page, wait=MS lets time pass, answer=TEXT answers
+                               the next question, flatten draws the form as plain pages
+  xfa IN OUT.xdp               the XFA form and its data as an XML file
+  barcode OUT KIND TEXT [LEVEL]   a barcode as .png or .pdf; KIND is qr, pdf417, datamatrix, code128,
+                               code39, ean13, ean8, upca or codabar
   outline IN                   bookmarks
   annots IN                    annotations and links
   labels IN                    page labels
@@ -120,6 +128,10 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, st
         write(a[1], images_to_pdf(files, 96.0, how)?, false)?
         return
     }
+    if cmd == "barcode" && n >= 4 {
+        write_barcode(a)?
+        return
+    }
     if cmd == "formdemo" {
         write(a[1], form_demo()?, false)?
         return
@@ -144,6 +156,18 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, st
     if cmd == "topdfa" && n >= 3 {
         to_pdfa(mut d, a)?
         return
+    }
+    if cmd == "script" && n >= 3 {
+        run_script(mut d, a)?
+        return
+    }
+    if cmd == "xfa" && n == 3 {
+        let .Some(b) = d.xfa_packets() else { fail bloodpdf.Error.Invalid("the document has no XFA form") }
+        std.sys.Fs.write(a[2], b)?
+        return
+    }
+    if cmd is "fields" | "fill" | "flatten" && d.xfa_packets() is .Some(_) {
+        if use_xfa(mut d, a)? { return }
     }
     if cmd == "print" {
         print_to(d, a)?

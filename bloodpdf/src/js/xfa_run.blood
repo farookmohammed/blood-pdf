@@ -19,6 +19,7 @@ pub fn Js.open_xfa(mut j: Js) fails { Stop } {
     if !j.host.x.on { return }
     j.host.x.stage = 1
     j.host.x.dom.merge()
+    j.host.x.dom.restore()
     let f = j.host.x.dom.form
     j.host.x.locked += 1
     let r = try j.xfa_first(f)
