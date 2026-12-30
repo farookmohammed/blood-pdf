@@ -1,0 +1,566 @@
+/// Deciding whether a certificate can be trusted (RFC 5280): a chain up to a root the caller
+/// trusts, with dates, permitted uses, name and policy limits, and revocation.
+///
+/// Nothing is fetched. The caller passes roots, and optionally CRLs and OCSP responses; the
+/// `*_urls` functions and `ocsp_request` say where to get them and what to ask.
+namespace bloodpdf
+
+/// What a certificate is to be used for.
+@derive(Copy, Eq, Show)
+pub enum Purpose { Sign, Encrypt, Timestamp, Any }
+
+pub struct TrustOptions {
+    /// Certificates that are trusted by themselves; everything else has to lead to one of them.
+    pub roots: Vec<Certificate>
+    /// The current time. This library has no clock.
+    pub now: Date
+    /// Certificates that may fill gaps between a signer and a root.
+    pub others: Vec<Certificate> = []
+    /// Revocation lists and OCSP responses, in DER form.
+    pub crls: Vec<Vec<u8>> = []
+    pub ocsps: Vec<Vec<u8>> = []
+    /// Refuse certificates when nothing current says whether they were revoked. Otherwise
+    /// that is only reported.
+    pub need_revocation: bool = false
+    /// Accept MD5, SHA-1 and RSA keys under 2048 bits.
+    pub allow_weak: bool = false
+    /// Extended key usages (object identifiers) to accept for signing, besides the usual ones.
+    pub usages: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub enum Revocation {
+    /// Nothing current was found about it.
+    Unknown
+    Good
+    Revoked { time: str, reason: str }
+}
+
+pub struct TrustReport {
+    /// No problem was found.
+    pub trusted: bool
+    /// What is wrong, in words.
+    pub problems: Vec<str>
+    /// The certificate itself, then its issuers as far as they were found.
+    pub chain: Vec<Certificate>
+    /// For each certificate in `chain` except a trusted root, whether it was revoked.
+    pub revocation: Vec<Revocation>
+    /// The time the certificate was checked for: the current one, or that of a time stamp.
+    pub time: Date
+}
+
+/// Revocation is known, and good, for the whole chain.
+pub fn TrustReport.revocation_known(r: TrustReport) -> bool {
+    for x in r.revocation { if !(x is .Good) { return false } }
+    true
+}
+
+// Times, as seconds since 1970.
+
+pub fn Date.to_unix(d: Date) -> i64 {
+    // Days from the civil calendar, with years that start in March.
+    let y = d.year.to_i64() - (if d.month <= 2 { 1 } else { 0 })
+    let m = d.month.to_i64()
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d.day.to_i64() - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    days * 86400 + d.hour.to_i64() * 3600 + d.minute.to_i64() * 60 + d.second.to_i64() - d.offset_min.to_i64() * 60
+}
+
+pub fn Date.from_unix(t: i64) -> Date {
+    let v = std.num.clamp(t, -2208988800, 253402300799)
+    let days = (if v >= 0 { v } else { v - 86399 }) / 86400
+    let s = v - days * 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    Date {
+        year: (yoe + era * 400 + (if m <= 2 { 1 } else { 0 })).to_u32(), month: m.to_u32(), day: (doy - (153 * mp + 2) / 5 + 1).to_u32()
+        hour: (s / 3600).to_u32(), minute: (s / 60 % 60).to_u32(), second: (s % 60).to_u32()
+    }
+}
+
+/// Reads a certificate's or time stamp's time: `YYMMDDhhmmssZ` or `YYYYMMDDhhmmss[.f]Z`.
+pub fn parse_asn1_time(s: str) -> Option<Date> {
+    let b: [u8] = s
+    if b.len() < 13 || !s.ends_with("Z") { return .None }
+    let n: u64 = 0
+    while n < b.len() && is_digit(b[n]) { n += 1 }
+    if n == 12 && b.len() == 13 { return parse_date(if b[0] >= '5' { "19$s" } else { "20$s" }) }
+    if n != 14 || (b.len() > 15 && b[14] != '.') { return .None }
+    parse_date(s)
+}
+
+priv fn seconds_of(s: str) -> Option<i64> { if parse_asn1_time(s) is .Some(d) { .Some(d.to_unix()) } else { .None } }
+
+priv fn show_time(t: i64) -> str {
+    let d = Date.from_unix(t)
+    let s: str = ""
+    pad_num(mut s, d.year.to_u64(), 4)
+    s.push("-")
+    pad_num(mut s, d.month.to_u64(), 2)
+    s.push("-")
+    pad_num(mut s, d.day.to_u64(), 2)
+    s
+}
+
+// Names.
+
+/// A name as comparable text: one entry per level, without case or double spaces.
+priv fn name_levels(d: [u8]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if d.len() == 0 { return out }
+    for set in der_kids(d, der_at(d, 0, d.len())?)? {
+        let parts: Vec<str> = []
+        for av in der_kids(d, set)? {
+            let p = der_kids(d, av)?
+            if p.len() < 2 { fail .Invalid("bad name") }
+            let v = if p[1].tag == 0x1E { utf16_text(body_of(d, p[1]), true) } else { std.text.from_utf8_lossy(body_of(d, p[1])) }
+            let t: str = "${oid(d, p[0])}="
+            let first = true
+            for w in std.text.ascii_lower_str(v).split(" ") {
+                if w == "" { continue }
+                if !first { t.push(" ") }
+                first = false
+                t.push(w)
+            }
+            parts.push(t)
+        }
+        parts.sort()
+        out.push(std.text.join(parts, "\n"))
+    }
+    out
+}
+
+fn same_name(a: [u8], b: [u8]) -> bool {
+    if a == b { return true }
+    let (x, y) = (try name_levels(a), try name_levels(b))
+    if x is .Ok(p) { if y is .Ok(q) { return p == q } }
+    false
+}
+
+// Extensions.
+
+fn Certificate.ext(c: Certificate, kind: str) -> Option<Vec<u8>> {
+    for e in c.exts { if e.kind == kind { return .Some(e.value.clone()) } }
+    .None
+}
+
+/// The first byte of the key usage bits; everything is allowed without the extension.
+fn Certificate.key_usage(c: Certificate) -> u8 {
+    let .Some(v) = c.ext("2.5.29.15") else { return 255 }
+    let e = try der_at(v, 0, v.len())
+    if e is .Ok(x) { if x.tag == 3 && x.body.1 - x.body.0 >= 2 { return v[x.body.0 + 1] } }
+    0
+}
+
+/// Whether this certificate may issue others, and how many issuers may stand below it.
+fn Certificate.issuer_limit(c: Certificate) -> (bool, Option<u64>) fails { Error } {
+    let .Some(v) = c.ext("2.5.29.19") else { return (false, .None) }
+    let ca = false
+    let limit: Option<u64> = .None
+    for x in der_kids(v, der_at(v, 0, v.len())?)? {
+        if x.tag == 1 { ca = body_of(v, x) != [0u8] }
+        if x.tag == 2 {
+            let b = trimmed(body_of(v, x))
+            limit = .Some(if b.len() > 4 { 1 << 32 } else { be_uint(b, 0, b.len()) })
+        }
+    }
+    (ca, limit)
+}
+
+fn Certificate.usages(c: Certificate) -> Option<Vec<str>> fails { Error } {
+    let .Some(v) = c.ext("2.5.29.37") else { return .None }
+    let out: Vec<str> = []
+    for x in der_kids(v, der_at(v, 0, v.len())?)? { out.push(oid(v, x)) }
+    .Some(out)
+}
+
+/// Whether someone can encrypt to this certificate: its key is of a kind that can, and it
+/// doesn't say that the key is for something else.
+pub fn Certificate.can_encrypt(c: Certificate) -> bool {
+    let u = c.key_usage()
+    if c.key_kind == OID_RSA { return (u & 0x20) != 0 }
+    (c.key_kind == OID_EC || c.key_kind == OID_X25519) && (u & 0x08) != 0
+}
+
+/// Whether the date lies in the certificate's validity period.
+pub fn Certificate.valid_at(c: Certificate, when: Date) -> bool { c.date_problem(when.to_unix()) is .None }
+
+fn Certificate.date_problem(c: Certificate, at: i64) -> Option<str> {
+    let .Some(from) = seconds_of(c.not_before) else { return .Some("${c.subject} has no readable dates") }
+    let .Some(to) = seconds_of(c.not_after) else { return .Some("${c.subject} has no readable dates") }
+    if at < from { return .Some("${c.subject} is not valid before ${show_time(from)}") }
+    if at > to { return .Some("${c.subject} expired on ${show_time(to)}") }
+    .None
+}
+
+fn Certificate.weak_key(c: Certificate) -> bool {
+    if c.key_kind != OID_RSA && c.key_kind != OID_PSS { return false }
+    let k = try rsa_public(c.key)
+    if k is .Ok(x) { big(x.n).bit_len() < 2048 } else { true }
+}
+
+/// The hash inside a signature algorithm.
+priv fn alg_hash(alg: [u8]) -> str {
+    let r = try alg_hash_deep(alg)
+    match r { .Ok(s) => s, .Err(_) => "" }
+}
+
+priv fn alg_hash_deep(alg: [u8]) -> str fails { Error } {
+    let a = der_kids(alg, der_at(alg, 0, alg.len())?)?
+    if a.len() == 0 { return "" }
+    if oid(alg, a[0]) != OID_PSS { return hash_named(oid(alg, a[0])) ?? "" }
+    if a.len() > 1 {
+        for p in der_kids(alg, a[1])? {
+            if p.tag != 0xA0 { continue }
+            let h = der_kids(alg, der_at(alg, p.body.0, p.body.1)?)?
+            if h.len() > 0 { return hash_named(oid(alg, h[0])) ?? "" }
+        }
+    }
+    "SHA-1"
+}
+
+priv fn is_weak_hash(how: str) -> bool { how == "MD5" || how == "SHA-1" }
+
+/// The web addresses among general names, at any depth: distribution points nest them.
+priv fn urls_in(d: [u8], e: Der, mut out: Vec<str>, depth: u64) fails { Error } {
+    if e.tag == 0x86 { out.push(std.text.from_utf8_lossy(body_of(d, e))) }
+    else if e.tag & 32 != 0 && depth < 8 { for x in der_kids(d, e)? { urls_in(d, x, mut out, depth + 1)? } }
+}
+
+/// Where this certificate says its issuer's revocation lists are.
+pub fn Certificate.crl_urls(c: Certificate) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.ext("2.5.29.31") is .Some(v) { if (try dist_urls(v, mut out)) is .Err(_) { return [] } }
+    out
+}
+
+priv fn dist_urls(v: [u8], mut out: Vec<str>) fails { Error } { urls_in(v, der_at(v, 0, v.len())?, mut out, 0)? }
+
+/// Where to ask whether this certificate was revoked, with `ocsp_request`.
+pub fn Certificate.ocsp_urls(c: Certificate) -> Vec<str> { c.access("1.3.6.1.5.5.7.48.1") }
+
+/// Where the issuer's own certificate can be found.
+pub fn Certificate.issuer_urls(c: Certificate) -> Vec<str> { c.access("1.3.6.1.5.5.7.48.2") }
+
+fn Certificate.access(c: Certificate, kind: str) -> Vec<str> {
+    let .Some(v) = c.ext("1.3.6.1.5.5.7.1.1") else { return [] }
+    let r = try access_urls(v, kind)
+    match r { .Ok(x) => x.clone(), .Err(_) => [] }
+}
+
+priv fn access_urls(v: [u8], kind: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for a in der_kids(v, der_at(v, 0, v.len())?)? {
+        let p = der_kids(v, a)?
+        if p.len() == 2 { if oid(v, p[0]) == kind && p[1].tag == 0x86 { out.push(std.text.from_utf8_lossy(body_of(v, p[1]))) } }
+    }
+    out
+}
+
+// Name constraints.
+
+/// The names a certificate goes by, as general names in DER, its subject first.
+fn Certificate.all_names(c: Certificate) -> Vec<(u8, Vec<u8>)> fails { Error } {
+    let out: Vec<(u8, Vec<u8>)> = []
+    if name_levels(c.subject_der)?.len() > 0 { out.push((0xA4, c.subject_der.clone())) }
+    if c.ext("2.5.29.17") is .Some(v) {
+        for g in der_kids(v, der_at(v, 0, v.len())?)? { out.push((g.tag, body_of(v, g).to_vec())) }
+    } else {
+        // Old certificates keep their address in the subject.
+        let d = c.subject_der.view_of()
+        for set in der_kids(d, der_at(d, 0, d.len())?)? {
+            for av in der_kids(d, set)? {
+                let p = der_kids(d, av)?
+                if p.len() > 1 { if oid(d, p[0]) == "1.2.840.113549.1.9.1" { out.push((0x81, body_of(d, p[1]).to_vec())) } }
+            }
+        }
+    }
+    out
+}
+
+priv fn host_within(host: str, base: str) -> bool {
+    if base == "" || host == base { return true }
+    if base.starts_with(".") { return host.ends_with(base) }
+    host.ends_with(".$base")
+}
+
+/// Whether a name lies in a subtree of the same kind.
+priv fn name_within(kind: u8, n: [u8], base: [u8]) -> bool fails { Error } {
+    if kind == 0xA4 {
+        let (x, y) = (name_levels(n)?, name_levels(base)?)
+        if y.len() > x.len() { return false }
+        for i in 0..y.len() { if x[i] != y[i] { return false } }
+        return true
+    }
+    if kind == 0x87 {
+        if base.len() != n.len() * 2 { return false }
+        for i in 0..n.len() { if (n[i] ^ base[i]) & base[n.len() + i] != 0 { return false } }
+        return true
+    }
+    let s = std.text.ascii_lower_str(std.text.from_utf8_lossy(n))
+    let b = std.text.ascii_lower_str(std.text.from_utf8_lossy(base))
+    if kind == 0x82 { return host_within(s, b) }
+    if kind == 0x81 {
+        if b.contains("@") { return s == b }
+        let at = s.split("@")
+        let host = at[at.len() - 1].clone()
+        return if b.starts_with(".") { host.ends_with(b) } else { host == b }
+    }
+    // A URI, by its host.
+    let rest = s.split("://")
+    if rest.len() < 2 { return false }
+    let host = rest[1].split("/")[0].split("?")[0].clone()
+    let user = host.split("@")
+    host = user[user.len() - 1].split(":")[0].clone()
+    if b.starts_with(".") { host.ends_with(b) } else { host == b }
+}
+
+priv fn names_allowed(limits: [u8], names: [(u8, Vec<u8>)]) -> bool fails { Error } {
+    for part in der_kids(limits, der_at(limits, 0, limits.len())?)? {
+        let trees: Vec<(u8, Vec<u8>)> = []
+        for t in der_kids(limits, part)? {
+            let g = der_kids(limits, t)?
+            // The minimum and maximum aren't allowed to be used.
+            if g.len() != 1 { fail .Unsupported("name constraints with distances") }
+            // A directory name is an explicit tag around the name.
+            trees.push((g[0].tag, body_of(limits, g[0]).to_vec()))
+        }
+        for n in names {
+            let (asked, hit) = (false, false)
+            for t in trees {
+                if t.0 != n.0 { continue }
+                if t.0 != 0xA4 && t.0 != 0x81 && t.0 != 0x82 && t.0 != 0x86 && t.0 != 0x87 { fail .Unsupported("a kind of name constraint") }
+                asked = true
+                if name_within(t.0, n.1, t.1)? { hit = true }
+            }
+            if part.tag == 0xA0 && asked && !hit { return false }
+            if part.tag == 0xA1 && hit { return false }
+        }
+    }
+    true
+}
+
+// Chains.
+
+/// Everything at hand for one decision.
+struct Evidence { pool: Vec<Certificate>, crls: Vec<Vec<u8>>, ocsps: Vec<Vec<u8>> }
+
+priv fn is_root(o: TrustOptions, c: Certificate) -> bool {
+    for r in o.roots { if r.raw == c.raw { return true } }
+    false
+}
+
+/// Checks a certificate at the time `o.now`.
+pub fn check_certificate(c: Certificate, purpose: Purpose, o: TrustOptions) -> TrustReport {
+    let e = Evidence { pool: o.others.clone(), crls: o.crls.clone(), ocsps: o.ocsps.clone() }
+    judge(c, purpose, o, e, o.now.to_unix(), 0)
+}
+
+/// `depth` counts how far this is from the caller's question: checking who signed a revocation
+/// list leads to more certificates.
+fn judge(c: Certificate, purpose: Purpose, o: TrustOptions, e: Evidence, at: i64, depth: u64) -> TrustReport {
+    let budget: u64 = 300
+    let best: Option<TrustReport> = .None
+    extend([c.clone()], purpose, o, e, at, depth, mut budget, mut best)
+    best ?? TrustReport { trusted: false, problems: ["the chain is too long to check"], chain: [c.clone()], revocation: [], time: Date.from_unix(at) }
+}
+
+/// Tries every way up from the last certificate of `path`, and keeps the report with the fewest problems.
+priv fn extend(
+    path: [Certificate], purpose: Purpose, o: TrustOptions, e: Evidence, at: i64, depth: u64, mut budget: u64, mut best: Option<TrustReport>
+) {
+    if best is .Some(b) { if b.trusted { return } }
+    let last = path[path.len() - 1].clone()
+    if is_root(o, last) { return keep_better(mut best, report_on(path, true, purpose, o, e, at, depth)) }
+    let found = false
+    if path.len() < 12 {
+        for i in 0..o.roots.len() + e.pool.len() {
+            let x = (if i < o.roots.len() { o.roots[i] } else { e.pool[i - o.roots.len()] }).clone()
+            if !same_name(last.issuer_der, x.subject_der) { continue }
+            let seen = false
+            for p in path { if p.raw == x.raw || (p.key == x.key && p.subject_der == x.subject_der) { seen = true } }
+            if seen || budget == 0 { continue }
+            budget -= 1
+            if !last.issued_by(x) { continue }
+            found = true
+            let more = path.to_vec()
+            more.push(x)
+            extend(more, purpose, o, e, at, depth, mut budget, mut best)
+        }
+    }
+    if !found { keep_better(mut best, report_on(path, false, purpose, o, e, at, depth)) }
+}
+
+priv fn keep_better(mut best: Option<TrustReport>, move r: TrustReport) {
+    if best is .Some(b) { if b.problems.len() <= r.problems.len() { return } }
+    best = .Some(r)
+}
+
+priv fn report_on(path: [Certificate], rooted: bool, purpose: Purpose, o: TrustOptions, e: Evidence, at: i64, depth: u64) -> TrustReport {
+    let r = TrustReport { trusted: false, problems: [], chain: path.to_vec(), revocation: [], time: Date.from_unix(at) }
+    if !rooted {
+        let last = path[path.len() - 1].clone()
+        r.problems.push(if same_name(last.issuer_der, last.subject_der) { "${last.subject} is not a trusted root" } else { "no trusted issuer found for ${last.subject}" })
+    }
+    let done = try walk(path, purpose, o, at, mut r.problems)
+    if done is .Err(x) { r.problems.push("the chain can't be checked: $x") }
+    for i in 0..path.len() {
+        if i + 1 == path.len() && rooted { break }
+        let now: Revocation = .Unknown
+        if i + 1 < path.len() { now = revocation_of(path[i], path[i + 1], if rooted { .Some(path[path.len() - 1].raw.clone()) } else { .None }, o, e, at, depth) }
+        match now {
+            .Revoked { time, reason } => r.problems.push("${path[i].subject} was revoked on $time${if reason == "" { "" } else { " ($reason)" }}")
+            .Unknown => { if o.need_revocation && depth == 0 { r.problems.push("nothing current says whether ${path[i].subject} was revoked") } }
+            .Good => {}
+        }
+        r.revocation.push(now)
+    }
+    r.trusted = r.problems.len() == 0
+    r
+}
+
+/// The checks of RFC 5280, 6.1, except for revocation.
+priv fn walk(path: [Certificate], purpose: Purpose, o: TrustOptions, at: i64, mut bad: Vec<str>) fails { Error } {
+    let n = path.len()
+    for i in 0..n {
+        let c = path[i]
+        if c.date_problem(at) is .Some(s) { bad.push(s) }
+        if !o.allow_weak {
+            if c.weak_key() { bad.push("${c.subject} has an RSA key under 2048 bits") }
+            if !is_root(o, c) && is_weak_hash(alg_hash(c.sig_alg)) { bad.push("${c.subject} is signed with ${alg_hash(c.sig_alg)}") }
+        }
+        let kinds: Vec<str> = []
+        for x in c.exts {
+            if kinds.contains(x.kind) { bad.push("${c.subject} has the same extension twice") }
+            kinds.push(x.kind.clone())
+            let known: Vec<str> = [
+                "2.5.29.15", "2.5.29.17", "2.5.29.18", "2.5.29.19", "2.5.29.30", "2.5.29.31", "2.5.29.32", "2.5.29.33", "2.5.29.36", "2.5.29.37", "2.5.29.54"
+            ]
+            if x.critical && !known.contains(x.kind) { bad.push("${c.subject} has the unknown critical extension ${x.kind}") }
+        }
+        if i == 0 { continue }
+        // A root may be older than these extensions.
+        let old_root = i + 1 == n && !c.v3 && is_root(o, c)
+        let (ca, limit) = c.issuer_limit()?
+        if !ca && !old_root { bad.push("${c.subject} may not issue certificates") }
+        if c.key_usage() & 0x04 == 0 { bad.push("the key of ${c.subject} is not for signing certificates") }
+        if limit is .Some(k) {
+            let below: u64 = 0
+            for j in 1..i { if !same_name(path[j].subject_der, path[j].issuer_der) { below += 1 } }
+            if below > k { bad.push("there are more issuers below ${c.subject} than it allows") }
+        }
+        if c.ext("2.5.29.30") is .Some(v) {
+            for j in 0..i {
+                if j > 0 && same_name(path[j].subject_der, path[j].issuer_der) { continue }
+                if !names_allowed(v, path[j].all_names()?)? { bad.push("${c.subject} may not issue certificates for ${path[j].subject}") }
+            }
+        }
+    }
+    if !policies_fit(path)? { bad.push("the certificates share no policy, although one is required") }
+    path[0].check_use(purpose, o, mut bad)?
+}
+
+fn Certificate.check_use(c: Certificate, purpose: Purpose, o: TrustOptions, mut bad: Vec<str>) fails { Error } {
+    let bits = c.key_usage()
+    let uses = c.usages()?
+    match purpose {
+        .Any => {}
+        .Encrypt => { if !c.can_encrypt() { bad.push("${c.subject} is not meant for encryption") } }
+        .Sign => {
+            if bits & 0xC0 == 0 { bad.push("${c.subject} is not meant for signing") }
+            if uses is .Some(xs) {
+                let ok = false
+                for x in xs {
+                    // Any use, document signing, e-mail, code, and Adobe's and Microsoft's own for documents.
+                    let usual: Vec<str> = [
+                        "2.5.29.37.0", "1.3.6.1.5.5.7.3.36", "1.3.6.1.5.5.7.3.4", "1.3.6.1.5.5.7.3.3", "1.2.840.113583.1.1.5", "1.3.6.1.4.1.311.10.3.12"
+                    ]
+                    if usual.contains(x) || o.usages.contains(x) { ok = true }
+                }
+                if !ok { bad.push("${c.subject} is not meant for signing documents") }
+            }
+        }
+        .Timestamp => {
+            if bits & 0xC0 == 0 { bad.push("${c.subject} is not meant for signing") }
+            if !((uses ?? []).contains("1.3.6.1.5.5.7.3.8")) { bad.push("${c.subject} is not meant for time stamps") }
+        }
+    }
+}
+
+/// Follows the policies from the root down. The caller accepts any, so this only fails when a
+/// certificate demands a common policy and there is none.
+priv fn policies_fit(path: [Certificate]) -> bool fails { Error } {
+    let n = path.len()
+    if n < 2 { return true }
+    // How many more certificates may do without a policy, map one, or use "any policy".
+    let (explicit, mapping, any) = (n, n, n)
+    let have: Option<Vec<str>> = .None
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let c = path[i]
+        let own = same_name(c.subject_der, c.issuer_der)
+        if c.ext("2.5.29.32") is .Some(v) {
+            let named: Vec<str> = []
+            let wild = false
+            for p in der_kids(v, der_at(v, 0, v.len())?)? {
+                let k = der_kids(v, p)?
+                if k.len() == 0 { continue }
+                let s = oid(v, k[0])
+                if s == "2.5.29.32.0" { wild = any > 0 || (own && i > 0) } else { named.push(s) }
+            }
+            if have is .Some(old) { if !wild { have = .Some(old.filter { s => named.contains(s) }) } } else if !wild { have = .Some(named) }
+        } else { have = .Some([]) }
+        if have is .Some(h) { if h.len() == 0 && explicit == 0 { return false } }
+        if i == 0 {
+            if c.ext("2.5.29.36") is .Some(v) { for x in der_kids(v, der_at(v, 0, v.len())?)? { if x.tag == 0x80 && all_zero(body_of(v, x)) { explicit = 0 } } }
+            if have is .Some(h) { return h.len() > 0 || explicit > 1 }
+            return true
+        }
+        if c.ext("2.5.29.33") is .Some(v) {
+            let add: Vec<str> = []
+            let drop: Vec<str> = []
+            for x in der_kids(v, der_at(v, 0, v.len())?)? {
+                let p = der_kids(v, x)?
+                if p.len() < 2 { continue }
+                if oid(v, p[0]) == "2.5.29.32.0" || oid(v, p[1]) == "2.5.29.32.0" { fail .Invalid("a policy is mapped to any policy") }
+                if have is .Some(h) {
+                    if h.contains(oid(v, p[0])) {
+                        drop.push(oid(v, p[0]))
+                        if mapping > 0 { add.push(oid(v, p[1])) }
+                    }
+                }
+            }
+            if have is .Some(h) {
+                let next = h.filter { s => !drop.contains(s) }
+                for s in add { next.push(s.clone()) }
+                have = .Some(next)
+            }
+        }
+        if !own {
+            explicit = std.u64.saturating_sub(explicit, 1)
+            mapping = std.u64.saturating_sub(mapping, 1)
+            any = std.u64.saturating_sub(any, 1)
+        }
+        if c.ext("2.5.29.36") is .Some(v) {
+            for x in der_kids(v, der_at(v, 0, v.len())?)? {
+                if x.tag == 0x80 { explicit = std.num.min(explicit, small_uint(v, x)) }
+                if x.tag == 0x81 { mapping = std.num.min(mapping, small_uint(v, x)) }
+            }
+        }
+        if c.ext("2.5.29.54") is .Some(v) { any = std.num.min(any, small_uint(v, der_at(v, 0, v.len())?)) }
+    }
+    true
+}
+
+priv fn small_uint(d: [u8], e: Der) -> u64 {
+    let b = trimmed(body_of(d, e))
+    if b.len() == 0 { 0 } else if b.len() > 4 { 1 << 32 } else { be_uint(b, 0, b.len()) }
+}

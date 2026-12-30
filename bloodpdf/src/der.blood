@@ -126,6 +126,7 @@ const OID_TST: str = "1.2.840.113549.1.9.16.1.4"
 const OID_RSA: str = "1.2.840.113549.1.1.1"
 const OID_PSS: str = "1.2.840.113549.1.1.10"
 const OID_EC: str = "1.2.840.10045.2.1"
+const OID_ED25519: str = "1.3.101.112"
 const OID_P256: str = "1.2.840.10045.3.1.7"
 const OID_SHA256: str = "2.16.840.1.101.3.4.2.1"
 
@@ -446,6 +447,21 @@ pub struct Certificate {
     priv tbs: Vec<u8>
     priv sig_alg: Vec<u8>
     priv sig: Vec<u8>
+    priv exts: Vec<Extension>
+    priv v3: bool
+}
+
+/// A certificate or CRL extension: type, whether it must be understood, and its DER value.
+struct Extension { kind: str, critical: bool, value: Vec<u8> }
+
+fn read_extensions(d: [u8], list: Der) -> Vec<Extension> fails { Error } {
+    let out: Vec<Extension> = []
+    for e in der_kids(d, list)? {
+        let p = der_kids(d, e)?
+        if p.len() < 2 { fail .Invalid("bad extension") }
+        out.push(Extension { kind: oid(d, p[0]), critical: p[1].tag == 1 && body_of(d, p[1]) != [0u8], value: octets(d, p[p.len() - 1])? })
+    }
+    out
 }
 
 priv fn name_text(d: [u8], e: Der) -> str fails { Error } {
@@ -478,7 +494,10 @@ pub fn Certificate.parse(d: [u8]) -> Certificate fails { Error } {
     if alg.len() == 0 { fail .Invalid("not a certificate") }
     let bits = body_of(d, spki[1])
     let kind = oid(d, alg[0])
+    let exts: Vec<Extension> = []
+    for x in t[i + 6..] { if x.tag == 0xA3 { exts = read_extensions(d, der_at(d, x.body.0, x.body.1)?)? } }
     Certificate {
+        exts, v3: i == 1
         raw: raw_of(d, top).to_vec(), subject: name_text(d, t[i + 4])?, issuer: name_text(d, t[i + 2])?
         serial: std.text.to_hex(body_of(d, t[i]).to_vec()), not_before: std.text.from_utf8_lossy(body_of(d, when[0]))
         not_after: std.text.from_utf8_lossy(body_of(d, when[1])), subject_der: raw_of(d, t[i + 4]).to_vec()
@@ -505,6 +524,10 @@ fn Certificate.checks(c: Certificate, alg: [u8], digest: str, data: [u8], sig: [
         let .Some(k) = curve_named(c.curve) else { fail .Unsupported("elliptic curve ${c.curve}") }
         return ecdsa_check(k, c.key, hash_bytes(how, data), sig)?
     }
+    if c.key_kind == OID_ED25519 {
+        if c.key.len() != 32 || sig.len() != 64 { return false }
+        return std.crypto.ed25519_verify_bytes(fixed32(c.key), data, sig) is .Valid
+    }
     if c.key_kind != OID_RSA && c.key_kind != OID_PSS { fail .Unsupported("key type ${c.key_kind}") }
     let k = rsa_public(c.key)?
     if o == OID_PSS {
@@ -527,7 +550,7 @@ fn Certificate.checks(c: Certificate, alg: [u8], digest: str, data: [u8], sig: [
 
 /// Whether `by` signed this certificate.
 pub fn Certificate.issued_by(c: Certificate, by: Certificate) -> bool {
-    if c.issuer_der != by.subject_der { return false }
+    if !same_name(c.issuer_der, by.subject_der) { return false }
     let r = try by.checks(c.sig_alg, "SHA-256", c.tbs, c.sig)
     match r { .Ok(x) => x, .Err(_) => false }
 }

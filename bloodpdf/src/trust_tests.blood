@@ -1,0 +1,29 @@
+namespace bloodpdf
+
+test "NIST's certificate chain tests" {
+    let data = unpack_data(PKITS_FILES)
+    let files: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let n = be_uint(data, at, 4)
+        files.push(data.view_of()[at + 4..at + 4 + n].to_vec())
+        at += 4 + n
+    }
+    let wrong: Vec<str> = []
+    for line in std.text.from_utf8_lossy(unpack_data(PKITS_TESTS)).lines() {
+        let p = line.split(" ")
+        let certs: Vec<Certificate> = []
+        let bad = false
+        for i in p[2].split(",") {
+            let c = try Certificate.parse(files[std.num.parse_u64(i)?])
+            if move c is .Ok(x) { certs.push(x) } else { bad = true }
+        }
+        let crls: Vec<Vec<u8>> = []
+        for i in p[3].split(",") { crls.push(files[std.num.parse_u64(i)?].clone()) }
+        let o = TrustOptions { roots: [certs[0].clone()], now: Date { year: 2026, month: 6 }, others: certs.clone(), crls, need_revocation: true }
+        let r = check_certificate(certs[certs.len() - 1], .Any, o)
+        if (r.trusted && !bad) != (p[1] == "good") { wrong.push("${p[0]} should be ${p[1]}: ${std.text.join(r.problems, "; ")}") }
+    }
+    for w in wrong { let _ = dbg(w.clone()) }
+    assert wrong.len() == 0
+}

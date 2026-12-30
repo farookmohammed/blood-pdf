@@ -1,0 +1,246 @@
+/// Reading CMS (PKCS#7) SignedData, and the time stamps of RFC 3161 that are built on it.
+namespace bloodpdf
+
+/// Attributes by type, each with its first value in DER form.
+priv struct Attr { kind: str, value: Vec<u8> }
+
+struct Cms {
+    certs: Vec<Certificate>
+    /// Revocation data that came along: CRLs and OCSP responses.
+    crls: Vec<Vec<u8>>
+    ocsps: Vec<Vec<u8>>
+    /// The type of the content, and the content itself when it's enclosed.
+    kind: str
+    content: Option<Vec<u8>>
+    /// Which of `certs` belongs to the signer.
+    signer: Option<u64>
+    digest: str
+    signed: Vec<Attr>
+    /// The signed attributes as they were hashed; empty when there are none.
+    signed_der: Vec<u8>
+    alg: Vec<u8>
+    sig: Vec<u8>
+    loose: Vec<Attr>
+}
+
+const OID_STAMP: str = "1.2.840.113549.1.9.16.2.14"
+const OID_CERT_V1: str = "1.2.840.113549.1.9.16.2.12"
+const OID_ARCHIVAL: str = "1.2.840.113583.1.1.8"
+const OID_OCSP_INFO: str = "1.3.6.1.5.5.7.16.2"
+
+priv fn read_attrs(d: [u8], set: Der) -> Vec<Attr> fails { Error } {
+    let out: Vec<Attr> = []
+    for a in der_kids(d, set)? {
+        let kv = der_kids(d, a)?
+        if kv.len() < 2 { continue }
+        let vals = der_kids(d, kv[1])?
+        if vals.len() > 0 { out.push(Attr { kind: oid(d, kv[0]), value: raw_of(d, vals[0]).to_vec() }) }
+    }
+    out
+}
+
+fn find_attr(xs: [Attr], kind: str) -> Option<Vec<u8>> {
+    for a in xs { if a.kind == kind { return .Some(a.value.clone()) } }
+    .None
+}
+
+fn Cms.read(c: [u8]) -> Cms fails { Error } {
+    let top = der_kids(c, der_at(c, 0, c.len())?)?
+    if top.len() < 2 { fail .Invalid("not a PKCS#7 signature") }
+    if oid(c, top[0]) != OID_SIGNED { fail .Invalid("not a PKCS#7 signature") }
+    let sd = der_kids(c, der_at(c, top[1].body.0, top[1].body.1)?)?
+    if sd.len() < 4 { fail .Invalid("unfinished PKCS#7 signature") }
+    let r = Cms {
+        certs: [], crls: [], ocsps: [], kind: "", content: .None, signer: .None, digest: "", signed: [], signed_der: [], alg: [], sig: [], loose: []
+    }
+    for e in sd {
+        if e.tag == 0xA0 {
+            for x in der_kids(c, e)? {
+                if x.tag != 0x30 { continue }
+                let one = try Certificate.parse(raw_of(c, x))
+                if move one is .Ok(k) { r.certs.push(k) }
+            }
+        }
+        if e.tag == 0xA1 {
+            for x in der_kids(c, e)? {
+                if x.tag == 0x30 { r.crls.push(raw_of(c, x).to_vec()) }
+                if x.tag == 0xA1 {
+                    let p = der_kids(c, x)?
+                    if p.len() == 2 { if oid(c, p[0]) == OID_OCSP_INFO { r.ocsps.push(raw_of(c, p[1]).to_vec()) } }
+                }
+            }
+        }
+    }
+    let infos = der_kids(c, sd[sd.len() - 1])?
+    if infos.len() == 0 { fail .Invalid("a PKCS#7 signature without a signer") }
+    let si = der_kids(c, infos[0])?
+    if si.len() < 5 { fail .Invalid("unfinished signer information") }
+    if si[1].tag == 0x30 {
+        let who = der_kids(c, si[1])?
+        for i in 0..r.certs.len() { if who.len() == 2 { if r.certs[i].issuer_der.view_of() == raw_of(c, who[0]) && r.certs[i].serial_der.view_of() == raw_of(c, who[1]) { r.signer = .Some(i) } } }
+    } else {
+        // By key identifier, which is an extension's value inside the certificate.
+        let key = der(4, body_of(c, si[1]))
+        for i in 0..r.certs.len() { if r.signer is .None { if contains_bytes(r.certs[i].tbs, key) { r.signer = .Some(i) } } }
+    }
+    let alg = der_kids(c, si[2])?
+    r.digest = if alg.len() > 0 { hash_named(oid(c, alg[0])) ?? "" } else { "" }
+    if r.digest == "" { fail .Unsupported("digest algorithm") }
+    let encap = der_kids(c, sd[2])?
+    if encap.len() > 0 { r.kind = oid(c, encap[0]) }
+    if encap.len() > 1 { r.content = .Some(octets(c, der_at(c, encap[1].body.0, encap[1].body.1)?)?) }
+    let at: u64 = 3
+    if si[3].tag == 0xA0 {
+        at = 4
+        r.signed = read_attrs(c, si[3])?
+        // Signed as a SET, although stored with an implicit tag.
+        r.signed_der = der(0x31, body_of(c, si[3]))
+    }
+    if si.len() < at + 2 { fail .Invalid("unfinished signer information") }
+    r.alg = raw_of(c, si[at]).to_vec()
+    r.sig = octets(c, si[at + 1])?
+    if si.len() > at + 2 { if si[at + 2].tag == 0xA1 { r.loose = read_attrs(c, si[at + 2])? } }
+    // Acrobat puts revocation data in a signed attribute.
+    if find_attr(r.signed, OID_ARCHIVAL) is .Some(v) {
+        for part in der_kids(v, der_at(v, 0, v.len())?)? {
+            let list = der_at(v, part.body.0, part.body.1)?
+            for x in der_kids(v, list)? {
+                if part.tag == 0xA0 { r.crls.push(raw_of(v, x).to_vec()) }
+                if part.tag == 0xA1 { r.ocsps.push(raw_of(v, x).to_vec()) }
+            }
+        }
+    }
+    r
+}
+
+/// Whether `content` is what was signed, and whether the signer's key made the signature.
+fn Cms.verify(r: Cms, content: [u8]) -> (bool, bool) fails { Error } {
+    let .Some(k) = r.signer else { fail .Invalid("the signer's certificate is missing") }
+    if r.signed_der.len() == 0 {
+        let ok = r.certs[k].checks(r.alg, r.digest, content, r.sig)?
+        return (ok, ok)
+    }
+    let .Some(m) = find_attr(r.signed, OID_DIGEST) else { fail .Invalid("signed attributes without a digest") }
+    let same = hash_bytes(r.digest, content).view_of() == body_of(m, der_at(m, 0, m.len())?)
+    (same, r.certs[k].checks(r.alg, r.digest, r.signed_der, r.sig)?)
+}
+
+/// Why the signature doesn't belong to the certificate it names, if it says so itself: the
+/// signed hash of the certificate keeps another one with the same key from taking its place.
+fn Cms.names_signer(r: Cms) -> bool fails { Error } {
+    let .Some(k) = r.signer else { return false }
+    for kind in [OID_CERT_V2, OID_CERT_V1] {
+        let .Some(v) = find_attr(r.signed, kind) else { continue }
+        let list = der_kids(v, der_at(v, 0, v.len())?)?
+        if list.len() == 0 { return false }
+        let ids = der_kids(v, list[0])?
+        if ids.len() == 0 { return false }
+        let one = der_kids(v, ids[0])?
+        if one.len() == 0 { return false }
+        let how: str = if kind == OID_CERT_V1 { "SHA-1" } else { "SHA-256" }
+        let i: u64 = 0
+        if one[0].tag == 0x30 {
+            let a = der_kids(v, one[0])?
+            if a.len() > 0 { how = hash_named(oid(v, a[0])) ?? fail .Unsupported("digest algorithm") }
+            i = 1
+        }
+        if i >= one.len() { return false }
+        if body_of(v, one[i]) != hash_bytes(how, r.certs[k].raw).view_of() { return false }
+    }
+    true
+}
+
+/// A SignedData with one more attribute that isn't signed, for its first signer.
+fn cms_with_attr(c: [u8], kind: str, value: [u8]) -> Vec<u8> fails { Error } {
+    let top = der_kids(c, der_at(c, 0, c.len())?)?
+    if top.len() < 2 { fail .Invalid("not a PKCS#7 signature") }
+    if oid(c, top[0]) != OID_SIGNED { fail .Invalid("not a PKCS#7 signature") }
+    let sd = der_kids(c, der_at(c, top[1].body.0, top[1].body.1)?)?
+    if sd.len() < 4 { fail .Invalid("unfinished PKCS#7 signature") }
+    let infos = der_kids(c, sd[sd.len() - 1])?
+    if infos.len() == 0 { fail .Invalid("a PKCS#7 signature without a signer") }
+    let si = der_kids(c, infos[0])?
+    let own: Vec<Vec<u8>> = [der_join(0x30, [der_oid(kind), der(0x31, value)])]
+    let info: Vec<u8> = []
+    for x in si { if x.tag == 0xA1 { for a in der_kids(c, x)? { own.push(raw_of(c, a).to_vec()) } } else { info.push_bytes(raw_of(c, x)) } }
+    // DER wants the members of a SET in order.
+    own.sort_by { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) }
+    let attrs: Vec<u8> = []
+    for a in own { attrs.push_bytes(a) }
+    info.push_bytes(der(0xA1, attrs))
+    let all = der(0x30, info)
+    for i in 1..infos.len() { all.push_bytes(raw_of(c, infos[i])) }
+    let body: Vec<u8> = []
+    for i in 0..sd.len() - 1 { body.push_bytes(raw_of(c, sd[i])) }
+    body.push_bytes(der(0x31, all))
+    der_join(0x30, [der_oid(OID_SIGNED), der(0xA0, der(0x30, body))])
+}
+
+// Time stamps.
+
+/// What a time stamp token says.
+struct Stamp { how: str, hash: Vec<u8>, time: str, nonce: Vec<u8>, cms: Cms }
+
+fn Stamp.read(token: [u8]) -> Stamp fails { Error } {
+    let cms = Cms.read(token)?
+    if cms.kind != OID_TST { fail .Invalid("not a time stamp") }
+    let .Some(t) = cms.content.clone() else { fail .Invalid("bad time stamp") }
+    let (how, hash, time, nonce) = stamp_info(t)?
+    Stamp { how, hash, time, nonce, cms }
+}
+
+/// The hash, its algorithm, the time and the nonce in a TSTInfo.
+priv fn stamp_info(t: [u8]) -> (str, Vec<u8>, str, Vec<u8>) fails { Error } {
+    let p = der_kids(t, der_at(t, 0, t.len())?)?
+    if p.len() < 5 { fail .Invalid("bad time stamp") }
+    let imprint = der_kids(t, p[2])?
+    if imprint.len() < 2 { fail .Invalid("bad time stamp") }
+    let ha = der_kids(t, imprint[0])?
+    let how = if ha.len() > 0 { hash_named(oid(t, ha[0])) ?? "" } else { "" }
+    let nonce: Vec<u8> = []
+    for x in p[5..] { if x.tag == 2 { nonce = trimmed(body_of(t, x)) } }
+    (how, body_of(t, imprint[1]).to_vec(), std.text.from_utf8_lossy(body_of(t, p[4])), nonce)
+}
+
+/// Whether the token is about `data` and properly signed. Trust is another matter.
+fn Stamp.fits(s: Stamp, data: [u8]) -> bool {
+    if s.how == "" || hash_bytes(s.how, data) != s.hash { return false }
+    let .Some(t) = s.cms.content.clone() else { return false }
+    let r = try s.cms.verify(t)
+    match r { .Ok(x) => x.0 && x.1, .Err(_) => false }
+}
+
+/// A request for a time stamp authority (RFC 3161), to send as `application/timestamp-query`.
+/// `nonce` is a few unpredictable bytes that the answer has to repeat.
+pub fn timestamp_request(data: [u8], nonce: [u8]) -> Vec<u8> {
+    let imprint = der_join(0x30, [algorithm(OID_SHA256, der(5, [])), der(4, std.crypto.sha256(data))])
+    let parts: Vec<Vec<u8>> = [der(2, [1]), imprint]
+    if nonce.len() > 0 { parts.push(der_uint(nonce)) }
+    parts.push(der(1, [255]))
+    der_join(0x30, parts)
+}
+
+/// Takes the token out of an authority's answer, after checking that it is about `data`.
+pub fn timestamp_token(answer: [u8], data: [u8], nonce: [u8]) -> Vec<u8> fails { Error } {
+    let p = der_kids(answer, der_at(answer, 0, answer.len())?)?
+    if p.len() == 0 { fail .Invalid("bad answer from the time stamp authority") }
+    let st = der_kids(answer, p[0])?
+    if st.len() == 0 { fail .Invalid("bad answer from the time stamp authority") }
+    let code = trimmed(body_of(answer, st[0]))
+    if st[0].tag != 2 || code.len() != 1 || p.len() < 2 || code[0] > 1 {
+        let why: str = ""
+        if st.len() > 1 { if st[1].tag == 0x30 { for x in der_kids(answer, st[1])? { why.push(" ${std.text.from_utf8_lossy(body_of(answer, x))}") } } }
+        fail .Invalid("the time stamp authority refused:${if why == "" { " no reason given" } else { why }}")
+    }
+    let token = raw_of(answer, p[1]).to_vec()
+    let s = Stamp.read(token)?
+    if s.nonce != trimmed(nonce) { fail .Invalid("the time stamp answers another request") }
+    if !s.fits(data) { fail .Invalid("the time stamp is not for this data") }
+    token
+}
+
+/// The bytes that a signature's own time stamp covers: the signature value in PKCS#7 data.
+pub fn signature_value(cms: [u8]) -> Vec<u8> fails { Error } { Cms.read(cms)?.sig.clone() }
+
+/// Puts a token from `timestamp_token` into a signature, as proof of when it existed.
+pub fn add_signature_timestamp(cms: [u8], token: [u8]) -> Vec<u8> fails { Error } { cms_with_attr(cms, OID_STAMP, token)? }
