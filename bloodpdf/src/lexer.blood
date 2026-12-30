@@ -234,15 +234,28 @@ pub fn parse_from(d: [u8], mut at: u64, move t: Token, refs: bool, depth: u64) -
         }
         .ArrOpen => {
             let xs: Vec<Obj> = []
+            // Where the last two values started, for when they turn out to be an object's number.
+            let (one, two) = (at, at)
             while true {
+                let back = at
                 let n = next_token(d, mut at)
                 if n is .ArrClose | .Eof { break }
                 if n is .Word(_) | .DictClose | .BraceOpen | .BraceClose {
                     if n is .Word(w) {
-                        if w == "endobj" || w == "endstream" { break }
+                        if w == "endobj" || w == "endstream" {
+                            at = back
+                            break
+                        }
+                        if w == "obj" && refs && xs.len() >= 2 {
+                            at = two
+                            xs.truncate(xs.len() - 2)
+                            break
+                        }
                     }
                     continue
                 }
+                two = one
+                one = back
                 xs.push(parse_from(d, mut at, move n, refs, depth + 1)?)
             }
             .Arr(xs)
@@ -259,6 +272,14 @@ pub fn parse_from(d: [u8], mut at: u64, move t: Token, refs: bool, depth: u64) -
                         break
                     }
                 }
+                if k is .Value(.Int(_)) {
+                    // The next object has started: this one lost its end.
+                    let p = at
+                    if refs && read_uint(d, mut p) is .Some(_) && eat_word(d, mut p, "obj") {
+                        at = back
+                        break
+                    }
+                }
                 if k is .Value(.Name(key)) {
                     let before = at
                     let n = next_token(d, mut at)
@@ -266,6 +287,7 @@ pub fn parse_from(d: [u8], mut at: u64, move t: Token, refs: bool, depth: u64) -
                         m.set(key, .Null)
                         break
                     }
+                    if n is .ArrClose | .BraceOpen | .BraceClose { continue }
                     if n is .Word(w) {
                         if w == "endobj" { at = before
                             break }
@@ -308,8 +330,9 @@ pub fn read_uint(d: [u8], mut at: u64) -> Option<u64> {
     skip_space(d, mut at)
     let v: u64 = 0
     let n: u64 = 0
-    while at < d.len() && is_digit(d[at]) && n < 18 {
-        v = v * 10 + (d[at] - '0').to_u64()
+    while at < d.len() && is_digit(d[at]) {
+        // A longer number can't be meant; it stays at its first 18 digits.
+        if n < 18 { v = v * 10 + (d[at] - '0').to_u64() }
         at += 1
         n += 1
     }

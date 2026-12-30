@@ -21,8 +21,10 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Text | Extraction in content or position order, areas, words, search with boxes, web links, right-to-left text |
 | Images, reading | JPEG (baseline, progressive, arithmetic-coded, 12-bit, CMYK), JPEG 2000 with the high-throughput kind, JBIG2 (sequential and random-access files), CCITT G3 and G4, PNG |
 | Images, writing | JPEG, JPEG 2000 (with and without loss), JBIG2 (without loss; pages share repeated shapes), PNG, CCITT G4; soft masks for transparency |
-| Rendering | Paths, clipping, all blend modes, groups, soft masks, tiling patterns, shading types 1 to 7, all function types, annotations, layers |
-| Colour | Device, CalGray, CalRGB, Lab, ICC matrix and grey profiles, Indexed, Separation, DeviceN |
+| Repair | Damaged cross-reference tables, page trees, catalogs, objects and streams; lost pages are found again |
+| Rendering | Paths, clipping, all blend modes, groups, soft masks, tiling patterns, shading types 1 to 7, all function types, annotations, layers. In one go, or in steps that can be paused, shown and stopped |
+| Printing | Page choice, copies, odd and even, reverse, scaling, several per sheet, booklets, two-sided, grey; print-only and screen-only layers and annotations; the document's print permissions. Output as PDF, PostScript (Level 2 or 3) or PWG Raster; to files, and to network printers over IPP or a raw socket |
+| Colour | Device, CalGray, CalRGB, Lab, ICC matrix, grey and lookup-table profiles (versions 2 and 4), Indexed, Separation, DeviceN |
 | Creating | Text, wrapped and justified text, paths, gradients, patterns, spot colours, transparency, images, forms, tagged content |
 | Annotations | List, add, remove, flatten; appearances for markup, note, shape, line, ink, free text and stamp |
 | Forms | Read, fill, reset, create, flatten; text, checkbox, radio, choice, button, signature fields; FDF and XFDF in and out |
@@ -38,23 +40,22 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Signing keys | PEM files without a password only. The private-key arithmetic isn't constant-time, so don't sign on a machine where others can measure timing |
 | Encryption to certificates | Private keys as PEM or DER without a password; no PKCS#12 (.p12, .pfx) files. One set of recipients per file. Doesn't check whether a certificate is expired, trusted or meant for encryption |
 | Integrity codes | The ISO 32004 code that some PDF 2.0 files carry isn't checked, and isn't renewed when such a file is changed |
-| Colour | ICC profiles based on lookup tables use the alternate or device colour space |
+| Colour | ICC profiles are applied with their perceptual tables, as PDFium does; the rendering intent a page asks for is ignored |
+| Printing | A side with transparency, gradients or patterns goes into PostScript as one picture. No encrypted connections (`ipps`), printer sign-in, finding printers on the network, or drivers for printers that take only a maker's own format |
 | New text | Horizontal only. Thai, Lao, Khmer and Myanmar lines break at spaces or, in words too long for a line, between syllables, because there is no dictionary. Variable fonts are used in their default form, and Apple's own layout tables (`morx`, `kerx`) aren't read |
 | Embedding Type 1 | The whole font is embedded, and one embedded font shows up to 255 different glyphs |
 | Text without an embedded font | One weight per script, and Chinese, Japanese and Korean in a sans-serif style only. Chinese characters take one regional shape, and the rarest ones are missing. Arabic letters stored unjoined are drawn unjoined |
 | PDF/A | Validates, but doesn't convert files to PDF/A. What a machine can't judge, such as whether tags describe the content well, isn't checked |
 | Images | Samples of more than 8 bits are reduced to 8. An image made from a JBIG2 file shows its first page. Our JBIG2 files hold no approximated (lossy) shapes, by design |
-| Repair | A few badly broken files that PDFium opens don't open here |
 
 ## Missing
 
 - Running JavaScript, and XFA forms (PDFium has both as options)
-- Printing, and progressive rendering that can be paused
 - Lossless and hierarchical JPEG, which PDF doesn't allow, and JPEG 2000 that mixes both kinds of block coding in one block
 
 ## How it was checked
 
-`blood test` runs 121 tests. Besides those, the command line tool was run against the public test
+`blood test` runs 145 tests. Besides those, the command line tool was run against the public test
 files of pdf.js (1,134) and PDFium, on 2026-12-25:
 
 | Check | Result |
@@ -66,6 +67,11 @@ files of pdf.js (1,134) and PDFium, on 2026-12-25:
 | First page rendered at 72 dpi, compared with PDFium on 1,362 pages | About 70% differ in under 0.5% of pixels, 85% in under 2%. The larger differences that were looked at were mostly missing Asian fonts or places where PDFium departs from the specification |
 | Files encrypted here to RSA (1024 to 4096 bit), P-256, P-384, P-521 and X25519 certificates, alone and together, with all three ciphers; opened with every recipient's key in pyHanko, and with the RSA keys in PDFBox (2026-12-26) | All open with the right text. PDFBox doesn't support the other key types; PDFium doesn't support certificates at all |
 | Four certificate-encrypted files from PDFBox's own tests, AES-128 and AES-256, with and without readable metadata | All open with the right text |
+| Files of pdf.js, PDFium and PDFBox that PDFium opens (2026-12-30) | All open here |
+| 2,600 files damaged on purpose in ten ways: cut short, bytes changed, tables or markers removed (2026-12-30) | PDFium alone finds pages in 12, and those that were looked at are pages it counts but can't load. This library opens many more than PDFium, such as all 260 without a cross-reference table where PDFium opens 86 |
+| Images of random colours in four real ICC table profiles, compared with PDFium (2026-12-30) | No value more than 2 of 255 apart |
+| First pages of the pdf.js and PDFium files printed as PDF, PostScript and PWG Raster (2026-12-30) | Of 1,437 files, 1,393 print; the rest are encrypted, have no pages or forbid printing. PDFium shows the printed PDF like the original in 94%, and the larger differences that were looked at are form fields, which this check didn't have PDFium draw in the original, annotations not marked for printing and print-only layers. Ghostscript reads every PostScript file without an error. `issue16263.pdf`, which has a soft mask of 151 million pixels, takes minutes or fails as PostScript or raster |
+| Jobs sent to CUPS's printer simulator, `ippeveprinter`, as PDF, PostScript and PWG Raster; the raster read back with CUPS's own library (2026-12-30) | All accepted, with the paper and sides asked for. No physical printer was tried |
 | Brotli: 660 streams from the reference encoder, all qualities and several window sizes (2026-12-30) | All exact |
 | 144 JPEGs from libjpeg-turbo 3: 8 and 12 bits, Huffman and arithmetic coding, sequential and progressive (2026-12-30) | 8-bit pixels identical; 12-bit ones within 1 of 255 in grey and 4 in colour |
 | About 115 high-throughput JPEG 2000 files, from OpenJPH and public test sets, compared with OpenJPEG (2026-12-30) | Lossless ones exact, the others within 3 of 255. One needs Part 2 of the standard, which neither supports |

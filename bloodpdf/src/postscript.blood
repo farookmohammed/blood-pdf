@@ -1,0 +1,363 @@
+/// PostScript for printers: text and shapes as outlines, images as images. A sheet that needs
+/// what PostScript lacks, such as transparency, goes out as one picture instead.
+namespace bloodpdf
+
+const PS_PROLOG: str = r#"/bd { bind def } bind def
+/m { moveto } bd /l { lineto } bd /c { curveto } bd /h { closepath } bd /n { newpath } bd
+/q { gsave } bd /Q { grestore } bd /cm { concat } bd
+/g { setgray } bd /rg { setrgbcolor } bd
+/f { fill } bd /fx { eofill } bd /s { stroke } bd /W { clip newpath } bd /Wx { eoclip newpath } bd
+/pen { setdash setmiterlimit setlinejoin setlinecap setlinewidth } bd
+/G { gsave concat newpath exec fill grestore } bd
+/media { mark exch { setpagedevice } stopped cleartomark } bd
+"#
+
+priv struct PsWriter {
+    out: Vec<u8>
+    gray: bool
+    level2: bool
+    /// The clip in force, as an index into `Drawing.clips`.
+    clip: u64
+    /// Glyph outlines already defined.
+    glyphs: Set<u64>
+}
+
+/// Collects the clip path and colour of what comes next.
+priv fn PsWriter.nums(mut w: PsWriter, v: [f64]) {
+    for x in v {
+        write_num(mut w.out, std.f64.round(fclamp(x, -1.0e7, 1.0e7) * 1.0e4) / 1.0e4)
+        w.out.push(' ')
+    }
+}
+
+/// A matrix keeps more digits, because it can turn small numbers into large ones.
+priv fn PsWriter.matrix(mut w: PsWriter, m: Matrix) {
+    w.out.push('[')
+    for x in m.nums() {
+        write_num(mut w.out, fclamp(x, -1.0e9, 1.0e9))
+        w.out.push(' ')
+    }
+    w.out.push_str("] ")
+}
+
+priv fn PsWriter.path(mut w: PsWriter, p: Path) {
+    let open = false
+    for s in p.segs {
+        match s {
+            .Move(x, y) => {
+                w.nums([x, y])
+                w.out.push_str("m\n")
+                open = true
+            }
+            .Line(x, y) => {
+                w.nums([x, y])
+                w.out.push_str(if open { "l\n" } else { "m\n" })
+                open = true
+            }
+            .Cubic(a, b, c, d, x, y) => {
+                if !open {
+                    w.nums([a, b])
+                    w.out.push_str("m\n")
+                    open = true
+                }
+                w.nums([a, b, c, d, x, y])
+                w.out.push_str("c\n")
+            }
+            .Close => { if open { w.out.push_str("h\n") } }
+        }
+    }
+}
+
+priv fn PsWriter.color(mut w: PsWriter, c: Rgb) {
+    let (r, g, b) = (unit8(c.r), unit8(c.g), unit8(c.b))
+    if w.gray || (r == g && g == b) {
+        w.nums([luma(r, g, b).to_f64() / 255.0])
+        w.out.push_str("g\n")
+    } else {
+        w.nums([c.r, c.g, c.b])
+        w.out.push_str("rg\n")
+    }
+}
+
+/// Makes clip `n` the current one. The page keeps one saved state below any clip.
+priv fn PsWriter.set_clip(mut w: PsWriter, d: Drawing, n: u64) {
+    if n == w.clip || n >= d.clips.len() { return }
+    if w.clip != 0 { w.out.push_str("Q\n") }
+    w.clip = n
+    if n == 0 { return }
+    w.out.push_str("q\n")
+    let chain: Vec<u64> = []
+    let i = n
+    while i != 0 && chain.len() < 10_000 {
+        chain.push(i)
+        i = d.clips[i].parent
+    }
+    chain.reverse()
+    for k in chain {
+        w.out.push_str("n\n")
+        w.path(d.clips[k].path)
+        // An empty path clips everything away.
+        w.out.push_str(if d.clips[k].even_odd { "Wx\n" } else { "W\n" })
+    }
+}
+
+/// Whether PostScript has the means for an object painted like this.
+priv fn plain_look(k: Look) -> bool {
+    k.fill_alpha >= 0.999 && k.stroke_alpha >= 0.999 && k.blend is .Normal && k.mask is .None && k.transfer is .None && k.fill.pattern is .None && k.stroke.pattern is .None
+}
+
+/// The sheets as a PostScript document.
+fn Doc.print_postscript(d: Doc, sheets: [SheetSide], o: PrintOptions) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let (bw, bh): (f64, f64) = (0.0, 0.0)
+    for s in sheets {
+        bw = fmax(bw, s.width)
+        bh = fmax(bh, s.height)
+    }
+    out.push_str("%!PS-Adobe-3.0\n%%Creator: bloodpdf\n%%LanguageLevel: ")
+    out.push_str(if o.level2 { "2\n" } else { "3\n" })
+    out.push_str("%%Pages: ${sheets.len()}\n%%PageOrder: Ascend\n%%BoundingBox: 0 0 ${std.f64.ceil(bw).to_i64()} ${std.f64.ceil(bh).to_i64()}\n")
+    out.push_str("%%DocumentData: Clean7Bit\n%%EndComments\n%%BeginProlog\n")
+    out.push_str("/bloodpdf 2000 dict def bloodpdf begin\n")
+    out.push_str(PS_PROLOG)
+    out.push_str("end\n%%EndProlog\n")
+    let i: u64 = 0
+    // Copies share what was made for the first one.
+    let made: Vec<Vec<u8>> = []
+    for s in sheets {
+        let body: Vec<u8> = []
+        let known = false
+        for k in 0..i {
+            if !known && same_side(sheets[k], s) {
+                body = made[k].clone()
+                known = true
+            }
+        }
+        if !known { body = d.postscript_side(s, o)? }
+        i += 1
+        out.push_str("%%Page: $i $i\n%%PageBoundingBox: 0 0 ${std.f64.ceil(s.width).to_i64()} ${std.f64.ceil(s.height).to_i64()}\n%%BeginPageSetup\n")
+        out.push_str("bloodpdf begin\n<< /PageSize [")
+        write_num(mut out, s.width)
+        out.push(' ')
+        write_num(mut out, s.height)
+        out.push_str("] ")
+        if o.sides is .One && !o.booklet { out.push_str("/Duplex false ") } else {
+            let short = o.sides is .ShortEdge || o.booklet && !(o.sides is .LongEdge)
+            out.push_str("/Duplex true /Tumble ${if short { "true" } else { "false" }} ")
+        }
+        out.push_str(">> media\n%%EndPageSetup\nsave\n")
+        out.push_bytes(body)
+        out.push_str("restore\nshowpage\nend\n%%PageTrailer\n")
+        made.push(move body)
+    }
+    out.push_str("%%Trailer\n%%EOF\n")
+    out
+}
+
+priv fn same_side(a: SheetSide, b: SheetSide) -> bool {
+    if a.pages.len() != b.pages.len() || a.width != b.width || a.height != b.height { return false }
+    for i in 0..a.pages.len() { if a.pages[i].page != b.pages[i].page || a.pages[i].matrix != b.pages[i].matrix { return false } }
+    true
+}
+
+priv fn Doc.postscript_side(d: Doc, s: SheetSide, o: PrintOptions) -> Vec<u8> fails { Error } {
+    let it = d.print_interp(o)
+    it.run_side(d, s, o, Matrix {})
+    let w = PsWriter { out: [], gray: o.gray, level2: o.level2, clip: 0, glyphs: Set.new() }
+    if w.items(d, it) {
+        w.set_clip(it.out, 0)
+        return w.out.clone()
+    }
+    // The whole side as a picture.
+    let r = d.render_side(s, o)?
+    let p = PsWriter { out: [], gray: o.gray, level2: o.level2, clip: 0, glyphs: Set.new() }
+    p.image(r.w, r.h, r.n, r.data, Matrix.new(s.width, 0.0, 0.0, s.height, 0.0, 0.0), false, false)
+    p.out.clone()
+}
+
+/// Writes every object; false as soon as one needs more than PostScript has.
+priv fn PsWriter.items(mut w: PsWriter, d: Doc, it: Interp) -> bool {
+    for item in it.out.items {
+        match item {
+            .Path { path, ctm, fill, even_odd, stroke, line, look } => {
+                if !plain_look(look) { return false }
+                w.set_clip(it.out, look.clip)
+                if fill {
+                    w.color(look.fill.rgb)
+                    w.out.push_str("n\n")
+                    w.path(path.transform(ctm))
+                    w.out.push_str(if even_odd { "fx\n" } else { "f\n" })
+                }
+                if stroke { w.stroke(path, ctm, line, look.stroke.rgb) }
+            }
+            .Text { run, ctm, line, look } => {
+                if run.type3 || run.mode == 3 || run.mode == 7 { continue }
+                if !plain_look(look) { return false }
+                w.set_clip(it.out, look.clip)
+                let m = run.mode % 4
+                if m == 0 || m == 2 { w.color(look.fill.rgb) }
+                for g in run.glyphs {
+                    let p = it.out.fonts[run.font].outline(g.char)
+                    if p.is_empty() { continue }
+                    if m == 0 || m == 2 { w.glyph(run.font, g, p) }
+                    if m == 1 || m == 2 {
+                        if ctm.invert() is .Some(inv) { w.stroke(p.transform(g.matrix.then(inv)), ctm, line, look.stroke.rgb) }
+                        if m == 2 { w.color(look.fill.rgb) }
+                    }
+                }
+            }
+            .Image { image, res, ctm, look } => {
+                if !plain_look(look) { return false }
+                let .Stream(s) = d.resolve(image) else { continue }
+                w.set_clip(it.out, look.clip)
+                if w.jpeg(d, s, ctm) { continue }
+                let q = try d.load_image(s, res)
+                let .Ok(p) = move q else { continue }
+                if p.w == 0 || p.h == 0 { continue }
+                if p.stencil {
+                    w.color(look.fill.rgb)
+                    let b = Bitmap.new(p.w, p.h)
+                    for i in 0..p.alpha.len() { b.px[i] = if p.alpha[i] >= 128 { 1 } else { 0 } }
+                    w.image(p.w, p.h, 1, b.packed(false), ctm, true, p.smooth)
+                    continue
+                }
+                for a in p.alpha { if a != 255 { return false } }
+                let gray = true
+                for i in 0..p.w * p.h { if p.rgb[i * 3] != p.rgb[i * 3 + 1] || p.rgb[i * 3] != p.rgb[i * 3 + 2] {
+                    gray = false
+                    break
+                } }
+                if gray || w.gray {
+                    let v: Vec<u8> = Vec.with_capacity<u8>(p.w * p.h)
+                    for i in 0..p.w * p.h { v.push(luma(p.rgb[i * 3], p.rgb[i * 3 + 1], p.rgb[i * 3 + 2])) }
+                    w.image(p.w, p.h, 1, v, ctm, false, p.smooth)
+                } else { w.image(p.w, p.h, 3, p.rgb, ctm, false, p.smooth) }
+            }
+            .Shading { .. } => return false
+            .GroupStart { look, .. } => { if !plain_look(look) { return false } }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn PsWriter.stroke(mut w: PsWriter, p: Path, ctm: Matrix, line: LineStyle, c: Rgb) {
+    if ctm.invert() is .None { return }
+    w.color(c)
+    w.out.push_str("q ")
+    w.matrix(ctm)
+    w.out.push_str("cm n\n")
+    // User space can be tiny or huge, so its coordinates keep all their digits.
+    for s in p.segs {
+        let (v, op): (Vec<f64>, str) = match s {
+            .Move(x, y) => ([x, y], "m\n")
+            .Line(x, y) => ([x, y], "l\n")
+            .Cubic(a, b, e, f, x, y) => ([a, b, e, f, x, y], "c\n")
+            .Close => ([], "h\n")
+        }
+        for x in v {
+            write_num(mut w.out, fclamp(x, -1.0e9, 1.0e9))
+            w.out.push(' ')
+        }
+        w.out.push_str(op)
+    }
+    write_num(mut w.out, line.width)
+    w.out.push_str(" ${line.cap} ${line.join} ")
+    write_num(mut w.out, fmax(line.miter, 1.0))
+    w.out.push_str(" [")
+    // Older interpreters take at most 11 entries.
+    if line.dash.len() <= 11 { for x in line.dash {
+        write_num(mut w.out, x)
+        w.out.push(' ')
+    } }
+    w.out.push_str("] ")
+    write_num(mut w.out, line.phase)
+    w.out.push_str(" pen s Q\n")
+}
+
+/// Fills a glyph, defining its outline the first time.
+priv fn PsWriter.glyph(mut w: PsWriter, font: u64, g: Glyph, p: Path) {
+    let key = (font << 40) | (g.char.gid.to_u64() << 16) | (g.char.code.to_u64() & 0xFFFF)
+    if w.glyphs.insert(key) {
+        // In thousandths of the em, where four decimals are plenty.
+        w.out.push_str("/g$key {\n")
+        w.path(p.transform(Matrix.scale(1000.0, 1000.0)))
+        w.out.push_str("} bd\n")
+    }
+    w.out.push_str("//g$key ")
+    w.matrix(Matrix.scale(0.001, 0.001).then(g.matrix))
+    w.out.push_str("G\n")
+}
+
+/// Passes a JPEG on as it is, when the printer will read its colours the same way.
+priv fn PsWriter.jpeg(mut w: PsWriter, d: Doc, s: Stream, ctm: Matrix) -> bool {
+    let m: view Dict = s.dict
+    if w.gray || m.has("SMask") || m.has("Mask") || m.has("Decode") || d.get_bool(m, "ImageMask", false) { return false }
+    let n: u64 = match d.get_name(m, "ColorSpace") { "DeviceGray" => 1, "DeviceRGB" => 3, _ => 0 }
+    if n == 0 { return false }
+    let r = d.decode_bytes(s) catch { _ => return false }
+    if r.image_filter != "DCTDecode" || r.parms.has("ColorTransform") { return false }
+    let .Some(f) = jpeg_shape(r.data) else { return false }
+    // Progressive files need Level 3, and even there not every printer has it.
+    if !f.baseline || f.n != n { return false }
+    w.start_image(f.w, f.h, n, ctm, d.get_bool(m, "Interpolate", false))
+    w.finish_image("/DCTDecode filter", "image", r.data)
+    true
+}
+
+priv struct JpegShape { w: u64, h: u64, n: u64, baseline: bool }
+
+/// The size a JPEG's frame header gives.
+priv fn jpeg_shape(d: [u8]) -> Option<JpegShape> {
+    let i: u64 = 2
+    while i + 9 < d.len() {
+        if d[i] != 0xFF { return .None }
+        let k = d[i + 1]
+        if k == 0xFF {
+            i += 1
+            continue
+        }
+        if k >= 0xC0 && k <= 0xCF && k != 0xC4 && k != 0xC8 && k != 0xCC {
+            let f = JpegShape { w: u16_at(d, i + 7), h: u16_at(d, i + 5), n: d[i + 9].to_u64(), baseline: k <= 0xC1 && d[i + 4] == 8 }
+            return if f.w > 0 && f.h > 0 { .Some(f) } else { .None }
+        }
+        if k == 0xDA || k == 0xD9 { return .None }
+        i += 2 + u16_at(d, i + 2)
+    }
+    .None
+}
+
+/// Eight-bit samples, or one-bit ones for a stencil, on the unit square of `ctm`.
+priv fn PsWriter.image(mut w: PsWriter, iw: u64, ih: u64, n: u64, data: [u8], ctm: Matrix, stencil: bool, smooth: bool) {
+    if stencil {
+        w.out.push_str("q ")
+        w.matrix(ctm)
+        w.out.push_str("cm\n<< /ImageType 1 /Width $iw /Height $ih /BitsPerComponent 1 /Decode [1 0] /ImageMatrix [$iw 0 0 -$ih 0 $ih] ")
+    } else { w.start_image(iw, ih, n, ctm, smooth) }
+    let how = if stencil { "imagemask" } else { "image" }
+    if w.level2 { w.finish_image("/RunLengthDecode filter", how, run_length_encode(data)) } else { w.finish_image("/FlateDecode filter", how, deflate(data)) }
+}
+
+priv fn PsWriter.start_image(mut w: PsWriter, iw: u64, ih: u64, n: u64, ctm: Matrix, smooth: bool) {
+    w.out.push_str("q ")
+    w.matrix(ctm)
+    w.out.push_str(if n == 1 { "cm /DeviceGray setcolorspace\n" } else { "cm /DeviceRGB setcolorspace\n" })
+    w.out.push_str("<< /ImageType 1 /Width $iw /Height $ih /BitsPerComponent 8 /Decode [${if n == 1 { "0 1" } else { "0 1 0 1 0 1" }}] /ImageMatrix [$iw 0 0 -$ih 0 $ih] /Interpolate ${if smooth { "true" } else { "false" }}\n")
+}
+
+/// The data follows in the file itself. What the image operator leaves of it is read away,
+/// so that it isn't taken for a program.
+priv fn PsWriter.finish_image(mut w: PsWriter, filter: str, how: str, data: [u8]) {
+    w.out.push_str("/DataSource currentfile /ASCII85Decode filter dup /src exch def $filter >>\n{ $how src flushfile Q } exec\n")
+    let text = ascii85_encode(data)
+    let i: u64 = 0
+    while i < text.len() {
+        let end = std.num.min(i + 76, text.len())
+        // `~>` must stay in one piece, and a line mustn't look like a comment.
+        if end + 1 == text.len() { end = text.len() }
+        if text[i] == '%' { w.out.push(' ') }
+        w.out.push_bytes(text.view_of()[i..end])
+        w.out.push(10)
+        i = end
+    }
+}

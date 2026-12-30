@@ -41,6 +41,8 @@ to a certificate, key=FILE.pem with the private key and certificate, or key= twi
   signatures IN                check digital signatures
   validate IN [LEVEL]          check PDF/A conformance: 1a 1b 2a 2b 2u 3a 3b 3u 4 4e 4f
   sign IN OUT KEY.pem [FIELD] [REASON]   sign with an RSA or EC key and its certificate
+  print IN TO [SETTING...]     lay out pages and print them to a file or a printer
+  printer URI                  what a network printer can do
   convert IN OUT               image to .png, .jpg, .jp2, .jb2, .ppm or .g4 (raw fax rows);
                                a quality from 1 to 100 may follow for .jpg and .jp2
 "#
@@ -67,7 +69,7 @@ priv fn jpx_options(q: str) -> bloodpdf.JpxOptions {
     bloodpdf.JpxOptions { lossless: v < 1, quality: v }
 }
 
-priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
+priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage, PrinterError } {
     let a: Vec<str> = []
     let pass = Access { pass: "", key: [] }
     for x in all {
@@ -131,7 +133,15 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
         validate(std.sys.Fs.read(a[1])?, if n > 2 { a[2] } else { "" })?
         return
     }
+    if cmd == "printer" {
+        show_printer(a[1])?
+        return
+    }
     let d = read(a[1], pass)?
+    if cmd == "print" {
+        print_to(d, a)?
+        return
+    }
     if cmd == "info" {
         say("version ${d.version.0}.${d.version.1}")?
         say("pages ${d.page_count()}")?
@@ -219,13 +229,14 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
     else if !run_more(a, mut d)? { fail Usage {} }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns } {
     try {
         run(std.os.args())?
         0
     } catch {
         Usage { .. } => {
             std.sys.Stdio.eprintln(USAGE)
+            std.sys.Stdio.eprintln(PRINT_USAGE)
             2
         }
         std.sys.IoError { path, kind } => {
@@ -234,6 +245,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Rand
         }
         std.os.Errno { .. } => {
             std.sys.Stdio.eprintln("bloodpdf: no random numbers available")
+            1
+        }
+        PrinterError { why } => {
+            std.sys.Stdio.eprintln("bloodpdf: $why")
             1
         }
         bloodpdf.Error.NotRecipient(who) => {
