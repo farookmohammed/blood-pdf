@@ -6,6 +6,8 @@ pub struct RenderOptions {
     /// The paper; `None` leaves the page transparent.
     pub background: Option<Rgb> = .Some(Rgb { r: 1.0, g: 1.0, b: 1.0 })
     pub annotations: bool = true
+    /// As on paper: what is set to print shows, what is only for the screen doesn't.
+    pub printing: bool = false
     /// Fonts for text whose own font isn't embedded.
     pub fallbacks: Vec<Fallback> = []
 }
@@ -56,36 +58,6 @@ struct Renderer {
     depth: u64
 }
 
-/// Renders a page. Damaged or unsupported parts are left out; only an impossible page size fails.
-pub fn Doc.render(d: Doc, page: Id, o: RenderOptions) -> Raster fails { Error } {
-    let (pw, ph) = d.page_size(page)
-    let k = o.dpi / 72.0
-    let w = std.f64.ceil(fmax(pw * k - 0.001, 1.0))
-    let h = std.f64.ceil(fmax(ph * k - 0.001, 1.0))
-    if !(w < 60000.0 && h < 60000.0 && w * h < 250.0e6) { fail .Limit("page of $w x $h pixels") }
-    let it = Interp.new(d, o.fallbacks.clone())
-    let ctm = d.page_matrix(page).then(Matrix.new(w / pw, 0.0, 0.0, -h / ph, 0.0, h))
-    it.run_page(d, page, ctm)
-    if o.annotations { it.run_annotations(d, page, ctm) }
-    let items = std.mem.replace(mut it.out.items, [])
-    let bx = Box2 { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() }
-    let base = Layer.new(bx)
-    if o.background is .Some(c) {
-        let v: [u8; 4] = [unit8(c.r), unit8(c.g), unit8(c.b), 255]
-        for i in 0..base.px.len() { base.px[i] = v[i % 4] }
-    }
-    let r = Renderer { layers: [base], looks: [], clips: Map.new(), softs: Map.new(), outlines: Map.new(), page: bx, depth: 0 }
-    r.draw(d, mut it, items)
-    let n = bx.width() * bx.height()
-    let out = Raster.new(bx.width(), bx.height(), 3)
-    for i in 0..n { for c in 0..3 { out.data[i * 3 + c] = r.layers[0].px[i * 4 + c] } }
-    if o.background is .None {
-        out.alpha = Vec.filled(n, 0)
-        for i in 0..n { out.alpha[i] = r.layers[0].px[i * 4 + 3] }
-    }
-    out
-}
-
 /// Runs a stream on its own and returns what it draws. Its clips, fonts and so on join `it.out`.
 priv fn Interp.capture(mut it: Interp, d: Doc, s: Stream, ctm: Matrix, color: Option<Rgb>, as_form: bool) -> Vec<Item> {
     let items = std.mem.replace(mut it.out.items, [])
@@ -104,48 +76,51 @@ priv fn Interp.capture(mut it: Interp, d: Doc, s: Stream, ctm: Matrix, color: Op
     std.mem.replace(mut it.out.items, items)
 }
 
-fn Renderer.draw(mut r: Renderer, d: Doc, mut it: Interp, items: Vec<Item>) {
+priv fn Renderer.draw(mut r: Renderer, d: Doc, mut it: Interp, items: Vec<Item>) {
     let bottom = r.layers.len()
-    for i in items {
-        match i {
-            .Path { path, ctm, fill, even_odd, stroke, line, look } => {
-                if fill {
-                    let ps = path.transform(ctm).flatten(0.1)
-                    let lim = r.clip(it, look.clip).bx
-                    let m = fill_polys(ps, even_odd, lim)
-                    r.paint(d, mut it, m, look, look.fill, look.fill_alpha)
-                    // A shape with no width still shows as a hairline.
-                    if !stroke { for p in ps {
-                        if poly_bounds([p.clone()]) is .Some(b) {
-                            if (b.width() < 0.01) != (b.height() < 0.01) {
-                                let q = Path.new()
-                                q.move_to(b.x0, b.y0)
-                                q.line_to(b.x1, b.y1)
-                                let t = fill_polys(stroke_polys(q, LineStyle { width: 0.0, dash: [] }, Matrix {}), false, lim)
-                                r.paint(d, mut it, t, look, look.fill, look.fill_alpha)
-                            }
-                        }
-                    } }
-                }
-                if stroke {
-                    let m = fill_polys(stroke_polys(path, line, ctm), false, r.clip(it, look.clip).bx)
-                    r.paint(d, mut it, m, look, look.stroke, look.stroke_alpha)
-                }
-            }
-            .Text { run, ctm, line, look } => r.text(d, mut it, run, ctm, line, look)
-            .Image { image, res, ctm, look } => r.image(d, mut it, image, res, ctm, look)
-            .Shading { shading, res, ctm, look } => {
-                let bx = r.clip(it, look.clip).bx
-                if bx.empty() { continue }
-                let l = try d.paint_shading(shading, res, ctm, bx, false)
-                if move l is .Ok(x) { r.paint_layer(d, mut it, x, look, look.fill_alpha) }
-            }
-            .GroupStart { isolated, knockout, look } => r.open_group(it, isolated, knockout, look)
-            .GroupEnd => { if r.layers.len() > bottom { r.close_group(d, mut it) } }
-            _ => {}
-        }
-    }
+    for i in items { r.draw_item(d, mut it, i, bottom) }
     while r.layers.len() > bottom { r.close_group(d, mut it) }
+}
+
+/// Paints one object. `bottom` is how many layers there were before the first one.
+fn Renderer.draw_item(mut r: Renderer, d: Doc, mut it: Interp, item: Item, bottom: u64) {
+    match item {
+        .Path { path, ctm, fill, even_odd, stroke, line, look } => {
+            if fill {
+                let ps = path.transform(ctm).flatten(0.1)
+                let lim = r.clip(it, look.clip).bx
+                let m = fill_polys(ps, even_odd, lim)
+                r.paint(d, mut it, m, look, look.fill, look.fill_alpha)
+                // A shape with no width still shows as a hairline.
+                if !stroke { for p in ps {
+                    if poly_bounds([p.clone()]) is .Some(b) {
+                        if (b.width() < 0.01) != (b.height() < 0.01) {
+                            let q = Path.new()
+                            q.move_to(b.x0, b.y0)
+                            q.line_to(b.x1, b.y1)
+                            let t = fill_polys(stroke_polys(q, LineStyle { width: 0.0, dash: [] }, Matrix {}), false, lim)
+                            r.paint(d, mut it, t, look, look.fill, look.fill_alpha)
+                        }
+                    }
+                } }
+            }
+            if stroke {
+                let m = fill_polys(stroke_polys(path, line, ctm), false, r.clip(it, look.clip).bx)
+                r.paint(d, mut it, m, look, look.stroke, look.stroke_alpha)
+            }
+        }
+        .Text { run, ctm, line, look } => r.text(d, mut it, run, ctm, line, look)
+        .Image { image, res, ctm, look } => r.image(d, mut it, image, res, ctm, look)
+        .Shading { shading, res, ctm, look } => {
+            let bx = r.clip(it, look.clip).bx
+            if bx.empty() { return }
+            let l = try d.paint_shading(shading, res, ctm, bx, false)
+            if move l is .Ok(x) { r.paint_layer(d, mut it, x, look, look.fill_alpha) }
+        }
+        .GroupStart { isolated, knockout, look } => r.open_group(it, isolated, knockout, look)
+        .GroupEnd => { if r.layers.len() > bottom { r.close_group(d, mut it) } }
+        _ => {}
+    }
 }
 
 // Clips and masks.
@@ -305,7 +280,7 @@ priv fn Renderer.open_group(mut r: Renderer, it: Interp, isolated: bool, knockou
     r.looks.push(own)
 }
 
-priv fn Renderer.close_group(mut r: Renderer, d: Doc, mut it: Interp) {
+fn Renderer.close_group(mut r: Renderer, d: Doc, mut it: Interp) {
     if r.layers.len() == 0 || r.looks.len() == 0 { return }
     let l = r.layers.pop() ?? Layer.new(r.page)
     let look = r.looks[r.looks.len() - 1]

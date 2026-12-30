@@ -1,0 +1,137 @@
+/// Rendering in steps, so that a program can show a page while it is being drawn, react to its
+/// user in between, or give up.
+namespace bloodpdf
+
+/// A page being rendered. Every call needs the document it was started with, unchanged.
+///
+/// Steps end between two operators or two objects. One image, pattern or soft mask is never
+/// split, so those can make a single step long.
+pub struct RenderJob {
+    priv it: Interp
+    priv r: Renderer
+    /// Content streams still being read.
+    priv frames: Vec<Frame>
+    /// The size of the page's own content, to tell how far reading has got.
+    priv size: u64
+    priv items: Vec<Item>
+    priv next: u64
+    /// Annotations not yet read.
+    priv annots: Vec<Obj>
+    priv page: Id
+    priv ctm: Matrix
+    priv opaque: bool
+    priv phase: Phase
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Reading, Annotations, Painting, Done }
+
+/// Painting one object counts as much as reading this many operators.
+const OBJECT_COST: u64 = 20
+
+/// Renders a page. Damaged or unsupported parts are left out; only an impossible page size fails.
+pub fn Doc.render(d: Doc, page: Id, o: RenderOptions) -> Raster fails { Error } {
+    let j = d.start_render(page, o)?
+    while !j.step(d, 1_000_000) {}
+    j.image()
+}
+
+/// Gets a page ready to be rendered with `step` or `run`.
+pub fn Doc.start_render(d: Doc, page: Id, o: RenderOptions) -> RenderJob fails { Error } {
+    let (pw, ph) = d.page_size(page)
+    let k = o.dpi / 72.0
+    let w = std.f64.ceil(fmax(pw * k - 0.001, 1.0))
+    let h = std.f64.ceil(fmax(ph * k - 0.001, 1.0))
+    if !(w < 60000.0 && h < 60000.0 && w * h < 250.0e6) { fail .Limit("page of $w x $h pixels") }
+    let it = Interp.new(d, o.fallbacks.clone())
+    if o.printing { it.set_printing(d) }
+    let ctm = d.page_matrix(page).then(Matrix.new(w / pw, 0.0, 0.0, -h / ph, 0.0, h))
+    let bx = Box2 { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() }
+    let base = Layer.new(bx)
+    if o.background is .Some(c) {
+        let v: [u8; 4] = [unit8(c.r), unit8(c.g), unit8(c.b), 255]
+        for i in 0..base.px.len() { base.px[i] = v[i % 4] }
+    }
+    let r = Renderer { layers: [], looks: [], clips: Map.new(), softs: Map.new(), outlines: Map.new(), page: bx, depth: 0 }
+    r.layers.push(move base)
+    let annots: Vec<Obj> = []
+    if o.annotations { if d.dict_at(page) is .Some(m) { if d.get_arr(m, "Annots") is .Some(xs) { annots = xs.to_vec() } } }
+    it.start(ctm)
+    let data = d.page_content(page)
+    let size = data.len()
+    let first = it.frame(move data, d.page_resources(page), 0)
+    let frames: Vec<Frame> = []
+    frames.push(move first)
+    RenderJob { it, r, frames, size, items: [], next: 0, annots, page, ctm, opaque: o.background is .Some(_), phase: .Reading }
+}
+
+/// Goes on for about `amount` operators' worth of work. True once the page is finished.
+pub fn RenderJob.step(mut j: RenderJob, d: Doc, amount: u64) -> bool {
+    let left = std.num.max(amount, 1)
+    while left > 0 && !(j.phase is .Done) {
+        match j.phase {
+            .Reading => {
+                if j.it.advance(d, mut j.frames, mut left) {
+                    j.annots.reverse()
+                    j.phase = .Annotations
+                }
+            }
+            .Annotations => {
+                let a = j.annots.pop() catch { _ => Obj.Null }
+                if a is .Null && j.annots.len() == 0 {
+                    j.items = std.mem.replace(mut j.it.out.items, [])
+                    j.phase = .Painting
+                } else {
+                    j.it.annotation(d, a, j.ctm)
+                    left = spend(left)
+                }
+            }
+            .Painting => {
+                if j.next < j.items.len() {
+                    j.r.draw_item(d, mut j.it, j.items[j.next], 1)
+                    j.next += 1
+                    left = spend(left)
+                } else {
+                    while j.r.layers.len() > 1 { j.r.close_group(d, mut j.it) }
+                    j.phase = .Done
+                }
+            }
+            .Done => {}
+        }
+    }
+    j.phase is .Done
+}
+
+priv fn spend(left: u64) -> u64 { if left > OBJECT_COST { left - OBJECT_COST } else { 0 } }
+
+/// Goes on until the page is finished or `pause` says to stop, which it is asked after every
+/// little bit of work. True once the page is finished.
+pub fn RenderJob.run(mut j: RenderJob, d: Doc, pause: () -> bool) -> bool {
+    while !j.step(d, OBJECT_COST) { if pause() { return false } }
+    true
+}
+
+pub fn RenderJob.finished(j: RenderJob) -> bool { j.phase is .Done }
+
+/// How much is done, from 0 to 1. Reading the page counts as the first fifth.
+pub fn RenderJob.progress(j: RenderJob) -> f64 {
+    match j.phase {
+        .Reading => if j.frames.len() > 0 && j.size > 0 { 0.2 * j.frames[0].at.to_f64() / j.size.to_f64() } else { 0.0 }
+        .Annotations => 0.2
+        .Painting => 0.2 + 0.8 * j.next.to_f64() / std.num.max(j.items.len(), 1).to_f64()
+        .Done => 1.0
+    }
+}
+
+/// The page as far as it is drawn. A transparency group shows once all of it is there.
+pub fn RenderJob.image(j: RenderJob) -> Raster {
+    let l: view Layer = j.r.layers[0]
+    let n = l.bx.width() * l.bx.height()
+    let out = Raster.new(l.bx.width(), l.bx.height(), 3)
+    for i in 0..n { for c in 0..3 { out.data[i * 3 + c] = l.px[i * 4 + c] } }
+    if !j.opaque {
+        out.alpha = Vec.filled(n, 0)
+        for i in 0..n { out.alpha[i] = l.px[i * 4 + 3] }
+    }
+    out
+}
