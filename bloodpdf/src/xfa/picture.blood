@@ -850,10 +850,9 @@ fn Dom.write_number(d: Dom, value: str, pattern: str, l: Language) -> Option<str
     let left = marks(f.p[..f.dot])
     let right = if f.dot < f.p.len() { marks(f.p[f.dot + 1..]) } else { [] }
     let power: i64 = 0
-    if f.power {
-        let room: u64 = 0
-        for m in left { if m.c == 57 || m.c == 122 || m.c == 90 { room += 1 } }
-        if room == 0 { room = 1 }
+    let room: u64 = 0
+    for m in left { if m.c == 57 || m.c == 122 || m.c == 90 { room += 1 } }
+    if f.power && room > 0 {
         let zero = true
         for c in r.whole { if c != 48 { zero = false } }
         for c in r.part { if c != 48 { zero = false } }
@@ -916,13 +915,14 @@ fn Dom.write_number(d: Dom, value: str, pattern: str, l: Language) -> Option<str
         }
         out = "$one$out"
     }
-    if at > 0 {
+    if at > 0 || (room == 0 && f.power) {
         // Too long for the pattern: written plainly.
         out = ""
         for i in 0..r.whole.len() {
             if i > 0 && (r.whole.len() - i) % 3 == 0 { out.push(lang.group) }
             bloodpdf.push_cp(mut out, r.whole[i])
         }
+        if out == "" { out = "0" }
         if r.part.len() > 0 { out.push("${lang.point}${text_of(r.part)}") }
         return .Some(if r.minus { "${lang.minus}$out" } else { out })
     }
