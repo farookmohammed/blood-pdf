@@ -18,6 +18,9 @@ end up in every program that uses the package. Keep these notices when you distr
 | Presentation forms (`forms.blood`) | Unicode Character Database | Unicode License v3, https://www.unicode.org/license.txt |
 | Brotli's dictionary, word transforms and context table (`brotli.blood`) | google/brotli | MIT, below |
 | High-throughput JPEG 2000 code tables (`htj2k.blood`) | OpenJPH | BSD-2-Clause, below |
+| XFA element and attribute tables (`xfa/schema_data.blood`) and locale data (`xfa/locale_data.blood`) | PDFium | BSD-3-Clause, below |
+| PDF417 bar patterns (`barcode_data.blood`) | ISO/IEC 15438, as listed in PDFium's copy of ZXing and Barcode4J | Apache-2.0, https://www.apache.org/licenses/LICENSE-2.0 |
+| Normalization tables of JavaScript strings (`js/normal.blood`) | Unicode Character Database | Unicode License v3, below |
 | CMYK conversion coefficients (`color.blood`) | pdf.js, Mozilla Foundation | Apache-2.0, https://www.apache.org/licenses/LICENSE-2.0 |
 
 `pdfa_fixtures.blood`, used only by the tests, holds unchanged files of the
@@ -37,6 +40,9 @@ drawn for this purpose, and its private keys are throwaway test keys.
 and one, `simple_dec_irv97_64x64_yuv.jph`, from
 [jp2k_test_codestreams](https://github.com/aous72/jp2k_test_codestreams), copyright 2022 Aous Naman,
 under the same BSD-2-Clause terms as OpenJPH below.
+
+`js/calc_cases_tests.blood` and `xfa/picture_tests.blood`, also only for the tests, hold cases from
+PDFium's own tests, under the BSD-3-Clause license below.
 
 `text_fixtures.blood`, also only for the tests, holds parts of twelve Noto fonts (Sans, Naskh Arabic,
 and Sans for Hebrew, Devanagari, Bengali, Tamil, Khmer, Myanmar, Thai, Sinhala, Balinese and Syriac)

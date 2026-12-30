@@ -111,6 +111,30 @@ for s in f.signatures() {
 }
 ```
 
+Scripts and XFA forms need a `Session`, which holds the open document. It runs the scripts that
+belong to what you do, and lists what they ask for:
+
+```blood
+let s = bloodpdf.Session.new(d, bloodpdf.SessionOptions { now: ms_since_1970, answers: ["Ann"] })
+s.open()                                            // the scripts of opening
+s.fill("order.count", ["3"])?                       // checks, formats and calculates
+s.press("order.send", 0)?                           // or mouse_down, typing, key …
+let total = s.value("order.total")
+for e in s.events() { log(e.show()) }               // alerts, mails, printing, console …
+s.wait(1000.0)                                      // lets timers run
+let filled = s.close().save(bloodpdf.SaveOptions {})?
+```
+
+`s.flatten()` turns the form into plain pages, which can then be rendered or read like any others.
+Opening a document without a `Session` never runs a script.
+
+Barcodes go on a page or into a picture:
+
+```blood
+let b = bloodpdf.make_barcode(.Qr, "https://example.com", bloodpdf.BarcodeOptions {})?
+c.barcode(b, 72.0, 600.0, 90.0, 90.0)               // or b.picture(4, 120)
+```
+
 The library knows neither the time nor the network. Pass the current date in `now`, and
 certificate revocation lists and OCSP answers in `crls` and `ocsps`. `ocsp_request` and
 `timestamp_request` write what to send to a certificate's issuer or a time stamp authority.
@@ -133,6 +157,9 @@ blood build --release -o bpdf
 ./bpdf signatures out.pdf roots=roots.pem online=yes
 ./bpdf validate in.pdf 2b               # PDF/A; the level is optional
 ./bpdf topdfa in.pdf out.pdf 2b         # fonts for text without one may follow
+./bpdf script in.pdf out.pdf order.count=3 press=order.send flatten
+./bpdf xfa in.pdf form.xdp              # the XFA form as XML
+./bpdf barcode code.png qr "some text"  # or a .pdf
 ./bpdf print in.pdf out.ps nup=2x2 paper=a4
 ./bpdf print in.pdf ipp://printer.local/ipp/print pages=1-4 sides=long
 ./bpdf printer ipp://printer.local/ipp/print
@@ -146,7 +173,7 @@ blood test
 
 The tests need nothing but the compiler. They check the code against published vectors and
 against files made by other programs (libjpeg, OpenJPEG, OpenJPH, libtiff, jbig2enc, Brotli,
-ReportLab, qpdf, PDFium, pyHanko, PDFBox, OpenSSL, Little CMS), which are stored in the
+ReportLab, qpdf, PDFium, pyHanko, PDFBox, OpenSSL, Little CMS, Pillow, Node.js, zxing-cpp), which are stored in the
 `*_fixtures.blood` files of `bloodpdf/src/data`. The certificate chain tests are NIST's (PKITS).
 The PDF/A tests use files of the veraPDF corpus, in
 `pdfa_fixtures.blood`.
@@ -178,6 +205,10 @@ release, and creates the release first if there is none.
 | `path` `function` `color` `icc` `content` `interp` `scan` `shading` `render` `progress` | Content streams and rendering |
 | `canvas` `annot` `annot_draw` `forms` `nav` `docinfo` `xml` | Drawing, annotations, forms, bookmarks, metadata |
 | `print` `postscript` `pwg` `ipp` | Printing |
+| `session` | Documents with scripts and XFA forms, in use |
+| `js/*` | The JavaScript engine, and the objects that PDF scripts use |
+| `xfa/*` | XFA forms: the template and data, paths, FormCalc, picture clauses, layout, drawing |
+| `barcode` `picturefile` | Barcodes; BMP, GIF and TIFF files |
 | `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |
 | `to_pdfa` `to_pdfa_doc` `to_pdfa_page` `to_pdfa_font` `to_pdfa_xmp` `cff_write` `icc_make` | PDF/A conversion |
 | `*_tests` | Tests |

@@ -20,7 +20,7 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | New text, all scripts | OpenType shaping: ligatures, kerning, mark placement, Arabic, Syriac and Mongolian joining, the Indic scripts, Khmer, Myanmar, Tibetan, Thai, Hangul and the rest of the Universal Shaping Engine's scripts; font features and languages can be chosen. Mixed directions by the Unicode bidirectional algorithm, line breaks by Unicode's rules. The text can be copied and searched |
 | Text without an embedded font | Built-in outlines for the standard 14 and for Chinese, Japanese, Korean, Greek, Cyrillic, Hebrew, Arabic, Thai, the main Indic scripts and about fifteen others, upright and vertical. Fonts passed in `RenderOptions.fallbacks` are still used |
 | Text | Extraction in content or position order, areas, words, search with boxes, web links, right-to-left text |
-| Images, reading | JPEG (baseline, progressive, arithmetic-coded, 12-bit, CMYK), JPEG 2000 with the high-throughput kind, JBIG2 (sequential and random-access files), CCITT G3 and G4, PNG |
+| Images, reading | JPEG (baseline, progressive, arithmetic-coded, 12-bit, CMYK), JPEG 2000 with the high-throughput kind, JBIG2 (sequential and random-access files), CCITT G3 and G4, PNG, BMP, GIF, TIFF |
 | Images, writing | JPEG, JPEG 2000 (with and without loss), JBIG2 (without loss; pages share repeated shapes), PNG, CCITT G4; soft masks for transparency |
 | Repair | Damaged cross-reference tables, page trees, catalogs, objects and streams; lost pages are found again |
 | Rendering | Paths, clipping, all blend modes, groups, soft masks, tiling patterns, shading types 1 to 7, all function types, annotations, layers. In one go, or in steps that can be paused, shown and stopped |
@@ -29,6 +29,9 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Creating | Text, wrapped and justified text, paths, gradients, patterns, spot colours, transparency, images, forms, tagged content |
 | Annotations | List, add, remove, flatten; appearances for markup, note, shape, line, ink, free text and stamp |
 | Forms | Read, fill, reset, create, flatten; text, checkbox, radio, choice, button, signature fields; FDF and XFDF in and out |
+| JavaScript | An engine of its own, for the language as of ECMAScript 2023, with the limits listed below. Document, page, field, annotation and timer scripts; the `app`, `Doc`, `Field`, `Annot`, `util`, `color` and other objects that PDFium has, and Acrobat's `AF…` functions for formatting, checking and calculating. A script can't reach files or the network: what it asks for, such as an alert, a printout or an e-mail, comes back as an event for your program. Time and memory are limited |
+| XFA forms | Static and dynamic ones: data merging, layout over pages, tables, repeated and growing parts, rich text, pictures, all kinds of fields, FormCalc and JavaScript, picture clauses in many locales, validation. Fill in by name, or by mouse and keys; draw, save with the new data, or flatten to an ordinary PDF |
+| Barcodes | QR code, PDF417, Data Matrix, Code 128, Code 39, EAN-13, EAN-8, UPC-A and Codabar, in XFA forms and on any page |
 | Signatures | Verify and create; RSA (PKCS#1 and PSS) and ECDSA P-256, P-384, P-521; PAdES and CMS; several per file; signing keys from PEM, DER and PKCS#12 files, with or without a password |
 | Signature trust | Certificate chains to the roots you choose (RFC 5280: expiry, intended use, constraints, policies), CRLs and OCSP answers, RFC 3161 time stamps on signatures and on documents, and validation data stored in the file, so that a signature stays valid after its certificate expires |
 | PDF/A validation | ISO 19005 parts 1 to 4, levels 1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e and 4f. Reports each broken rule with its place, under veraPDF's rule numbers |
@@ -39,6 +42,8 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 
 | Area | Limit |
 | --- | --- |
+| JavaScript | No modules, `Intl`, `SharedArrayBuffer`, `Atomics`, `FinalizationRegistry` or resizable buffers. Regular expressions know the general categories of `\p{…}` but not scripts, and not the set operations of the `v` flag. In functions with old-style `arguments`, assigning to `arguments[0]` doesn't change the parameter. Acrobat's objects go as far as PDFium's; the many that only Acrobat has are missing |
+| XFA forms | A form whose font isn't in the file is laid out with a substitute, so its text can take more room than planned. No signing of XFA data, no web service connections, and submitting only reports what would be sent |
 | Signature trust | The library has no network access, so it writes the requests and reads the answers, and you send them; the command line does so over plain HTTP. Brings no list of trusted roots. No DSA, and no choice of accepted certificate policies |
 | Private keys | The arithmetic with private keys takes the same steps whatever the key is, but Blood doesn't promise that compiled code keeps it that way. AES uses lookup tables, whose timing can tell something about the key to others on the same machine |
 | Encryption to certificates | Someone who may only open the attachments can't open a document whose pages are encrypted to others |
@@ -53,12 +58,11 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 
 ## Missing
 
-- Running JavaScript, and XFA forms (PDFium has both as options)
 - Lossless and hierarchical JPEG, which PDF doesn't allow, and JPEG 2000 that mixes both kinds of block coding in one block
 
 ## How it was checked
 
-`blood test` runs 206 tests. Besides those, the command line tool was run against the public test
+`blood test` runs 221 tests. Besides those, the command line tool was run against the public test
 files of pdf.js (1,134) and PDFium, on 2026-12-25:
 
 | Check | Result |
@@ -85,6 +89,13 @@ files of pdf.js (1,134) and PDFium, on 2026-12-25:
 | Unicode's test files: 91,670 cases for text direction and 19,346 for line breaks (2026-12-30) | All as expected |
 | 26 pages in as many scripts, read back by PDFium, Poppler and PDFBox (2026-12-30) | Same text, except that PDFium and Poppler swap two Arabic marks in one word |
 | First page of 1,036 pdf.js files, before and after adding the built-in outlines (2026-12-30) | 21 changed. Those looked at now show text that was blank before; PDFium leaves some of it blank too |
+| PDFium's 46 test files for scripts, its log compared with ours (2026-12-30) | 34 the same. The rest differ in the wording of errors, in properties of its own engine, or in what its test program does |
+| PDFium's 35 test files for scripts in XFA forms (2026-12-30) | 30 the same. The rest differ in the wording of errors, the length of saved XML, or a test program's menus |
+| PDFium's 268 cases for FormCalc (2026-12-30) | All as expected |
+| PDFium's 31 pictures of XFA forms, compared by eye (2026-12-30) | Same but for small differences in fonts |
+| test262, the test suite of JavaScript: the language, the built-in objects and Annex B (2026-12-30) | 36,068 pass, 2,096 fail, and 11,190 were left out because they need what is listed as a limit above or is newer than ECMAScript 2023 |
+| Scripts and XFA forms of about 1,700 files of pdf.js and PDFium, run and flattened (2026-12-30) | No crash |
+| About 1,900 barcodes of random text, read back by zxing-cpp (2026-12-30) | All right |
 | Signatures checked with pyHanko, both ways | All valid; a tampered file is detected |
 | The chains of NIST's public key test suite (PKITS): 211 of its cases, with expired, revoked, misused and constrained certificates | The same verdict as NIST in all. 38 others were left out, which need DSA or a choice of policies |
 | Signatures with time stamps from OpenSSL's authority, stored revocation data and document time stamps, in plain files and files with integrity codes, checked with pyHanko (2026-12-30) | All valid and trusted |
