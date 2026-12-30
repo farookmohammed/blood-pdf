@@ -54,7 +54,7 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 
 ## How it was checked
 
-`blood test` runs 111 tests. Besides those, the command line tool was run against the public test
+`blood test` runs 121 tests. Besides those, the command line tool was run against the public test
 files of pdf.js (1,134) and PDFium, on 2026-12-25:
 
 | Check | Result |
