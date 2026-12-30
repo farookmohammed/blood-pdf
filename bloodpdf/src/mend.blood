@@ -226,7 +226,10 @@ fn Doc.find_root(mut d: Doc) {
     if cat > 0 { d.trailer.set("Root", .Ref(cat.to_u32(), 0)) }
     if has_catalog(d) { return }
     if tree == 0 {
-        if !page { return }
+        // A form made of XFA alone may come without pages.
+        let form = false
+        if d.root() is .Some(r) { if d.dict_at(r) is .Some(m) { if d.get_dict(m, "AcroForm") is .Some(f) { form = f.has("XFA") } } }
+        if !page && !form { return }
         let m = Dict.typed("Pages")
         m.set("Kids", .Arr([]))
         tree = d.add(.Dict(move m)).num.to_u64()

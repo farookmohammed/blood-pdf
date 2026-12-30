@@ -94,14 +94,17 @@ pub struct XfaRun {
     validates: bool
     /// The person chose to ignore this element's calculation or validation.
     ignored: Set<u32>
-    nulls: Set<u32>
-    old_nulls: Set<u32>
+    /// The elements whose value was set to more than nothing, last time and the time before.
+    filled: Set<u32>
+    was_filled: Set<u32>
     null_notes: Vec<str>
-    fresh: Set<u32>
+    /// The `validate` elements that ran already; the first time says less.
+    checked: Set<u32>
     pub focus: u32
     pub page: i32
-    /// 0 before anything, 1 starting, 2 done.
+    /// 0 before anything, 1 starting, 3 laid out, 2 done.
     stage: u8
+    opened: bool
     stale: bool
     depth: u64
     locked: u64
@@ -111,8 +114,8 @@ pub fn XfaRun.none() -> XfaRun {
     XfaRun {
         dom: bloodpdf.xfa.Dom.none(), on: false, laid: bloodpdf.xfa.Layout.none(), faces: bloodpdf.xfa.Faces.new(), objs: Map.new(), lists: [], node_proto: NONE, list_proto: NONE, methods: Map.new(), runner: .Undef, calc_obj: NONE
         scopes: Map.new(), this: NIL, calc: false, resolving: 0, missed: Set.new(), missed_at: (0, NIL), ev: .None, last: .None, answer: "", target: NIL, reads: .None, users: Map.new(), to_calculate: []
-        calculated: Map.new(), to_validate: [], added: [], moved: [], calculates: true, validates: true, ignored: Set.new(), nulls: Set.new(), old_nulls: Set.new(), null_notes: []
-        fresh: Set.new(), focus: NIL, page: 0, stage: 0, stale: false, depth: 0, locked: 0
+        calculated: Map.new(), to_validate: [], added: [], moved: [], calculates: true, validates: true, ignored: Set.new(), filled: Set.new(), was_filled: Set.new(), null_notes: []
+        checked: Set.new(), focus: NIL, page: -1, stage: 0, opened: false, stale: false, depth: 0, locked: 0
     }
 }
 
@@ -123,12 +126,17 @@ pub fn Js.add_xfa(mut j: Js, move d: bloodpdf.xfa.Dom) {
     j.put_hidden(p, KEY_SYM | SYM_toStringTag, tag, CONFIG)
     let q = j.plain()
     j.put_hidden(q, KEY_SYM | SYM_toStringTag, tag, CONFIG)
+    let f = j.native_fn(.XfaRootName, [])
+    j.put_hidden(cp(j.global), j.intern("toString").to_u64(), f, WRITE | CONFIG)
     j.host.xfa = true
     j.host.x.on = true
     j.host.x.dom = move d
     j.host.x.node_proto = p
     j.host.x.list_proto = q
 }
+
+// js internal/0
+fn xfa_root_name(mut j: Js, t: Val, a: Args) -> Val fails { Stop } { j.str("[object Root]") }
 
 fn Js.xfa_roots(j: Js, mut todo: Vec<Val>) {
     let x = j.host.x
@@ -155,9 +163,20 @@ fn Js.xfa_list(mut j: Js, of: u32, move items: Vec<u32>) -> Val {
     .Obj(j.make(.Host { what: XFA_LIST, id: j.host.x.lists.len().to_u32() - 1 }, cp(j.host.x.list_proto)))
 }
 
+fn XfaRun.set_null(mut x: XfaRun, n: u32, null: bool) {
+    if x.filled.contains(n) { let _ = x.was_filled.insert(n) } else { let _ = x.was_filled.remove(n) }
+    if null { let _ = x.filled.remove(n) } else { let _ = x.filled.insert(n) }
+}
+
 fn XfaRun.listed(x: XfaRun, id: u32) -> Vec<u32> {
     let l = x.lists[id.to_u64()]
-    if l.of != NIL { x.dom.kids(l.of) } else { l.items.clone() }
+    if l.of == NIL { return l.items.clone() }
+    let all = x.dom.kids(l.of)
+    if !x.dom.is(l.of, "subform") { return all }
+    // The pages, the border and other parts of a subform aren't among its children.
+    let out: Vec<u32> = []
+    for n in all { if x.dom.kind(l.of).prop(x.dom.nodes[n.to_u64()].tag) is .None { out.push(n) } }
+    out
 }
 
 /// The node behind an object, or `NIL`.
@@ -362,6 +381,7 @@ fn f32_of(v: f64) -> f64 { v.to_f32().to_f64() }
 
 fn Js.xfa_get(mut j: Js, n: u32, attr: str) -> Val fails { Stop } {
     let how = j.host.x.dom.schema.script_name(j.host.x.dom.nodes[n.to_u64()].kind, attr) ?? return .Undef
+    if how.starts_with("Tree.") && (j.host.x.dom.kind(n).class is "Object" | "Boolean") { return .Undef }
     let tag = j.host.x.dom.tag(n)
     match how {
         "s" => j.str(j.host.x.dom.attr(n, attr))
@@ -474,7 +494,7 @@ fn Js.xfa_get(mut j: Js, n: u32, attr: str) -> Val fails { Stop } {
         _ => {
             if how.starts_with("EventPseudoModel.") { return j.xfa_event_get(attr) }
             if how.starts_with("HostPseudoModel.") { return j.xfa_host_get(attr) }
-            if how == "LayoutPseudoModel.ready" { return .Bool(j.host.x.stage == 2) }
+            if how == "LayoutPseudoModel.ready" { return .Bool(j.host.x.stage > 1) }
             .Undef
         }
     }
@@ -572,8 +592,7 @@ fn Js.xfa_put(mut j: Js, n: u32, attr: str, v: Val) fails { Stop } {
 
 /// Remembers if a field was last set to null, and before that.
 fn Js.xfa_null(mut j: Js, n: u32, null: bool) {
-    if j.host.x.nulls.contains(n) { let _ = j.host.x.old_nulls.insert(n) } else { let _ = j.host.x.old_nulls.remove(n) }
-    if null { let _ = j.host.x.nulls.insert(n) } else { let _ = j.host.x.nulls.remove(n) }
+    j.host.x.set_null(n, null)
 }
 
 /// Sets an attribute by the kind of value it takes.
@@ -703,7 +722,7 @@ fn Js.xfa_host_set(mut j: Js, name: str, v: Val) fails { Stop } {
 }
 
 fn Js.xfa_turn_to(mut j: Js, page: i32) {
-    if page < 0 || page.to_u64() >= j.host.x.laid.pages.len() { return }
+    if !j.host.x.opened || page < 0 || page.to_u64() >= j.host.x.laid.pages.len() { return }
     j.host.x.page = page
     j.host.log.push(.GoTo { page: page.to_i64(), fit: "", args: [] })
 }

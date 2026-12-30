@@ -1,0 +1,47 @@
+/// FormCalc against the cases of PDFium's own tests, and events that scripts change.
+namespace bloodpdf.js
+
+fn form_js(template: str) -> Js {
+    let j = Js.new(Host.new(bloodpdf.Doc.new()), 1399672130000.0, 0.0, 42)
+    j.load_form()
+    j.add_document_objects()
+    if bloodpdf.xfa.load_xdp(bloodpdf.xfa.read_markup("<template>$template</template>")) is .Some(d) { j.add_xfa(d) }
+    j
+}
+
+const SIMPLE_FORM: str = "<subform name='form1' layout='tb'><pageSet><pageArea name='Page1' id='Page1'><contentArea x='0.25in' y='0.25in' w='8in' h='10.5in'/><medium long='11in' short='8.5in' stock='letter'/></pageArea></pageSet><field name='TextField1' y='31.75mm' x='44.45mm' w='114.291mm' h='12.7mm'/><field name='TextField11' y='222.25mm' x='44.45mm' w='82.55mm' h='12.7mm'/></subform>"
+
+fn decimal_of(s: str) -> f64 {
+    let (v, _) = bloodpdf.xfa.number_at(s, 0)
+    v
+}
+
+test "FormCalc agrees with PDFium" {
+    let j = form_js(SIMPLE_FORM)
+    let _ = try j.open_xfa()
+    let wrong: str = ""
+    for line in CALC_CASES {
+        let f: Vec<str> = []
+        for p in line.split("\t") { f.push(p.clone()) }
+        j.zone = if f[0].contains("+") { 10800000.0 } else { 0.0 }
+        let r = try j.xfa_script(cp(j.host.x.dom.root), f[1].replace("~T~", "\t"), true)
+        let got: str = "error"
+        let ok = f[0] == "X"
+        if r is .Ok(v) {
+            got = (j.to_text(v) catch { _ => "?" })
+            let n = (j.to_num(v) catch { _ => 0.0 })
+            ok = match f[0].replace("+", "") {
+                "I" => v is .Num(_) && n == decimal_of(f[2])
+                "F" => v is .Num(_) && (n - decimal_of(f[2])).abs() <= 0.0000005 * std.num.max(decimal_of(f[2]).abs(), 1.0)
+                "N" => v is .Num(_) && (n - decimal_of(f[2])).abs() <= 0.000001
+                "A" => n != n
+                "S" => v is .Str(_) && got == f[2]
+                "B" => (v is .Num(_) || v is .Bool(_)) && j.truthy(v) == (f[2] == "true")
+                "0" => v is .Null
+                _ => false
+            }
+        } else if f[0] != "X" { got = j.exception_text() }
+        if !ok { wrong.push("${f[1]}: '$got', not ${f[0]} '${f[2]}'\n") }
+    }
+    assert wrong == ""
+}

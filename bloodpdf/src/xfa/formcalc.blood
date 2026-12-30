@@ -109,7 +109,7 @@ fn read_tokens(s: str) -> Vec<Token> {
         if starts_name(x) {
             while i < c.len() && ((starts_name(c[i]) && c[i] != 33) || is_digit(c[i]) || i == from) { i += 1 }
             let t = text_of(c[from..i])
-            out.push(Token { mark: word_mark(std.text.lower(t)), text: t })
+            out.push(Token { mark: word_mark(if t is "NaN" | "Infinity" { t.clone() } else { std.text.lower(t) }), text: t })
             continue
         }
         let two = true

@@ -26,10 +26,12 @@ pub fn Js.open_xfa(mut j: Js) fails { Stop } {
     r?
     j.xfa_lay_out()
     j.host.x.locked += 1
+    j.host.x.stage = 3
     let q = try j.xfa_second(f)
     j.host.x.locked -= 1
     j.host.x.stage = 2
     j.host.x.to_calculate = []
+    j.host.x.opened = true
     q?
 }
 
@@ -125,7 +127,8 @@ fn Js.xfa_update_now(mut j: Js) fails { Stop } {
     }
 }
 
-fn Js.xfa_say(mut j: Js, text: str, icon: i32, kind: i32) { j.host.log.push(.Alert { text: text.clone(), title: "", icon, kind }) }
+/// Shows a message; none while the form opens.
+fn Js.xfa_say(mut j: Js, text: str, icon: i32, kind: i32) { if j.host.x.opened { j.host.log.push(.Alert { text: text.clone(), title: "", icon, kind }) } }
 
 /// Fills lists of choices from the data that `bindItems` names.
 fn Js.xfa_bind_items(mut j: Js, from: u32) fails { Stop } {
@@ -260,6 +263,7 @@ fn Js.xfa_calculate(mut j: Js, n: u32, first: bool) -> Ran fails { Stop } {
     if (j.host.x.dom.content(n) ?? "") != t {
         if j.host.x.dom.widget(n) == "numericEdit" { t = j.host.x.dom.limit_number(n, t) }
         j.host.x.dom.put(n, t)
+        j.host.x.set_null(n, false)
         j.host.x.stale = true
         if first && !j.host.x.to_validate.contains(n) { j.host.x.to_validate.push(n) }
         if !first { j.xfa_changed(n) }
@@ -309,7 +313,7 @@ fn Js.xfa_run_validations(mut j: Js) fails { Stop } {
 /// Runs an element's tests. While the form opens (`quiet`) empty fields are only noted.
 fn Js.xfa_validate(mut j: Js, n: u32, quiet: bool) -> Ran fails { Stop } {
     let v = j.host.x.dom.child(n, "validate") ?? return .Nothing
-    let fresh = j.host.x.fresh.contains(n)
+    let fresh = !j.host.x.checked.contains(v)
     let value = j.host.x.dom.content(n) ?? ""
     let tell = (fresh || j.host.x.stage != 2) && value == ""
     let r: Ran = .Nothing
@@ -322,7 +326,7 @@ fn Js.xfa_validate(mut j: Js, n: u32, quiet: bool) -> Ran fails { Stop } {
     }
     let old = j.host.x.dom.version() < 208
     let form: Ran = .Nothing
-    if fresh { let _ = j.host.x.fresh.remove(n) } else {
+    if fresh { let _ = j.host.x.checked.insert(v) } else {
         form = j.xfa_test_format(n, v, value, old)
         r = r.with(j.xfa_test_null(n, v, quiet, old))
     }
@@ -370,7 +374,7 @@ fn Js.xfa_complaint(j: Js, n: u32, hard: bool, old: bool) -> str {
 
 fn Js.xfa_test_null(mut j: Js, n: u32, v: u32, quiet: bool, old: bool) -> Ran {
     if j.host.x.dom.raw(n) != "" { return .Fine }
-    if j.host.x.nulls.contains(n) && j.host.x.old_nulls.contains(n) { return .Fine }
+    if !j.host.x.filled.contains(n) && !j.host.x.was_filled.contains(n) { return .Fine }
     let rule = j.host.x.dom.attr(v, "nullTest")
     let m = j.host.x.dom.message_of(v, "nullTest")
     if rule == "disabled" { return .Fine }
@@ -440,7 +444,7 @@ pub fn Js.xfa_focus(mut j: Js, n: u32) fails { Stop } {
     if old == n { return }
     j.host.x.focus = NIL
     if old != NIL { let _ = j.xfa_deep(old, "exit", false, false)? }
-    if n != NIL && (j.host.x.dom.is(n, "field") || j.host.x.dom.is(n, "exclGroup")) && j.host.x.dom.up(n) != NIL {
+    if n != NIL && j.host.x.dom.is_container(n) && j.host.x.dom.up(n) != NIL {
         j.host.x.focus = n
         let _ = j.xfa_deep(n, "enter", false, false)?
     }
@@ -473,6 +477,7 @@ pub fn Js.xfa_fill(mut j: Js, n: u32, typed: str) -> bool fails { Stop } {
             }
             _ => j.host.x.dom.enter(n, text)
         }
+        j.host.x.set_null(n, false)
         j.xfa_changed(n)
     }
     j.xfa_focus(NIL)?

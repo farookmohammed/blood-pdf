@@ -37,10 +37,11 @@ pub fn Layout.boxes_of(l: Layout, n: u32) -> Vec<u32> { if l.at.get_view(n) is .
 pub fn Layout.content(l: Layout, d: Dom, page: u64, kind: str, master: bool) -> Vec<u32> {
     let out: Vec<u32> = []
     for b in l.boxes {
-        if b.page != page.to_i64() || b.master != master { continue }
+        if b.page != page.to_i64() { continue }
         let t = d.tag(b.node)
-        if t is "pageArea" | "contentArea" { if t != kind { continue } } else if kind != "" && kind != t { continue }
+        if (kind != "" && kind != t) || (b.master != master && !(t is "pageArea" | "contentArea")) { continue }
         out.push(b.node)
+        if t == "pageArea" && kind == "" { for c in d.children(b.node, "contentArea") { out.push(c) } }
     }
     out
 }

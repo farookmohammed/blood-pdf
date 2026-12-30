@@ -1243,6 +1243,7 @@ pub enum Native {
     GlobalDecodeUri
     GlobalEscape
     GlobalUnescape
+    XfaRootName
     XfaCall
 }
 
@@ -1699,6 +1700,7 @@ fn Js.native(mut j: Js, f: Native, t: Val, a: Args) -> Val fails { Stop } {
         .GlobalDecodeUri => global_decode_uri(mut j, t, a)?
         .GlobalEscape => global_escape(mut j, t, a)?
         .GlobalUnescape => global_unescape(mut j, t, a)?
+        .XfaRootName => xfa_root_name(mut j, t, a)?
         .XfaCall => xfa_call(mut j, t, a)?
     }
 }

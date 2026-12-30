@@ -659,7 +659,7 @@ fn Js.xfa_reset(mut j: Js, n: u32) {
         j.host.x.dom.reset(c)
         j.host.x.stale = true
         j.xfa_changed(c)
-        if j.host.x.dom.child(c, "validate") is .Some(_) { let _ = j.host.x.fresh.insert(c) }
+        if j.host.x.dom.child(c, "validate") is .Some(v) { j.host.x.checked.remove(v) }
     }
 }
 

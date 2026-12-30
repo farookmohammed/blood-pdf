@@ -251,6 +251,7 @@ pub fn Dom.put_shown(mut d: Dom, n: u32, v: str) {
 fn Dom.put_text(mut d: Dom, n: u32, v: str) {
     d.ready(n)
     let w = d.child(n, "value") ?? return
+    if d.nodes[w.to_u64()].kids.len() == 0 { let _ = d.want(w, "text", 0) }
     if d.nodes[w.to_u64()].kids.len() == 0 { return }
     let c = d.nodes[w.to_u64()].kids[0]
     if d.is_multi(n) { d.set_attr(c, "contentType", "text/xml") } else if d.is(c, "exData") && d.attr(c, "contentType") == "text/html" { d.drop_attr(c, "contentType") }

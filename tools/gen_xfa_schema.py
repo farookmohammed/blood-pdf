@@ -31,7 +31,7 @@ for f in sorted(glob.glob(P + "/*.cpp")):
     k, e = m.groups()
     props, attrs = [], []
     t = re.search(r'PropertyData\[\] = \{(.*?)\n\};', s, re.S)
-    for n, c, fl in re.findall(r'\{\s*XFA_Element::(\w+),\s*(\d+),\s*\{(.*?)\}\s*\}', t.group(1), re.S) if t else []:
+    for n, c, fl in re.findall(r'\{\s*XFA_Element::(\w+),\s*(\d+),\s*(\{.*?\}|[\w:]+)\s*\}', t.group(1), re.S) if t else []:
         props.append(elem[n][0] + "*" + c + ("!" if "OneOf" in fl else "") + ("=" if "Default" in fl else ""))
     t = re.search(r'AttributeData\[\] = \{(.*?)\n\};', s, re.S)
     for n, ty, d in re.findall(r'\{\s*XFA_Attribute::(\w+),\s*XFA_AttributeType::(\w+),\s*(.*?)\}', t.group(1), re.S) if t else []:

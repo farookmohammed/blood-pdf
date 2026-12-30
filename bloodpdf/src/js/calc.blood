@@ -667,17 +667,17 @@ fn unit_in(s: str) -> str {
 
 fn Js.calc_language(mut j: Js, a: Args, i: u64) -> bloodpdf.xfa.Language fails { Stop } {
     let s: str = if a.n > i { j.calc_text(j.calc_arg(a, i)?)? } else { "" }
-    if s != "" { return j.host.x.dom.language(s) }
     let n = cp(j.host.x.this)
-    if n == NIL { return j.host.x.dom.language("") }
-    j.host.x.dom.speech(n)
+    let l = if s != "" || n == NIL { j.host.x.dom.language(s) } else { j.host.x.dom.speech(n) }
+    l.zone = (j.zone / 60000.0).to_i64()
+    l
 }
 
 /// A pattern of a language by its style: 1 short, 3 long, 4 full, else medium.
-fn calc_style(l: [str], style: i64) -> str { 
+fn calc_style(l: [str], style: i64) -> str {
     let i: u64 = match style { 1 => 3, 3 => 1, 4 => 0, _ => 2 }
     l[i].clone()
- }
+}
 
 /// The letters that a language uses in date patterns.
 fn own_letters(p: str, l: bloodpdf.xfa.Language, date: bool) -> str {
