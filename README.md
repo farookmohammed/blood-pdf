@@ -35,6 +35,10 @@ let updated = d.save_incremental()?                 // or d.save(bloodpdf.SaveOp
 let report = bloodpdf.check_pdfa(bytes, .Some(.A2b))?  // .None takes the level the file names
 if !report.conforms() { for p in report.problems { log(p.rule, p.place, p.message) } }
 
+// Convert to PDF/A
+let pdfa = d.to_pdfa(bloodpdf.PdfaOptions { level: .A2b })?
+if pdfa.report.conforms() { write(pdfa.data) }      // pdfa.changes says what is different
+
 // Create
 let n = bloodpdf.Doc.new()
 let p = n.add_page(595.0, 842.0)
@@ -78,6 +82,7 @@ blood build --release -o bpdf
 ./bpdf encryptto in.pdf out.pdf ann.pem bob.pem
 ./bpdf text out.pdf key=bob-key.pem key=bob.pem
 ./bpdf validate in.pdf 2b               # PDF/A; the level is optional
+./bpdf topdfa in.pdf out.pdf 2b         # fonts for text without one may follow
 ```
 
 ## Tests
@@ -116,6 +121,7 @@ release, and creates the release first if there is none.
 | `path` `function` `color` `content` `interp` `scan` `shading` `render` | Content streams and rendering |
 | `canvas` `annot` `annot_draw` `forms` `nav` `docinfo` `xml` | Drawing, annotations, forms, bookmarks, metadata |
 | `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |
+| `to_pdfa` `to_pdfa_doc` `to_pdfa_page` `to_pdfa_font` `to_pdfa_xmp` `cff_write` `icc_make` | PDF/A conversion |
 | `*_tests` | Tests |
 
 `tools/gen_data.py`, `tools/gen_codec_data.py`, `tools/gen_fixtures.py`, `tools/gen_codec_fixtures.py`, `tools/gen_cert_fixtures.py` and
