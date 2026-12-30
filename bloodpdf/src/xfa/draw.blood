@@ -787,4 +787,80 @@ fn Dom.draw_check(d: Dom, mut p: Pen, n: u32, u: u32, edge: u32, w: f64, h: f64)
     p.c.restore()
 }
 
-fn Dom.draw_barcode(d: Dom, mut p: Pen, n: u32, u: u32, r: [f64; 4]) {}
+/// A barcode field: as large as its cells allow in whole steps, or as wide as the box for bars in a
+/// line, with its text.
+fn Dom.draw_barcode(d: Dom, mut p: Pen, n: u32, u: u32, r: [f64; 4]) {
+    if u == NIL || !d.is(u, "barcode") { return }
+    let text = d.shown_value(n)
+    if text == "" { return }
+    let kind: bloodpdf.BarcodeKind = match std.text.lower(d.attr(u, "type")) {
+        "qrcode" => .Qr
+        "pdf417" => .Pdf417
+        "datamatrix" => .DataMatrix
+        "code128" => .Code128
+        "code128b" => .Code128B
+        "code128c" => .Code128C
+        "code3of9" => .Code39
+        "ean13" => .Ean13
+        "ean8" => .Ean8
+        "upca" => .UpcA
+        "codabar" => .Codabar
+        _ => return
+    }
+    let step = std.num.min(std.num.max(std.f64.floor(d.size(u, "moduleWidth")), 1.0), 8.0)
+    let o = bloodpdf.BarcodeOptions { level: if d.own_attr(u, "errorCorrectionLevel") is .Some(_) { d.count(u, "errorCorrectionLevel") } else { -1 } }
+    if d.count(u, "wideNarrowRatio") == 2 { o.ratio = 2 }
+    if kind is .Pdf417 {
+        o.max_columns = std.num.min(std.num.max((r[2] / step - 69.0) / 17.0, 1.0), 30.0).to_u64()
+        o.max_rows = std.num.min(std.num.max(r[3] / (step * 20.0), 3.0), 90.0).to_u64()
+    }
+    if d.attr(u, "startChar") != "" { o.start = d.attr(u, "startChar") }
+    if d.attr(u, "endChar") != "" { o.stop = d.attr(u, "endChar") }
+    o.check = d.attr(u, "checksum") is "1mod10" | "1mod10_1mod11" | "2mod10" | "auto"
+    let got = try bloodpdf.make_barcode(kind, text, o)
+    if move got is .Ok(b) {
+        p.c.fill_color(.Gray(1.0))
+        p.c.fill_rect(r[0], r[1], r[2], r[3])
+        p.c.fill_color(.Gray(0.0))
+        if b.h > 1 {
+            let w = (b.w + 2).to_f64()
+            let h = (b.h + 2).to_f64()
+            let sx = std.num.max(std.f64.floor(r[2] / w), 1.0)
+            let sy = std.num.max(std.f64.floor(r[3] / h), 1.0)
+            if b.w == b.h {
+                sx = std.num.min(sx, sy)
+                sy = sx
+            }
+            let fit = std.num.min(std.num.min(r[2] / (w * sx), r[3] / (h * sy)), 1.0)
+            sx *= fit
+            sy *= fit
+            p.bars(b, r[0] + (r[2] - b.w.to_f64() * sx) / 2.0, r[1] + (r[3] - b.h.to_f64() * sy) / 2.0, b.w.to_f64() * sx, b.h.to_f64() * sy)
+            return
+        }
+        let quiet: (f64, f64) = match kind { .Ean13 => (7.0, 0.0), .UpcA => (7.0, 7.0), _ => (0.0, 0.0) }
+        let one = r[2] / (b.w.to_f64() + quiet.0 + quiet.1)
+        let place = d.attr(u, "textLocation")
+        let look = d.look_of(d.child(n, "font") ?? NIL)
+        let high = if place == "none" { 0.0 } else { std.num.min(look.size + 1.0, r[3]) }
+        let over = place is "above" | "aboveEmbedded"
+        let top = if place == "above" { high } else { 0.0 }
+        let low = if place == "above" { 0.0 } else if place is "belowEmbedded" | "aboveEmbedded" | "none" { 0.0 } else { high }
+        p.bars(b, r[0] + quiet.0 * one, r[1] + top, b.w.to_f64() * one, r[3] - top - low)
+        if place == "none" { return }
+        let t = p.f.block(d.plain_paras(text, d.child(n, "font") ?? NIL, NIL), 0.0, false)
+        let wide = p.f.width(look, text)
+        let x = r[0] + (r[2] - wide) / 2.0
+        let y = if over { r[1] } else { r[1] + r[3] - high }
+        if place is "belowEmbedded" | "aboveEmbedded" {
+            p.c.fill_color(.Gray(1.0))
+            p.c.fill_rect(x - 1.0, y, wide + 2.0, high)
+        }
+        p.block(t, x, y)
+    }
+}
+
+fn Pen.bars(mut p: Pen, b: bloodpdf.Barcode, x: f64, y: f64, w: f64, h: f64) {
+    let was = p.begin(bloodpdf.Matrix.new(1.0, 0.0, 0.0, -1.0, x, y + h))
+    p.c.barcode(b, 0.0, 0.0, w, h)
+    p.end(was)
+}
