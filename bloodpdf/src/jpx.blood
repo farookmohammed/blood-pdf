@@ -360,19 +360,21 @@ priv fn fresh_contexts() -> Vec<u8> {
     v
 }
 
-/// Significant neighbours: horizontal, vertical, diagonal.
-priv fn Tier.around(t: Tier, i: u64, y: u64) -> (u8, u8, u8) {
-    let s = t.w + 2
+/// Significant neighbours of flag `i` in rows of `s`: horizontal, vertical, diagonal. `shut`
+/// leaves out the row below.
+priv fn near_counts(f: [u8], s: u64, i: u64, shut: bool) -> (u8, u8, u8) {
     let up_ = i - s
-    let h = (t.f[i - 1] & 1) + (t.f[i + 1] & 1)
-    let v = t.f[up_] & 1
-    let d = (t.f[up_ - 1] & 1) + (t.f[up_ + 1] & 1)
-    if !(t.causal && y % 4 == 3) {
-        v += t.f[i + s] & 1
-        d += (t.f[i + s - 1] & 1) + (t.f[i + s + 1] & 1)
+    let h = (f[i - 1] & 1) + (f[i + 1] & 1)
+    let v = f[up_] & 1
+    let d = (f[up_ - 1] & 1) + (f[up_ + 1] & 1)
+    if !shut {
+        v += f[i + s] & 1
+        d += (f[i + s - 1] & 1) + (f[i + s + 1] & 1)
     }
     (h, v, d)
 }
+
+priv fn Tier.around(t: Tier, i: u64, y: u64) -> (u8, u8, u8) { near_counts(t.f, t.w + 2, i, t.causal && y % 4 == 3) }
 
 priv fn zero_context(orient: u64, n: (u8, u8, u8)) -> u64 {
     let (h, v) = if orient == 1 { (n.1, n.0) } else { (n.0, n.1) }
@@ -393,18 +395,22 @@ priv fn zero_context(orient: u64, n: (u8, u8, u8)) -> u64 {
 
 priv fn pull(f: u8) -> i32 { if f & SIG == 0 { 0 } else if f & NEG != 0 { -1 } else { 1 } }
 
-priv fn Tier.sign(mut t: Tier, d: [u8], i: u64, y: u64) -> bool {
-    if t.raw { return t.rb.bit(d) == 1 }
-    let s = t.w + 2
-    let h = std.num.clamp(pull(t.f[i - 1]) + pull(t.f[i + 1]), -1, 1)
-    let below = if t.causal && y % 4 == 3 { 0 } else { pull(t.f[i + s]) }
-    let v = std.num.clamp(pull(t.f[i - s]) + below, -1, 1)
+/// The context for a sign, and whether the coded bit is turned round.
+priv fn sign_context(f: [u8], s: u64, i: u64, shut: bool) -> (u64, bool) {
+    let h = std.num.clamp(pull(f[i - 1]) + pull(f[i + 1]), -1, 1)
+    let below = if shut { 0 } else { pull(f[i + s]) }
+    let v = std.num.clamp(pull(f[i - s]) + below, -1, 1)
     let flip = h < 0 || (h == 0 && v < 0)
     if flip {
         h = -h
         v = -v
     }
-    let c: u64 = if h == 1 { (12 + v).to_u64() } else if v == 1 { 10 } else { 9 }
+    (if h == 1 { (12 + v).to_u64() } else if v == 1 { 10 } else { 9 }, flip)
+}
+
+priv fn Tier.sign(mut t: Tier, d: [u8], i: u64, y: u64) -> bool {
+    if t.raw { return t.rb.bit(d) == 1 }
+    let (c, flip) = sign_context(t.f, t.w + 2, i, t.causal && y % 4 == 3)
     (t.mq.bit(d, mut t.cx, c) == 1) != flip
 }
 
@@ -737,7 +743,7 @@ priv fn split_heads(mut heads: Vec<(u64, Vec<u8>)>) -> Vec<Vec<u8>> {
 }
 
 /// Decoded components at full size, before colour handling.
-priv struct Planes { w: u64, h: u64, prec: Vec<u64>, px: Vec<Vec<i32>> }
+priv struct Planes { w: u64, h: u64, prec: Vec<u64>, px: Vec<Vec<i32>>, ycc: bool }
 
 priv fn decode_codestream(d: [u8], from: u64) -> Planes fails { Error } {
     let p = from + 2
@@ -820,7 +826,9 @@ priv fn decode_codestream(d: [u8], from: u64) -> Planes fails { Error } {
     let (w, h) = (sz.x1 - sz.x0, sz.y1 - sz.y0)
     let tab = new_ht_tables()
     let n = sz.comps.len()
-    let out = Planes { w, h, prec: [], px: [] }
+    // Halved chroma means YCC whatever the file says, as it does for OpenJPEG.
+    let ycc = n == 3 && sz.comps[0].dx == 1 && sz.comps[0].dy == 1 && sz.comps[1].dx > 1 && sz.comps[2].dx > 1
+    let out = Planes { w, h, prec: [], px: [], ycc }
     for c in sz.comps {
         out.prec.push(c.prec)
         out.px.push(Vec.filled(w * h, 0))
@@ -866,13 +874,24 @@ priv fn decode_codestream(d: [u8], from: u64) -> Planes fails { Error } {
             let top = (1i64 << k.prec.to_i64()) - 1
             let shift: f32 = (1u64 << (k.prec - 1)).to_f32()
             let tw = cs[i].x1 - cs[i].x0
-            if tw == 0 || cs[i].y1 == cs[i].y0 { continue }
+            let none = tw == 0 || cs[i].y1 == cs[i].y0
             for y in y0..y1 {
-                let cy = std.num.clamp(y / k.dy, cs[i].y0, cs[i].y1 - 1) - cs[i].y0
                 for x in x0..x1 {
+                    // A subsampled sample that starts in the tile above or to the left goes on here.
+                    let to = (y - sz.y0) * w + x - sz.x0
+                    if y / k.dy < cs[i].y0 && y > sz.y0 {
+                        out.px[i][to] = out.px[i][to - w]
+                        continue
+                    }
+                    if x / k.dx < cs[i].x0 && x > sz.x0 {
+                        out.px[i][to] = out.px[i][to - 1]
+                        continue
+                    }
+                    if none { continue }
+                    let cy = std.num.clamp(y / k.dy, cs[i].y0, cs[i].y1 - 1) - cs[i].y0
                     let cx = std.num.clamp(x / k.dx, cs[i].x0, cs[i].x1 - 1) - cs[i].x0
                     let v = std.f32.floor(cs[i].px[cy * tw + cx] + shift + 0.5)
-                    out.px[i][(y - sz.y0) * w + x - sz.x0] = if v <= 0.0 { 0 } else if v >= top.to_f32() { top.to_i32() } else { v.to_i32() }
+                    out.px[i][to] = if v <= 0.0 { 0 } else if v >= top.to_f32() { top.to_i32() } else { v.to_i32() }
                 }
             }
         }
@@ -984,7 +1003,7 @@ pub fn decode_jpx(d: [u8]) -> Raster fails { Error } {
     let out = Raster.new(p.w, p.h, n)
     for i in 0..p.w * p.h {
         for k in 0..n { out.data[i * n + k] = ch[color[k]][i] }
-        if space == 18 && n == 3 {
+        if (space == 18 || p.ycc) && n == 3 {
             let y = out.data[i * 3].to_i32()
             let cb = out.data[i * 3 + 1].to_i32() - 128
             let cr = out.data[i * 3 + 2].to_i32() - 128

@@ -307,6 +307,8 @@ priv fn br_affix(a: [u8], n: u64, mut out: Vec<u8>) {
 pub fn brotli_decode(data: [u8], max: u64) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = []
     let r = try brotli_into(data, max, mut out)
+    // A word of the dictionary may have gone past the limit.
+    out.truncate(std.num.min(out.len(), max))
     if r is .Err(e) { if out.len() == 0 { fail e.clone() } }
     out
 }
