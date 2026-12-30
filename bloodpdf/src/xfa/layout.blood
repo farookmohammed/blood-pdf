@@ -1306,22 +1306,26 @@ fn Dom.take(mut d: Dom, mut p: Pager, it: Item, room: f64, start: bool) -> Cut {
     if ended { return Cut { done: .Some(it.with(move put, used, true)), rest: .None, turn: turn.clone() } }
     let b = it.clone()
     b.kids = left
-    // Rows keep their distances.
+    // The rows close up, since the first may have lost a part.
     let sum: f64 = 0.0
-    let y0 = b.kids[0].y
-    if b.kids.len() > 1 && b.kids[0].from == 0.0 { for k in 0..b.kids.len() { if !b.kids[k].gone { sum = std.num.max(sum, b.kids[k].y - y0 + b.kids[k].h) } } } else {
-        let k: u64 = 0
-        while k < b.kids.len() {
-            let tall: f64 = 0.0
-            let row = b.kids[k].row
-            while k < b.kids.len() {
-                if b.kids[k].row != row { break }
-                b.kids[k].y = sum
-                if !b.kids[k].gone { tall = std.num.max(tall, b.kids[k].h) }
-                k += 1
-            }
-            sum += tall
+    let k: u64 = 0
+    while k < b.kids.len() {
+        let row = b.kids[k].row
+        let top = b.kids[k].y
+        let e = k
+        while e < b.kids.len() {
+            if b.kids[e].row != row { break }
+            top = std.num.min(top, b.kids[e].y)
+            e += 1
         }
+        let tall: f64 = 0.0
+        while k < e {
+            let y = b.kids[k].y - top
+            b.kids[k].y = sum + y
+            if !b.kids[k].gone { tall = std.num.max(tall, y + b.kids[k].h) }
+            k += 1
+        }
+        sum += tall
     }
     d.close_up(mut b)
     sum = 0.0

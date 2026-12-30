@@ -488,7 +488,12 @@ fn Js.xfa_get(mut j: Js, n: u32, attr: str) -> Val fails { Stop } {
         }
         "Node.ns" => j.str(j.host.x.dom.space_of(n))
         "Node.oneOfChild" => {
-            let c = j.host.x.dom.chosen(n) ?? return .Undef
+            // An element that says nothing stands for the usual choice, which scripts ask the class of.
+            let c = j.host.x.dom.chosen(n) ?? NIL
+            if c == NIL {
+                let usual = match j.host.x.dom.nodes[n.to_u64()].tag { "ui" => "defaultUi", "fill" => "solid", _ => return .Undef }
+                c = j.host.x.dom.want(n, usual, 0) ?? return .Undef
+            }
             j.xfa_obj(c)?
         }
         "Packet.content" => j.str(cp_text(j.host.x.dom.nodes[n.to_u64()].text))
@@ -764,11 +769,12 @@ fn Js.xfa_scope(mut j: Js, n: u32) fails { Stop } {
     if p == NIL || !j.host.x.dom.is(p, "variables") { return }
     let code = j.host.x.dom.content(n) ?? ""
     let calc = !is_js_type(j.host.x.dom.attr(n, "contentType"))
-    if calc { return }
+    // Some forms keep XML in a script, for other scripts to read as text.
+    if calc || code.trim().starts_with("<") { return }
     let o = j.plain()
     let _ = j.host.x.scopes.insert(n, o)
     let text: str = "(function () {\n$code\n;return {"
-    for v in declared(code) { text.push("get $v() { return $v; }, set $v(_) { $v = _; }, ") }
+    for v in declared(code, j.atoms.clone()) { text.push("get $v() { return $v; }, set $v(_) { $v = _; }, ") }
     text.push("__proto__: null}; })")
     let up = j.host.x.dom.up(p)
     let this = j.xfa_obj(up)?
@@ -790,10 +796,10 @@ fn Js.xfa_scope(mut j: Js, n: u32) fails { Stop } {
 }
 
 /// The names a script declares at its top level.
-fn declared(code: str) -> Vec<str> {
+fn declared(code: str, move atoms: Atoms) -> Vec<str> {
     let keep: Option<(Atoms, Vec<Scope>)> = .None
     let out: Vec<str> = []
-    let r = try parse(utf16(code), Atoms { map: Map.new(), text: [] }, [], Entry { scope: NONE, strict: false, eval: true }, mut keep)
+    let r = try parse(utf16(code), move atoms, [], Entry { scope: NONE, strict: false, eval: true }, mut keep)
     if r is .Ok(p) { for v in p.vars {
         let s = p.atoms.str(v.atom)
         if !out.contains(s) { out.push(s) }

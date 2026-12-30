@@ -318,10 +318,36 @@ pub fn Dom.value_paras(d: Dom, value: u32, font: u32, para: u32) -> Vec<Para> {
     if k.len() == 0 { return [] }
     if d.is(k[0], "exData") { for c in d.kids(k[0]) { if d.nodes[c.to_u64()].rich.clone() is .Some(m) {
         let r = Rich { out: [], usual: d.para_of(para), open: false }
+        if m.has_embeds(0) { m = d.embedded(m, d.up(value), 0) }
         r.walk(m, d.look_of(font), 0)
         if r.out.len() > 0 { return r.out }
     } } }
     d.plain_paras(d.content(k[0]) ?? "", font, para)
+}
+
+/// Whether rich text shows values of fields.
+fn Markup.has_embeds(m: Markup, depth: u64) -> bool {
+    if depth > 60 { return false }
+    for a in m.attrs { if local_name(a.0) == "embed" { return true } }
+    for k in m.kids { if k.has_embeds(depth + 1) { return true } }
+    false
+}
+
+/// Rich text with the values of the fields it refers to, which are looked for near `n` first.
+fn Dom.embedded(d: Dom, m: Markup, n: u32, depth: u64) -> Markup {
+    let out = Markup { name: m.name.clone(), attrs: m.attrs.clone(), kids: [], text: m.text.clone() }
+    if depth > 60 { return out }
+    for a in m.attrs { if local_name(a.0) == "embed" && a.1.starts_with("#") {
+        let id = a.1[1..].clone()
+        let near = d.up(n)
+        let f = NIL
+        if near != NIL { f = d.by_id(near, id) ?? NIL }
+        if f == NIL { f = d.by_id(d.form, id) ?? NIL }
+        if f != NIL { out.kids.push(Markup.of_text(d.shown_value(f))) }
+        return out
+    } }
+    for k in m.kids { out.kids.push(d.embedded(k, n, depth + 1)) }
+    out
 }
 
 struct Rich { out: Vec<Para>, usual: Para, open: bool }

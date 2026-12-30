@@ -399,7 +399,17 @@ fn Js.xfa_on_list(mut j: Js, id: u32, name: str, a: Args) -> Val fails { Stop } 
             let n = j.xfa_node(j.arg(a, 0))
             if n == NIL { fail j.xfa_fail(BAD_VALUE) }
             if of != NIL {
-                if j.host.x.dom.up(n) == of { j.host.x.dom.detach(n) }
+                if j.host.x.dom.up(n) == of {
+                    // Without its own, an element has what the template gives it. Scripts take
+                    // away a border to have the first one back.
+                    let t = j.host.x.dom.nodes[n.to_u64()].source
+                    let i = j.host.x.dom.place(n)
+                    j.host.x.dom.detach(n)
+                    if t != NIL && (j.host.x.dom.nodes[t.to_u64()].tag is "border" | "margin" | "font" | "para" | "caption" | "assist") {
+                        let c = j.host.x.dom.double(t, .Form)
+                        j.host.x.dom.insert_at(of, c, i)
+                    }
+                }
                 j.host.x.stale = true
             } else {
                 let kept: Vec<u32> = []
