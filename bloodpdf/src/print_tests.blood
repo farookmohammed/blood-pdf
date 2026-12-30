@@ -1,0 +1,269 @@
+namespace bloodpdf
+
+/// `n` pages of 100 by 200 points, each with its number and a red square in the lower left.
+priv fn sheet_pages(n: u64) -> Doc fails { Error } {
+    let d = Doc.new()
+    let f = d.standard_font("Helvetica")?
+    for i in 0..n {
+        let p = d.add_page(100.0, 200.0)
+        let c = Canvas.new()
+        c.fill_color(.Rgb(1.0, 0.0, 0.0))
+        c.fill_rect(0.0, 0.0, 20.0, 20.0)
+        c.fill_color(.Gray(0.0))
+        c.text(mut f, 12.0, 30.0, 100.0, "Page ${i + 1}")
+        d.draw(p, c, false)
+    }
+    d
+}
+
+/// The page numbers on each side, from 1; 0 for a side without any.
+priv fn order(d: Doc, sheets: [SheetSide]) -> str {
+    let all = d.pages()
+    let out = ""
+    for s in sheets {
+        if out != "" { out = "$out " }
+        if s.pages.len() == 0 { out = "${out}0" }
+        for k in 0..s.pages.len() {
+            if k > 0 { out = "$out+" }
+            for i in 0..all.len() { if all[i] == s.pages[k].page { out = "$out${i + 1}" } }
+        }
+    }
+    out
+}
+
+priv fn close_to(a: f64, b: f64) -> bool { fabs(a - b) < 0.01 }
+
+priv fn has(d: [u8], s: str) -> bool { find_bytes(d, 0, s) < d.len() }
+
+test "sheets come in the order asked for" {
+    let d = sheet_pages(5)?
+    assert order(d, d.print_layout(PrintOptions {})?) == "1 2 3 4 5"
+    assert order(d, d.print_layout(PrintOptions { set: .Odd })?) == "1 3 5"
+    assert order(d, d.print_layout(PrintOptions { set: .Even, reverse: true })?) == "4 2"
+    assert order(d, d.print_layout(PrintOptions { pages: [4, 0], copies: 2 })?) == "5 1 5 1"
+    assert order(d, d.print_layout(PrintOptions { pages: [4, 0], copies: 2, collate: false })?) == "5 5 1 1"
+    // Two-sided: a blank back for the last sheet, so that a second copy starts on a front.
+    assert order(d, d.print_layout(PrintOptions { pages: [0, 1, 2], copies: 2, sides: .LongEdge })?) == "1 2 3 0 1 2 3 0"
+    assert order(d, d.print_layout(PrintOptions { pages: [0, 1, 2], copies: 2, collate: false, sides: .LongEdge })?) == "1 2 1 2 3 0 3 0"
+    assert order(d, d.print_layout(PrintOptions { columns: 2, rows: 2 })?) == "1+2+3+4 5"
+    // Five pages need two sheets of four; the empty places are left out.
+    assert order(d, d.print_layout(PrintOptions { booklet: true })?) == "1 2 3 4+5"
+    assert (try d.print_layout(PrintOptions { pages: [5] })) is .Err(_)
+    assert (try d.print_layout(PrintOptions { copies: 0 })) is .Err(_)
+}
+
+test "a full booklet pairs the last page with the first" {
+    let d = sheet_pages(8)?
+    assert order(d, d.print_layout(PrintOptions { booklet: true })?) == "8+1 2+7 6+3 4+5"
+}
+
+test "pages are scaled, turned and centred on the paper" {
+    let d = sheet_pages(1)?
+    let big: Option<(f64, f64)> = .Some((300.0, 420.0))
+    let place = d.print_layout(PrintOptions { paper: big })?[0].pages[0].matrix.nums()
+    assert close_to(place[0], 1.0) && close_to(place[4], 100.0) && close_to(place[5], 110.0)
+    let fit = d.print_layout(PrintOptions { paper: big, scaling: .Fit, margin: 10.0 })?[0].pages[0].matrix.nums()
+    assert close_to(fit[0], 2.0) && close_to(fit[4], 50.0) && close_to(fit[5], 10.0)
+    let corner = d.print_layout(PrintOptions { paper: big, center: false })?[0].pages[0].matrix.nums()
+    assert close_to(corner[4], 0.0) && close_to(corner[5], 220.0)
+    let fill = d.print_layout(PrintOptions { paper: big, scaling: .Stretch })?[0].pages[0].matrix.nums()
+    assert close_to(fill[0], 3.0) && close_to(fill[3], 2.1)
+    let small = d.print_layout(PrintOptions { paper: .Some((50.0, 100.0)) })?[0].pages[0].matrix.nums()
+    assert close_to(small[0], 0.5)
+    let kept = d.print_layout(PrintOptions { paper: .Some((50.0, 100.0)), scaling: .Actual })?[0].pages[0].matrix.nums()
+    assert close_to(kept[0], 1.0) && close_to(kept[4], -25.0)
+    // An upright page on paper that lies on its side.
+    let turned = d.print_layout(PrintOptions { paper: .Some((200.0, 100.0)) })?[0].pages[0].matrix.nums()
+    assert close_to(turned[0], 0.0) && close_to(turned[1], 1.0) && close_to(turned[2], -1.0) && close_to(turned[4], 200.0)
+}
+
+test "a side drawn for a printer looks like the page" {
+    let d = sheet_pages(1)?
+    let o = PrintOptions { dpi: 72.0, paper: .Some((200.0, 400.0)), scaling: .Fit }
+    let r = d.render_side(d.print_layout(o)?[0], o)?
+    assert r.w == 200 && r.h == 400
+    let plain = d.render(d.page(0)?, RenderOptions { dpi: 144.0 })?
+    assert plain.w == 200 && plain.data == r.data
+    o.gray = true
+    let g = d.render_side(d.print_layout(o)?[0], o)?
+    assert g.n == 1 && g.data[399 * 200] == 77 && g.data[0] == 255
+}
+
+priv fn red_pixel(r: Raster, x: u64, y: u64) -> bool { r.data[(y * r.w + x) * 3] == 255 && r.data[(y * r.w + x) * 3 + 1] == 0 }
+
+test "the printed PDF has the sheets with their pages" {
+    let d = sheet_pages(4)?
+    let out = open(d.print(PrintOptions { columns: 2, rows: 2, paper: .Some((200.0, 400.0)), border: true }, .Pdf)?)?
+    assert out.page_count() == 1
+    let r = out.render(out.page(0)?, RenderOptions {})?
+    // The red square of page 1 is in the lower left corner of its place, and so are the others.
+    assert red_pixel(r, 10, 190) && red_pixel(r, 110, 190) && red_pixel(r, 10, 390) && red_pixel(r, 110, 390)
+    assert !red_pixel(r, 10, 100)
+    let text = out.page_text(out.page(0)?, TextOptions {})
+    assert text.contains("Page 1") && text.contains("Page 4")
+}
+
+test "only annotations and layers meant for paper are printed" {
+    let d = Doc.new()
+    let p = d.add_page(100.0, 100.0)
+    let a = d.add_annotation(p, "Square", Rect.new(10.0, 10.0, 40.0, 40.0))
+    d.set_at(a, "IC", reals([1.0, 0.0, 0.0]))
+    d.set_at(a, "F", .Int(4))
+    let _ = d.make_appearance(a)
+    let b = d.add_annotation(p, "Square", Rect.new(60.0, 60.0, 90.0, 90.0))
+    d.set_at(b, "IC", reals([0.0, 0.0, 1.0]))
+    d.set_at(b, "F", .Int(0))
+    let _ = d.make_appearance(b)
+    let o = PrintOptions { dpi: 72.0 }
+    let same = open(d.print(o, .Pdf)?)?
+    for r in [d.render_side(d.print_layout(o)?[0], o)?, same.render(same.page(0)?, RenderOptions {})?] {
+        assert r.data[(75 * 100 + 25) * 3] == 255 && r.data[(75 * 100 + 25) * 3 + 1] == 0
+        assert r.data[(25 * 100 + 75) * 3] == 255
+    }
+    o.annotations = false
+    let none = d.render_side(d.print_layout(o)?[0], o)?
+    for v in none.data { assert v == 255 }
+}
+
+test "a document can forbid printing" {
+    let d = sheet_pages(1)?
+    let rights = Permissions {}
+    rights.print = false
+    let data = d.save(SaveOptions { encrypt: .Some(EncryptOptions { user: "", owner: "boss", permissions: rights, entropy: Vec.filled(32, 7) }) })?
+    let shut = open(data)?
+    assert (try shut.print(PrintOptions {}, .Pdf)) is .Err(_)
+    let owned = open_with(data, "boss")?
+    assert owned.print(PrintOptions {}, .Pdf)?.len() > 0
+}
+
+test "PostScript has outlines for text and names the paper" {
+    let d = sheet_pages(2)?
+    let ps = d.print(PrintOptions { sides: .ShortEdge, paper: .Some(A4) }, .PostScript)?
+    assert has(ps, "%!PS-Adobe-3.0\n") && has(ps, "%%Pages: 2\n") && has(ps, "%%Page: 2 2\n")
+    assert has(ps, "/PageSize [595.276 841.89]") && has(ps, "/Duplex true /Tumble true")
+    assert has(ps, "1 0 0 rg\n") && has(ps, " G\n") && !has(ps, "/ImageType")
+    // Lines stay short, as the document structuring conventions ask.
+    let from: u64 = 0
+    for i in 0..ps.len() {
+        assert ps[i] < 128
+        if ps[i] == 10 {
+            assert i - from <= 255
+            from = i + 1
+        }
+    }
+    let gray = d.print(PrintOptions { gray: true }, .PostScript)?
+    assert !has(gray, " rg\n")
+}
+
+test "what PostScript can't do goes out as a picture" {
+    let d = Doc.new()
+    let p = d.add_page(30.0, 30.0)
+    let c = Canvas.new()
+    c.state(d.add_opacity(0.5, 0.5, "Normal"))
+    c.fill_color(.Rgb(1.0, 0.0, 0.0))
+    c.fill_rect(0.0, 0.0, 30.0, 30.0)
+    d.draw(p, c, false)
+    let ps = d.print(PrintOptions { dpi: 72.0 }, .PostScript)?
+    assert has(ps, "/Width 30 /Height 30") && has(ps, "/FlateDecode filter")
+    let from = find_bytes(ps, 0, "} exec\n") + 7
+    let end = find_bytes(ps, from, "~>")
+    let px = inflate(ascii85_decode(ps.view_of()[from..end + 2]), 100_000)?
+    assert px.len() == 2700 && px[0] == 255 && px[1] >= 126 && px[1] <= 128
+    let old = d.print(PrintOptions { dpi: 72.0, level2: true }, .PostScript)?
+    assert has(old, "/RunLengthDecode filter") && !has(old, "/FlateDecode")
+}
+
+/// Reads one page of printer raster back, as the standard describes it.
+priv fn unpwg(d: [u8], mut at: u64) -> Raster {
+    let (w, h, line, n) = (u32_at(d, at + 372), u32_at(d, at + 376), u32_at(d, at + 392), u32_at(d, at + 420))
+    let r = Raster.new(w, h, n)
+    at += 1796
+    let y: u64 = 0
+    while y < h {
+        let times = d[at].to_u64() + 1
+        at += 1
+        let row: Vec<u8> = []
+        while row.len() < line {
+            let c = d[at].to_u64()
+            at += 1
+            if c < 128 {
+                for _ in 0..c + 1 { row.push_bytes(d[at..at + n]) }
+                at += n
+            } else {
+                row.push_bytes(d[at..at + (257 - c) * n])
+                at += (257 - c) * n
+            }
+        }
+        assert row.len() == line
+        for _ in 0..times {
+            for i in 0..line { r.data[y * line + i] = row[i] }
+            y += 1
+        }
+    }
+    r
+}
+
+test "printer raster decodes to the same pixels" {
+    let d = sheet_pages(2)?
+    // Something for every kind of run: noise, single pixels and long equal stretches.
+    let c = Canvas.new()
+    let seed: u64 = 7
+    for i in 0..400u64 {
+        seed = (seed * 1103515245 + 12345) & 0x7FFF_FFFF
+        c.fill_color(.Rgb((seed >> 8 & 255).to_f64() / 255.0, 0.5, 0.25))
+        c.fill_rect((i % 100).to_f64(), 150.0 + (i / 100).to_f64(), 1.0, 1.0)
+    }
+    d.draw(d.page(1)?, c, false)
+    for gray in [false, true] {
+        let o = PrintOptions { dpi: 72.0, gray, sides: .LongEdge }
+        let out = d.print(o, .PwgRaster)?
+        assert has(out.view_of()[0..13], "RaS2PwgRaster")
+        assert u32_at(out, 4 + 276) == 72 && u32_at(out, 4 + 272) == 1 && u32_at(out, 4 + 368) == 0
+        assert u32_at(out, 4 + 400) == (if gray { 18u64 } else { 19 }) && u32_at(out, 4 + 452) == 2
+        let at: u64 = 4
+        for s in d.print_layout(o)? {
+            let r = unpwg(out, mut at)
+            let want = d.render_side(s, o)?
+            assert r.w == want.w && r.h == want.h && r.data == want.data
+        }
+        assert at == out.len()
+    }
+}
+
+test "paper sizes have their standard names" {
+    assert media_name(A4.0, A4.1) == "iso_a4_210x297mm"
+    assert media_name(612.0, 792.0) == "na_letter_8.5x11in"
+    assert media_name(283.465, 566.929) == "custom_100x200mm_100x200mm"
+}
+
+test "printer messages match the bytes in the standard" {
+    // RFC 8010, appendix A.5: a request with several values, cut to its first attributes.
+    let m = IppMessage { code: 0x0002, id: 1, attributes: [], data: [] }
+    m.add(1, "attributes-charset", 0x47, "utf-8")
+    m.add(2, "sides", 0x44, "two-sided-long-edge")
+    m.add_int(2, "copies", 0x21, 20)
+    m.data = [37, 33]
+    let b = m.encode()
+    let want = std.text.from_hex("020000020000000101470012617474726962757465732d6368617273657400057574662d3802440005736964657300 1374776f2d73696465642d6c6f6e672d65646765210006636f706965730004000000140325 21".replace(" ", ""))?
+    assert b == want
+    let back = IppMessage.decode(b)?
+    assert back.code == 2 && back.attributes.len() == 3 && back.data == m.data
+    assert back.texts("sides") == ["two-sided-long-edge"] && back.int("copies") == .Some(20)
+    for n in 0..b.len() - 2 { assert (try IppMessage.decode(b.view_of()[0..n])) is .Err(_) }
+}
+
+test "the format and the settings follow the printer" {
+    let m = IppMessage { code: 0, id: 1, attributes: [], data: [] }
+    let f: Vec<(u8, Vec<u8>)> = []
+    for s in ["image/jpeg", "image/pwg-raster", "application/postscript"] { f.push((0x49, std.bytes.of_str(s))) }
+    m.attributes.push(IppAttribute { group: 4, name: "document-format-supported", values: f })
+    let got = IppMessage.decode(m.encode())?
+    assert got.ok() && got.best_format() is .Some(.PostScript)
+    let o = PrintOptions { booklet: true, paper: .Some(A4), gray: true }
+    let r = IppMessage.decode(ipp_print_request("ipp://x/ipp/print", "", "job", .PwgRaster, o, [1, 2, 3]).encode())?
+    assert r.texts("printer-uri") == ["ipp://x/ipp/print"] && r.texts("document-format") == ["image/pwg-raster"]
+    assert r.texts("sides") == ["two-sided-short-edge"] && r.texts("media") == ["iso_a4_210x297mm"]
+    assert r.texts("print-color-mode") == ["monochrome"] && r.data == [1, 2, 3]
+    let no = IppMessage { code: 0x0506, id: 1, attributes: [], data: [] }
+    assert !no.ok() && no.problem() == "the printer isn't accepting jobs"
+}

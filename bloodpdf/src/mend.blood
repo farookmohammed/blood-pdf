@@ -1,0 +1,241 @@
+/// Mending the page tree after a file is read: damaged files lose nodes, and some producers
+/// write trees that the rest of the library couldn't edit, such as one page listed twice.
+namespace bloodpdf
+
+const MAX_COPIES: u64 = 10_000
+
+priv struct Mend {
+    seen: Vec<bool>
+    /// Pages found, not counting tree nodes that lost their `/Kids`.
+    pages: u64
+    copies: u64
+    /// Numbers of children that aren't there.
+    lost: Vec<u32>
+    /// Tree nodes without children, though they should have some.
+    empty: Vec<Id>
+}
+
+/// Whether an object looks like a page, even with its `/Type` gone.
+priv fn looks_like_page(d: Doc, m: Dict) -> bool {
+    let t = d.get_name(m, "Type")
+    if t == "Page" { return true }
+    if t == "Pages" || t == "Catalog" || t == "Annot" || m.has("Kids") || m.has("Subtype") || m.has("FT") { return false }
+    m.has("Parent") && (m.has("MediaBox") || (m.has("Contents") && m.has("Resources")))
+}
+
+/// Children listed under a damaged key: an array of nothing but references to pages or nodes.
+priv fn guess_kids(d: Doc, m: Dict) -> Vec<Obj> {
+    for i in 0..m.len() {
+        if m.keys[i] == "Parent" { continue }
+        let .Arr(xs) = d.resolve(m.vals[i]) else { continue }
+        let good = xs.len() > 0
+        for x in xs {
+            let is_ref = x is .Ref(_, _)
+            let fits = false
+            if d.resolve(x).dict() is .Some(k) { fits = looks_like_page(d, k) || d.get_name(k, "Type") == "Pages" }
+            if !is_ref || !fits {
+                good = false
+                break
+            }
+        }
+        if good { return xs.clone() }
+    }
+    []
+}
+
+/// A page tree node is a plain dictionary; a stream loses its data.
+priv fn Doc.plain_dict(mut d: Doc, id: Id) {
+    let m: Option<Dict> = .None
+    if d.at(id) is .Stream(s) { m = .Some(s.dict.clone()) }
+    if m is .Some(x) { d.put(id, .Dict(x.clone())) }
+}
+
+priv fn Doc.mend_node(mut d: Doc, id: Id, path: [u32], mut st: Mend) {
+    let n = id.num.to_u64()
+    if path.len() > 200 || n >= d.objs.len() { return }
+    while st.seen.len() < d.objs.len() { st.seen.push(false) }
+    st.seen[n] = true
+    d.plain_dict(id)
+    let kids: Vec<Obj> = []
+    let changed = false
+    let leaf = false
+    let node = false
+    if d.dict_at(id) is .Some(m) {
+        node = d.get_name(m, "Type") == "Pages"
+        if d.get_arr(m, "Kids") is .Some(ks) { kids = ks.to_vec() } else {
+            if !looks_like_page(d, m) { kids = guess_kids(d, m) }
+            changed = kids.len() > 0
+            leaf = !changed
+        }
+    }
+    if leaf {
+        if node { st.empty.push(id) } else { st.pages += 1 }
+        return
+    }
+    let here = path.to_vec()
+    here.push(id.num)
+    for i in 0..kids.len() {
+        if kids[i] is .Dict(_) {
+            let k = d.add(kids[i].clone())
+            d.set_at(k, "Parent", id.obj())
+            kids[i] = k.obj()
+            changed = true
+        }
+        let .Some(k) = kids[i].as_ref() else { continue }
+        if d.dict_at(k) is .None {
+            st.lost.push(k.num)
+            continue
+        }
+        if here.contains(k.num) { continue }
+        let to = k
+        if k.num.to_u64() < st.seen.len() && st.seen[k.num.to_u64()] {
+            // Listed before: a copy of its own lets it be changed or removed separately.
+            if st.copies >= MAX_COPIES { continue }
+            st.copies += 1
+            let v = d.at(k).clone()
+            to = d.add(v.to_owned())
+            d.set_at(to, "Parent", id.obj())
+            kids[i] = to.obj()
+            changed = true
+        }
+        d.mend_node(to, here, mut st)
+    }
+    if changed { d.set_at(id, "Kids", .Arr(kids)) }
+}
+
+/// Repairs the page tree where it needs it. Sound documents stay untouched.
+fn Doc.mend_pages(mut d: Doc) {
+    let .Some(root) = d.root() else { return }
+    d.plain_dict(root)
+    let top: Option<Id> = .None
+    let direct: Obj = .Null
+    if d.dict_at(root) is .Some(c) {
+        if c.get("Pages") is .Some(v) {
+            if v is .Dict(_) { direct = v.to_owned() } else { top = v.as_ref() }
+        }
+    }
+    if direct is .Dict(_) {
+        let id = d.add(move direct)
+        d.set_at(root, "Pages", id.obj())
+        top = .Some(id)
+    }
+    let .Some(tree) = top else { return }
+    let st = Mend { seen: Vec.filled(d.objs.len(), false), pages: 0, copies: 0, lost: [], empty: [] }
+    d.mend_node(tree, [], mut st)
+    if st.lost.len() == 0 && st.pages > 0 && st.empty.len() == 0 { return }
+    // Something is missing. Look for pages that nothing leads to any more.
+    while st.seen.len() < d.objs.len() { st.seen.push(false) }
+    let spare: Vec<Id> = []
+    for i in 1..d.objs.len() {
+        if st.seen[i] { continue }
+        let .Dict(m) = d.objs[i] else { continue }
+        if !looks_like_page(d, m) { continue }
+        let owner: u32 = 0
+        if m.get("Parent") is .Some(.Ref(n, _)) { owner = n }
+        let known = st.lost.contains(owner)
+        for e in st.empty { if e.num == owner { known = true } }
+        // In a file whose objects are all where they should be, an unlisted page was removed.
+        if known || d.repaired || st.pages == 0 { spare.push(Id { num: i.to_u32(), gen: d.gens[i] }) }
+    }
+    if spare.len() == 0 { return }
+    d.repaired = true
+    d.adopt_pages(tree, spare)
+}
+
+/// Puts pages back under the node they name as their parent, or else at the end of the tree.
+priv fn Doc.adopt_pages(mut d: Doc, tree: Id, spare: [Id]) {
+    let rest: Vec<Obj> = []
+    let groups: Map<u32, Vec<Obj>> = Map.new()
+    for p in spare {
+        let owner: u32 = 0
+        if d.dict_at(p) is .Some(m) { if m.get("Parent") is .Some(.Ref(n, _)) { owner = n } }
+        if owner == 0 || owner == tree.num {
+            rest.push(p.obj())
+            continue
+        }
+        let xs = groups.lookup(owner) ?? []
+        xs.push(p.obj())
+        groups.insert(owner, xs)
+    }
+    for owner in groups.keys_view().to_vec() {
+        let xs = groups.lookup(owner) ?? []
+        let id = Id { num: owner }
+        if d.dict_at(id) is .Some(m) {
+            if d.get_name(m, "Type") == "Pages" && !m.has("Kids") {
+                d.set_at(id, "Kids", .Arr(xs))
+                if !d.under(id, tree) { rest.push(id.obj()) }
+                continue
+            }
+        } else if d.listed(owner) {
+            // The node itself is gone: a new one takes its number and so its place.
+            let m = Dict.typed("Pages")
+            m.set("Kids", .Arr(xs))
+            m.set("Parent", tree.obj())
+            d.put(id, .Dict(move m))
+            continue
+        }
+        for x in xs { rest.push(x.clone()) }
+    }
+    if rest.len() > 0 {
+        let kids: Vec<Obj> = []
+        if d.dict_at(tree) is .Some(m) { if d.get_arr(m, "Kids") is .Some(ks) { kids = ks.to_vec() } }
+        for x in rest {
+            if x.as_ref() is .Some(k) { d.set_at(k, "Parent", tree.obj()) }
+            kids.push(x.clone())
+        }
+        d.set_at(tree, "Kids", .Arr(kids))
+    }
+}
+
+/// Whether some page tree node lists object `n`.
+priv fn Doc.listed(d: Doc, n: u32) -> bool {
+    for o in d.objs {
+        let .Dict(m) = o else { continue }
+        let .Some(xs) = d.get_arr(m, "Kids") else { continue }
+        if d.get_name(m, "Type") != "Pages" { continue }
+        for x in xs { if x is .Ref(k, _) { if k == n { return true } } }
+    }
+    false
+}
+
+/// Whether following `/Parent` from `id` reaches `top`.
+priv fn Doc.under(d: Doc, id: Id, top: Id) -> bool {
+    let cur = id
+    for _ in 0..64 {
+        if cur.num == top.num { return true }
+        let .Some(m) = d.dict_at(cur) else { return false }
+        if m.get("Parent") is .Some(.Ref(n, g)) { cur = Id { num: n, gen: g } } else { return false }
+    }
+    false
+}
+
+/// After a rebuild: when `/Root` is unusable, takes any catalog, any page tree root, or
+/// makes them for the pages that are left.
+fn Doc.find_root(mut d: Doc) {
+    if has_catalog(d) { return }
+    let cat: u64 = 0
+    let tree: u64 = 0
+    let page = false
+    for i in 1..std.num.max(d.objs.len(), 1) {
+        let .Dict(m) = d.objs[i] else { continue }
+        let t = d.get_name(m, "Type")
+        if t == "Catalog" { cat = i }
+        if t == "Pages" && !m.has("Parent") { tree = i }
+        if looks_like_page(d, m) { page = true }
+    }
+    if cat > 0 { d.trailer.set("Root", .Ref(cat.to_u32(), 0)) }
+    if has_catalog(d) { return }
+    if tree == 0 {
+        if !page { return }
+        let m = Dict.typed("Pages")
+        m.set("Kids", .Arr([]))
+        tree = d.add(.Dict(move m)).num.to_u64()
+    }
+    let known = false
+    if d.root() is .Some(r) { if d.dict_at(r) is .Some(m) { known = r.num > 0 && r.num.to_u64() != tree && !looks_like_page(d, m) } }
+    if !known {
+        let c = d.add(.Dict(Dict.typed("Catalog")))
+        d.trailer.set("Root", c.obj())
+    }
+    if d.root() is .Some(r) { d.set_at(r, "Pages", .Ref(tree.to_u32(), 0)) }
+}

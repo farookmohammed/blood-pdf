@@ -184,6 +184,21 @@ test "to pdf/a: device colours get a meaning" {
 test "to pdf/a: the made profiles say what the colours look like" {
     assert parse_icc(srgb_profile(), 3).is_some() && plain_profile(srgb_profile(), 3).is_some()
     assert (icc_header(gray_profile()) ?? ("", "", 0u8)).1 == "GRAY" && (icc_header(cmyk_profile()) ?? ("", "", 0u8)).0 == "prtr"
+    // A table comes out as a table, and shows the same colours.
+    let p = cmyk_profile()
+    let q = plain_profile(p, 4) ?? []
+    if parse_icc(p, 4) is .Some(.IccLut(a)) { if parse_icc(q, 4) is .Some(.IccLut(b)) {
+        let inks: Vec<Vec<f64>> = [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.2, 0.9, 0.4, 0.1], [0.0, 0.0, 0.0, 1.0]]
+        for v in inks {
+            let x = a.to_rgb(v)
+            let y = b.to_rgb(v)
+            let z = cmyk_to_rgb(v[0], v[1], v[2], v[3])
+            assert fabs(x.r - y.r) < 0.03 && fabs(x.g - y.g) < 0.03 && fabs(x.b - y.b) < 0.03
+            assert fabs(x.r - z.r) < 0.12 && fabs(x.g - z.g) < 0.12 && fabs(x.b - z.b) < 0.12
+        }
+        return
+    } }
+    assert false
 }
 
 test "to pdf/a: attached files stay where the level allows them" {
@@ -234,7 +249,11 @@ test "to pdf/a: odd page trees, sizes and a document without pages" {
     let c = converted(rough("1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Kids[3 0 R 3 0 R 9 0 R]/Count 77/MediaBox[0 0 20000 100]>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/Contents 4 0 R>> endobj\n${stream_obj(4, "", "1 0 0 rg 0 0 10000 100 re f")}"), .A2b)?
     let d = open(c.data)?
     let (w, h) = d.page_size(d.page(0)?)
-    assert c.report.conforms() && d.page_count() == 1 && fabs(w - 20000.0) < 1.0 && fabs(h - 100.0) < 0.1
+    assert c.report.conforms() && d.page_count() == 2 && fabs(w - 20000.0) < 1.0 && fabs(h - 100.0) < 0.1
+    // The page listed twice became two, and both look the same.
+    let one = d.render(d.page(0)?, RenderOptions { dpi: 7.2 })?
+    let two = d.render(d.page(1)?, RenderOptions { dpi: 7.2 })?
+    assert one.w == two.w && one.data == two.data
     let none = open(rough("1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[]/Count 0>> endobj\n"))?
     let r = try none.to_pdfa(PdfaOptions {})
     assert !(r is .Ok(_))

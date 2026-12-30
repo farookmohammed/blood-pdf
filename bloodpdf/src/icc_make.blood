@@ -111,10 +111,12 @@ pub fn gray_profile() -> Vec<u8> {
     icc_file("mntr", "GRAY", "XYZ ", t)
 }
 
-/// A version 2 profile that means the same as a grey or matrix profile of any version.
+/// A version 2 profile that means the same as an embedded profile of any version.
 fn plain_profile(d: [u8], n: u64) -> Option<Vec<u8>> {
-    let .Some(.Icc { curves, m, .. }) = parse_icc(d, n) else { return .None }
+    let .Some(cs) = parse_icc(d, n) else { return .None }
     let t = icc_head("Converted from an embedded profile")
+    if cs is .IccLut(lut) { return sampled_profile(lut, n, icc_word(d, 16), t) }
+    let .Icc { curves, m, .. } = cs else { return .None }
     if n == 1 {
         t.push(("kTRC", icc_samples(curves[0])))
         return .Some(icc_file("mntr", "GRAY", "XYZ ", t))
@@ -189,17 +191,48 @@ priv fn icc_lut(nin: u64, nout: u64, grid: u64, cells: [f64]) -> Vec<u8> {
     b
 }
 
+/// An input profile with the colours that a lookup table gives.
+priv fn sampled_profile(lut: IccTable, n: u64, space: str, move t: Vec<(str, Vec<u8>)>) -> Option<Vec<u8>> {
+    if space == "GRAY" {
+        let c: Vec<f64> = []
+        for i in 0..256u64 { c.push(srgb_linear(lut.to_rgb([i.to_f64() / 255.0]).g)) }
+        t.push(("kTRC", icc_samples(c)))
+        return .Some(icc_file("scnr", "GRAY", "XYZ ", t))
+    }
+    if space != "RGB " && space != "CMYK" { return .None }
+    let g: u64 = if n == 3 { 17 } else { 9 }
+    let cells: Vec<f64> = []
+    let all: u64 = 1
+    for _ in 0..n { all *= g }
+    for i in 0..all {
+        let v: Vec<f64> = Vec.filled(n, 0.0)
+        let left = i
+        // The last component changes fastest.
+        for k in 0..n {
+            v[n - 1 - k] = (left % g).to_f64() / (g - 1).to_f64()
+            left = left / g
+        }
+        push_lab(mut cells, lut.to_rgb(v))
+    }
+    t.push(("A2B0", icc_lut(n, 3, g, cells)))
+    .Some(icc_file("scnr", space, "Lab ", t))
+}
+
+/// A colour as version 2 encodes Lab, with 100 and 127 as 0xFF00.
+priv fn push_lab(mut to: Vec<f64>, c: Rgb) {
+    let (l, a, b) = rgb_to_lab(c)
+    to.push(l / 100.0 * 65280.0 / 65535.0)
+    to.push((a + 128.0) * 256.0 / 65535.0)
+    to.push((b + 128.0) * 256.0 / 65535.0)
+}
+
 /// A printer profile whose colours are the ones this library shows for DeviceCMYK, which
 /// follow a common press standard.
 pub fn cmyk_profile() -> Vec<u8> {
     let g: u64 = 9
     let to_lab: Vec<f64> = []
     for c in 0..g { for m in 0..g { for y in 0..g { for k in 0..g {
-        let (l, a, b) = rgb_to_lab(cmyk_to_rgb(c.to_f64() / 8.0, m.to_f64() / 8.0, y.to_f64() / 8.0, k.to_f64() / 8.0))
-        // Version 2 encodes 100 and 127 as 0xFF00.
-        to_lab.push(l / 100.0 * 65280.0 / 65535.0)
-        to_lab.push((a + 128.0) * 256.0 / 65535.0)
-        to_lab.push((b + 128.0) * 256.0 / 65535.0)
+        push_lab(mut to_lab, cmyk_to_rgb(c.to_f64() / 8.0, m.to_f64() / 8.0, y.to_f64() / 8.0, k.to_f64() / 8.0))
     } } } }
     let from_lab: Vec<f64> = []
     for i in 0..17u64 { for j in 0..17u64 { for k in 0..17u64 {

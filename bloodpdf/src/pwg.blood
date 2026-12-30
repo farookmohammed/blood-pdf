@@ -1,0 +1,98 @@
+/// PWG Raster (PWG 5102.4), the format that every IPP Everywhere printer takes.
+namespace bloodpdf
+
+/// The standard name of a paper size given in points, such as `iso_a4_210x297mm`.
+pub fn media_name(w: f64, h: f64) -> str {
+    let sizes: Vec<(str, f64, f64)> = [
+        ("iso_a3_297x420mm", 297.0, 420.0), ("iso_a4_210x297mm", 210.0, 297.0), ("iso_a5_148x210mm", 148.0, 210.0)
+        ("iso_a6_105x148mm", 105.0, 148.0), ("iso_b5_176x250mm", 176.0, 250.0), ("jis_b5_182x257mm", 182.0, 257.0)
+        ("na_letter_8.5x11in", 215.9, 279.4), ("na_legal_8.5x14in", 215.9, 355.6), ("na_ledger_11x17in", 279.4, 431.8)
+        ("na_executive_7.25x10.5in", 184.15, 266.7), ("na_number-10_4.125x9.5in", 104.775, 241.3), ("iso_dl_110x220mm", 110.0, 220.0)
+    ]
+    let (x, y) = (w * 25.4 / 72.0, h * 25.4 / 72.0)
+    for s in sizes { if fabs(s.1 - x) < 1.0 && fabs(s.2 - y) < 1.0 { return s.0.clone() } }
+    let (a, b) = (std.f64.round(x).to_i64(), std.f64.round(y).to_i64())
+    "custom_${a}x${b}mm_${a}x${b}mm"
+}
+
+priv fn put_u32(mut h: Vec<u8>, at: u64, v: u64) { for i in 0..4u64 { h[at + i] = ((v >> (24 - i * 8)) & 255).to_u8() } }
+
+priv fn put_text(mut h: Vec<u8>, at: u64, s: str) {
+    let b: [u8] = s
+    for i in 0..std.num.min(b.len(), 63) { h[at + i] = b[i] }
+}
+
+/// The page header, 1796 bytes.
+priv fn pwg_header(r: Raster, s: SheetSide, o: PrintOptions, dpi: u64, total: u64) -> Vec<u8> {
+    let h: Vec<u8> = Vec.filled(1796, 0)
+    put_text(mut h, 0, "PwgRaster")
+    let two = !(o.sides is .One) || o.booklet
+    let short = o.sides is .ShortEdge || o.booklet && !(o.sides is .LongEdge)
+    put_u32(mut h, 272, if two { 1 } else { 0 })
+    put_u32(mut h, 276, dpi)
+    put_u32(mut h, 280, dpi)
+    put_u32(mut h, 340, 1)
+    put_u32(mut h, 352, std.f64.round(s.width).to_u64())
+    put_u32(mut h, 356, std.f64.round(s.height).to_u64())
+    put_u32(mut h, 368, if two && short { 1 } else { 0 })
+    put_u32(mut h, 372, r.w)
+    put_u32(mut h, 376, r.h)
+    put_u32(mut h, 384, 8)
+    put_u32(mut h, 388, r.n * 8)
+    put_u32(mut h, 392, r.w * r.n)
+    // sGray or sRGB, pixel by pixel.
+    put_u32(mut h, 400, if r.n == 1 { 18 } else { 19 })
+    put_u32(mut h, 420, r.n)
+    put_u32(mut h, 452, total)
+    put_u32(mut h, 456, 1)
+    put_u32(mut h, 460, 1)
+    put_text(mut h, 1732, media_name(s.width, s.height))
+    h
+}
+
+/// Compresses the rows: equal rows are counted, and within a row runs of equal pixels.
+priv fn pwg_rows(mut out: Vec<u8>, r: Raster) {
+    let stride = r.w * r.n
+    let y: u64 = 0
+    while y < r.h {
+        let row = r.data.view_of()[y * stride..(y + 1) * stride]
+        let same: u64 = 1
+        while y + same < r.h && same < 256 && r.data.view_of()[(y + same) * stride..(y + same + 1) * stride] == row { same += 1 }
+        out.push((same - 1).to_u8())
+        let x: u64 = 0
+        while x < r.w {
+            let run: u64 = 1
+            while x + run < r.w && run < 128 && same_pixel(row, r.n, x, x + run) { run += 1 }
+            if run > 1 || x + 1 == r.w {
+                out.push((run - 1).to_u8())
+                out.push_bytes(row[x * r.n..(x + 1) * r.n])
+                x += run
+                continue
+            }
+            let end = x + 1
+            while end < r.w && end - x < 128 && !(end + 1 < r.w && same_pixel(row, r.n, end, end + 1)) { end += 1 }
+            // A single pixel has no code of its own as a literal; it is a run of one.
+            if end - x == 1 { out.push(0) } else { out.push((257 - (end - x)).to_u8()) }
+            out.push_bytes(row[x * r.n..end * r.n])
+            x = end
+        }
+        y += same
+    }
+}
+
+priv fn same_pixel(row: [u8], n: u64, a: u64, b: u64) -> bool {
+    for k in 0..n { if row[a * n + k] != row[b * n + k] { return false } }
+    true
+}
+
+fn Doc.print_pwg(d: Doc, sheets: [SheetSide], o: PrintOptions) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = std.bytes.of_str("RaS2")
+    let own = o.clone()
+    own.dpi = std.f64.round(d.print_dpi(o))
+    for s in sheets {
+        let r = d.render_side(s, own)?
+        out.push_bytes(pwg_header(r, s, o, own.dpi.to_u64(), sheets.len()))
+        pwg_rows(mut out, r)
+    }
+    out
+}

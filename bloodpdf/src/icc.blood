@@ -1,0 +1,299 @@
+/// ICC profiles built from lookup tables (ICC.1:2022, 10.10 to 10.12): `mft1`, `mft2` and
+/// `mAB ` device-to-connection-space tables, taken from there to sRGB.
+///
+/// The perceptual table (A2B0) is used, like PDFium does, or the first other one there is.
+namespace bloodpdf
+
+/// How a connection-space value is packed into 0..1.
+@derive(Copy)
+priv enum Packing { Xyz, Lab8, Lab16, LabV4 }
+
+/// A profile's path from device values to the connection space:
+/// `first` curves, table, `mid` curves, matrix, `last` curves. Empty parts are skipped.
+pub struct IccTable {
+    n: u64
+    /// The device space is itself Lab, with components in Lab's own ranges.
+    lab: bool
+    first: Vec<Vec<f64>>
+    grid: Vec<u64>
+    points: Vec<f32>
+    mid: Vec<Vec<f64>>
+    m: Vec<f64>
+    last: Vec<Vec<f64>>
+    out: Packing
+    /// The darkest colour the table gives, in XYZ. It is mapped to sRGB's black.
+    black: [f64; 3]
+}
+
+/// The darkest colour of the version 4 perceptual reference medium.
+const PCS_BLACK: [f64; 3] = [0.00336, 0.0034731, 0.00287]
+const D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+
+/// Where the tag starts, or nothing.
+fn icc_tag(d: [u8], sig: str) -> Option<u64> {
+    let s: [u8] = sig
+    for i in 0..std.num.min(u32_at(d, 128), 200) {
+        let e = 132 + i * 12
+        if e + 12 > d.len() { break }
+        if d[e] == s[0] && d[e + 1] == s[1] && d[e + 2] == s[2] && d[e + 3] == s[3] {
+            let at = u32_at(d, e + 4)
+            return if at >= 128 && at + 12 <= d.len() { .Some(at) } else { .None }
+        }
+    }
+    .None
+}
+
+fn icc_word(d: [u8], at: u64) -> str { if at + 4 <= d.len() { std.text.from_utf8_lossy(d[at..at + 4]) } else { "" } }
+
+/// Reads the profile's lookup table; nothing when it has none that takes `n` components.
+fn parse_icc_table(d: [u8], n: u64) -> Option<IccTable> {
+    if d.len() < 132 { return .None }
+    let space = icc_word(d, 16)
+    let want: u64 = match space { "GRAY" => 1, "RGB " | "Lab " => 3, "CMYK" => 4, _ => 0 }
+    if want != n { return .None }
+    let xyz = icc_word(d, 20) == "XYZ "
+    if !xyz && icc_word(d, 20) != "Lab " { return .None }
+    let first_tag = true
+    for sig in ["A2B0", "A2B1", "A2B2"] {
+        if icc_tag(d, sig) is .Some(at) {
+            let kind = icc_word(d, at)
+            let t: Option<IccTable> = if kind == "mAB " { read_mab(d, at, n) } else if kind == "mft1" || kind == "mft2" { read_mft(d, at, n, kind == "mft2") } else { .None }
+            if t is .Some(x) {
+                let r = x.clone()
+                r.lab = space == "Lab "
+                r.out = if xyz { .Xyz } else if kind == "mft1" { .Lab8 } else if kind == "mft2" { .Lab16 } else { .LabV4 }
+                // Black point compensation, as Little CMS does it for the perceptual table.
+                if first_tag { r.black = if d[8] >= 4 { PCS_BLACK } else { r.darkest() } }
+                return .Some(r)
+            }
+        }
+        first_tag = false
+    }
+    .None
+}
+
+priv fn blank_table(n: u64) -> IccTable {
+    IccTable { n, lab: false, first: [], grid: [], points: [], mid: [], m: [], last: [], out: .Xyz, black: [0.0, 0.0, 0.0] }
+}
+
+/// How many values a table with this grid holds, or 0 when it is out of bounds.
+priv fn grid_size(grid: [u64]) -> u64 {
+    let total: u64 = 3
+    for g in grid {
+        if g == 0 || total * g > 50_000_000 { return 0 }
+        total *= g
+    }
+    total
+}
+
+priv fn read_values(d: [u8], at: u64, count: u64, wide: bool) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0..count { v.push(if wide { u16_at(d, at + i * 2).to_f32() / 65535.0 } else { d[at + i].to_f32() / 255.0 }) }
+    v
+}
+
+priv fn read_steps(d: [u8], at: u64, count: u64, wide: bool) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for i in 0..count { v.push(if wide { u16_at(d, at + i * 2).to_f64() / 65535.0 } else { d[at + i].to_f64() / 255.0 }) }
+    v
+}
+
+priv fn read_mft(d: [u8], at: u64, n: u64, wide: bool) -> Option<IccTable> {
+    let t = blank_table(n)
+    if at + 52 > d.len() || d[at + 8].to_u64() != n || d[at + 9] != 3 { return .None }
+    let g = d[at + 10].to_u64()
+    let (ins, outs): (u64, u64) = if wide { (u16_at(d, at + 48), u16_at(d, at + 50)) } else { (256, 256) }
+    if ins < 2 || outs < 2 { return .None }
+    let size: u64 = if wide { 2 } else { 1 }
+    let p = at + (if wide { 52 } else { 48 })
+    t.grid = Vec.filled(n, g)
+    let total = grid_size(t.grid)
+    if total == 0 || p + (ins * n + total + outs * 3) * size > d.len() { return .None }
+    for i in 0..n { t.first.push(read_steps(d, p + i * ins * size, ins, wide)) }
+    p += ins * n * size
+    t.points = read_values(d, p, total, wide)
+    p += total * size
+    for i in 0..3u64 { t.last.push(read_steps(d, p + i * outs * size, outs, wide)) }
+    .Some(t)
+}
+
+priv fn read_mab(d: [u8], at: u64, n: u64) -> Option<IccTable> {
+    let t = blank_table(n)
+    if at + 32 > d.len() || d[at + 8].to_u64() != n || d[at + 9] != 3 { return .None }
+    let part: Vec<u64> = []
+    for i in 0..5 {
+        let o = u32_at(d, at + 12 + i * 4)
+        if o != 0 && at + o + 12 > d.len() { return .None }
+        part.push(if o == 0 { 0 } else { at + o })
+    }
+    if part[0] != 0 { t.last = curve_set(d, part[0], 3) }
+    if part[1] != 0 { for i in 0..12 { t.m.push(fixed_at(d, part[1] + i * 4)) } }
+    if part[2] != 0 { t.mid = curve_set(d, part[2], 3) }
+    if part[3] != 0 {
+        let p = part[3]
+        if p + 20 > d.len() { return .None }
+        for i in 0..n { t.grid.push(d[p + i].to_u64()) }
+        let wide = d[p + 16] == 2
+        let total = grid_size(t.grid)
+        if total == 0 || p + 20 + total * (if wide { 2u64 } else { 1u64 }) > d.len() { return .None }
+        t.points = read_values(d, p + 20, total, wide)
+        if part[4] != 0 { t.first = curve_set(d, part[4], n) }
+    } else if n != 3 { return .None }
+    .Some(t)
+}
+
+priv fn fixed_at(d: [u8], at: u64) -> f64 { u32_at(d, at).to_u32().to_i32().to_f64() / 65536.0 }
+
+/// Curves stored one after the other, each padded to four bytes.
+priv fn curve_set(d: [u8], start: u64, count: u64) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    let at = start
+    for _ in 0..count {
+        out.push(icc_curve(d, at))
+        if icc_word(d, at) == "para" {
+            let k: u64 = match u16_at(d, at + 8) { 0 => 1, 1 => 3, 2 => 4, 3 => 5, _ => 7 }
+            at += 12 + k * 4
+        } else { at += 12 + (u32_at(d, at + 8) * 2 + 3) / 4 * 4 }
+    }
+    out
+}
+
+/// A tone curve as evenly spaced samples.
+fn icc_curve(d: [u8], at: u64) -> Vec<f64> {
+    if icc_word(d, at) == "para" {
+        let f = u16_at(d, at + 8)
+        let p: Vec<f64> = []
+        for k in 0..7 { p.push(fixed_at(d, at + 12 + k * 4)) }
+        let out: Vec<f64> = []
+        for i in 0..4096u64 { out.push(fclamp(para_at(f, p, i.to_f64() / 4095.0), 0.0, 1.0)) }
+        return out
+    }
+    let n = u32_at(d, at + 8)
+    if n == 0 { return [0.0, 1.0] }
+    if n == 1 {
+        let g = u16_at(d, at + 12).to_f64() / 256.0
+        let out: Vec<f64> = []
+        for i in 0..4096u64 { out.push(std.f64.pow(i.to_f64() / 4095.0, g)) }
+        return out
+    }
+    if n > 65536 || at + 12 + n * 2 > d.len() { return [0.0, 1.0] }
+    read_steps(d, at + 12, n, true)
+}
+
+/// The parametric curve types of ICC.1:2022, 10.18.
+priv fn para_at(kind: u64, p: [f64], x: f64) -> f64 {
+    let (g, a, b, c) = (p[0], p[1], p[2], p[3])
+    let power = if a * x + b > 0.0 { std.f64.pow(a * x + b, g) } else { 0.0 }
+    match kind {
+        0 => std.f64.pow(x, g)
+        1 => if a * x + b >= 0.0 { power } else { 0.0 }
+        2 => if a * x + b >= 0.0 { power + c } else { c }
+        3 => if x >= p[4] { power } else { c * x }
+        _ => if x >= p[4] { power + p[5] } else { c * x + p[6] }
+    }
+}
+
+fn curve_at(c: Vec<f64>, x: f64) -> f64 {
+    let p = fclamp(x, 0.0, 1.0) * (c.len() - 1).to_f64()
+    let k = std.num.min(p.to_u64(), c.len() - 2)
+    c[k] + (c[k + 1] - c[k]) * (p - k.to_f64())
+}
+
+/// The table's value at `v`, each 0..1. The last three inputs go through the tetrahedron
+/// that holds the point, which keeps greys clean; one before them is linear.
+priv fn IccTable.lookup(t: IccTable, v: [f64; 4]) -> [f64; 3] {
+    let n = t.n
+    let base: u64 = 0
+    let step: [u64; 4] = [0, 0, 0, 0]
+    let f: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let s: u64 = 3
+    for r in 0..n {
+        let i = n - 1 - r
+        let g = t.grid[i]
+        let p = fclamp(v[i], 0.0, 1.0) * (g - 1).to_f64()
+        let k = if g < 2 { 0u64 } else { std.num.min(p.to_u64(), g - 2) }
+        f[i] = p - k.to_f64()
+        step[i] = if g < 2 { 0 } else { s }
+        base += k * s
+        s *= g
+    }
+    if n == 4 {
+        let a = t.simplex(base, step, f, 1, 4)
+        if f[0] == 0.0 { return a }
+        let b = t.simplex(base + step[0], step, f, 1, 4)
+        return [a[0] + (b[0] - a[0]) * f[0], a[1] + (b[1] - a[1]) * f[0], a[2] + (b[2] - a[2]) * f[0]]
+    }
+    t.simplex(base, step, f, 0, n)
+}
+
+/// Walks from the cell's low corner to its high one along the axes from `lo` up to `hi`,
+/// those with the largest fraction first.
+priv fn IccTable.simplex(t: IccTable, base: u64, step: [u64; 4], frac: [f64; 4], lo: u64, hi: u64) -> [f64; 3] {
+    let out: [f64; 3] = [t.points[base].to_f64(), t.points[base + 1].to_f64(), t.points[base + 2].to_f64()]
+    let used: [bool; 4] = [false, false, false, false]
+    let at = base
+    for _ in lo..hi {
+        let best = hi
+        for i in lo..hi { if !used[i] { if best == hi { best = i } else if frac[i] > frac[best] { best = i } } }
+        used[best] = true
+        let to = at + step[best]
+        if frac[best] > 0.0 { for c in 0..3 { out[c] = out[c] + (t.points[to + c].to_f64() - t.points[at + c].to_f64()) * frac[best] } }
+        at = to
+    }
+    out
+}
+
+/// What full ink, or no light, comes out as. Nothing lighter than half counts as black.
+priv fn IccTable.darkest(t: IccTable) -> [f64; 3] {
+    let ink: Vec<f64> = Vec.filled(4, if t.n == 4 { 1.0 } else { 0.0 })
+    let c = t.to_xyz(ink)
+    if c[1] > lab_g(66.0 / 116.0) { return lab_to_xyz(50.0, 0.0, 0.0) }
+    [fmax(c[0], 0.0), fmax(c[1], 0.0), fmax(c[2], 0.0)]
+}
+
+/// Device components to sRGB.
+fn IccTable.to_rgb(t: IccTable, v: [f64]) -> Rgb {
+    let c = t.to_xyz(v)
+    for i in 0..3 { c[i] = (c[i] - t.black[i]) * D50[i] / (D50[i] - t.black[i]) }
+    d50_to_rgb(c[0], c[1], c[2])
+}
+
+/// Device components to XYZ under D50.
+priv fn IccTable.to_xyz(t: IccTable, v: [f64]) -> [f64; 3] {
+    let x: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..t.n { x[i] = nth(v, i) }
+    if t.lab {
+        x = [x[0] / 100.0, (x[1] + 128.0) / 255.0, (x[2] + 128.0) / 255.0, 0.0]
+        if t.out is .Lab16 | .Xyz { for i in 0..3 { x[i] = x[i] * 65280.0 / 65535.0 } }
+    }
+    if t.first.len() > 0 { for i in 0..t.n { x[i] = curve_at(t.first[i], x[i]) } }
+    let p: [f64; 3] = if t.points.len() > 0 { t.lookup(x) } else { [x[0], x[1], x[2]] }
+    if t.mid.len() > 0 { for i in 0..3 { p[i] = curve_at(t.mid[i], p[i]) } }
+    if t.m.len() > 0 {
+        let q = p
+        for i in 0..3 { p[i] = t.m[i * 3] * q[0] + t.m[i * 3 + 1] * q[1] + t.m[i * 3 + 2] * q[2] + t.m[9 + i] }
+    }
+    if t.last.len() > 0 { for i in 0..3 { p[i] = curve_at(t.last[i], p[i]) } }
+    match t.out {
+        .Xyz => {
+            let k = 65535.0 / 32768.0
+            [p[0] * k, p[1] * k, p[2] * k]
+        }
+        .Lab8 | .LabV4 => lab_to_xyz(p[0] * 100.0, p[1] * 255.0 - 128.0, p[2] * 255.0 - 128.0)
+        .Lab16 => lab_to_xyz(p[0] * 6553500.0 / 65280.0, p[1] * 65535.0 / 256.0 - 128.0, p[2] * 65535.0 / 256.0 - 128.0)
+    }
+}
+
+fn lab_to_xyz(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let y = (l + 16.0) / 116.0
+    [D50[0] * lab_g(y + a / 500.0), D50[1] * lab_g(y), D50[2] * lab_g(y - b / 200.0)]
+}
+
+/// D50 XYZ to sRGB (Bradford).
+fn d50_to_rgb(x: f64, y: f64, z: f64) -> Rgb {
+    Rgb {
+        r: srgb_gamma(3.1338561 * x - 1.6168667 * y - 0.4906146 * z)
+        g: srgb_gamma(-0.9787684 * x + 1.9161415 * y + 0.033454 * z)
+        b: srgb_gamma(0.0719453 * x - 0.2289914 * y + 1.4052427 * z)
+    }
+}
