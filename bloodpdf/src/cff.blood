@@ -309,7 +309,7 @@ pub fn Cff.parse_type1(src: [u8]) -> Cff fails { Error } {
     f
 }
 
-priv fn strip_pfb(d: [u8]) -> Vec<u8> {
+fn strip_pfb(d: [u8]) -> Vec<u8> {
     if d.len() < 6 || d[0] != 128 { return d.to_vec() }
     let out: Vec<u8> = []
     let i: u64 = 0
@@ -333,7 +333,7 @@ priv fn t1_decrypt(d: [u8], key: u32, skip: u64) -> Vec<u8> {
     out
 }
 
-priv fn num_array(d: [u8], key: str) -> Option<Vec<f64>> {
+fn num_array(d: [u8], key: str) -> Option<Vec<f64>> {
     let at = find_bytes(d, 0, key)
     if at >= d.len() { return .None }
     at += key.len()

@@ -102,6 +102,7 @@ fn OutFont.lay(f: OutFont, text: [u32], base: u8) -> Vec<Piece> {
     if text.len() == 0 { return out }
     let (levels, _) = f.levels(text, base)
     let .Some(sf) = f.shaping else {
+        if f.type1 is .Some(t) { return f.lay_type1(t, text, levels) }
         for i in visual_order(levels) {
             let cp = text[i]
             if cp >= 0x200B && (cp <= 0x200F || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)) && f.code(cp) is .None { continue }
@@ -247,7 +248,7 @@ fn OutFont.parts(mut f: OutFont, text: [u32], base: u8, extra: f64) -> Vec<Part>
         if !wide {
             let cp = puts[0].cp
             if f.code(cp) is .None { let _ = f.missing.insert(cp) }
-            codes.push(puts[0].gid)
+            codes.push(f.type1_code(puts[0].gid, p.text) ?? puts[0].gid)
         } else {
             for g in puts {
                 if g.gid != 0 { continue }
