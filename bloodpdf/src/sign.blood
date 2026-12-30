@@ -85,7 +85,7 @@ pub fn Signature.covered(s: Signature, file: [u8]) -> Option<Vec<u8>> {
 }
 
 /// Checks a signature against the file it came from. This says whether the data and the key
-/// fit; whether to trust the certificate is up to the caller.
+/// fit; `Doc.check_trust` also decides whether the signer can be trusted.
 pub fn Signature.check(s: Signature, file: [u8]) -> SignatureCheck {
     let r = SignatureCheck { intact: false, genuine: false, covers_file: false, digest: "", time: "", signer: .None, others: [], chain: 0, problem: "" }
     let .Some(data) = s.covered(file) else {
@@ -126,91 +126,34 @@ priv fn Signature.check_data(s: Signature, data: [u8], mut r: SignatureCheck) fa
         r.signer = .Some(cert)
         return
     }
-    let top = der_kids(c, der_at(c, 0, c.len())?)?
-    if top.len() < 2 { fail .Invalid("not a PKCS#7 signature") }
-    if oid(c, top[0]) != OID_SIGNED { fail .Invalid("not a PKCS#7 signature") }
-    let sd = der_kids(c, der_at(c, top[1].body.0, top[1].body.1)?)?
-    if sd.len() < 4 { fail .Invalid("unfinished PKCS#7 signature") }
-    let certs: Vec<Certificate> = []
-    for e in sd {
-        if e.tag == 0xA0 {
-            for x in der_kids(c, e)? {
-                if x.tag != 0x30 { continue }
-                let one = try Certificate.parse(raw_of(c, x))
-                if move one is .Ok(k) { certs.push(k) }
-            }
-        }
-    }
-    let infos = der_kids(c, sd[sd.len() - 1])?
-    if infos.len() == 0 { fail .Invalid("a PKCS#7 signature without a signer") }
-    let si = der_kids(c, infos[0])?
-    if si.len() < 5 { fail .Invalid("unfinished signer information") }
-    let signer: Option<u64> = .None
-    if si[1].tag == 0x30 {
-        let who = der_kids(c, si[1])?
-        for i in 0..certs.len() { if who.len() == 2 { if certs[i].issuer_der.view_of() == raw_of(c, who[0]) && certs[i].serial_der.view_of() == raw_of(c, who[1]) { signer = .Some(i) } } }
-    } else {
-        // By key identifier, which is an extension's value inside the certificate.
-        let key = der(4, body_of(c, si[1]))
-        for i in 0..certs.len() { if signer is .None { if contains_bytes(certs[i].tbs, key) { signer = .Some(i) } } }
-    }
-    let alg = der_kids(c, si[2])?
-    let how = if alg.len() > 0 { hash_named(oid(c, alg[0])) ?? "" } else { "" }
-    if how == "" { fail .Unsupported("digest algorithm") }
-    r.digest = how.clone()
+    let m = Cms.read(c)?
+    r.digest = m.digest.clone()
     // What was signed: the file's bytes, or enclosed content that holds their hash.
-    let encap = der_kids(c, sd[2])?
-    let content: Vec<u8> = data.to_vec()
     let bound = true
-    if encap.len() > 1 {
-        let inner = octets(c, der_at(c, encap[1].body.0, encap[1].body.1)?)?
-        if oid(c, encap[0]) == OID_TST {
-            let t = der_kids(inner, der_at(inner, 0, inner.len())?)?
-            if t.len() < 5 { fail .Invalid("bad time stamp") }
-            let imprint = der_kids(inner, t[2])?
-            if imprint.len() < 2 { fail .Invalid("bad time stamp") }
-            let ha = der_kids(inner, imprint[0])?
-            let hn = if ha.len() > 0 { hash_named(oid(inner, ha[0])) ?? "" } else { "" }
-            bound = hn != "" && hash_bytes(hn, data).view_of() == body_of(inner, imprint[1])
-            r.time = std.text.from_utf8_lossy(body_of(inner, t[4]))
+    let content = data.to_vec()
+    if m.content is .Some(inner) {
+        if m.kind == OID_TST {
+            let (hn, hash, time, _) = stamp_info(inner)?
+            bound = hn != "" && hash_bytes(hn, data) == hash
+            r.time = time
         } else { bound = inner == std.crypto.sha1(data).to_vec() || inner.view_of() == data }
-        content = inner
+        content = inner.clone()
     }
-    let at: u64 = 3
-    let signed = content.clone()
-    if si[3].tag == 0xA0 {
-        at = 4
-        let found = false
-        for a in der_kids(c, si[3])? {
-            let kv = der_kids(c, a)?
-            if kv.len() < 2 { continue }
-            let vals = der_kids(c, kv[1])?
-            if vals.len() == 0 { continue }
-            let o = oid(c, kv[0])
-            if o == OID_DIGEST {
-                found = true
-                r.intact = bound && hash_bytes(how, content).view_of() == body_of(c, vals[0])
-            }
-            if o == OID_TIME && r.time == "" { r.time = std.text.from_utf8_lossy(body_of(c, vals[0])) }
-        }
-        if !found { fail .Invalid("signed attributes without a digest") }
-        // Signed as a SET, although stored with an implicit tag.
-        signed = der(0x31, body_of(c, si[3]))
-    }
-    if si.len() < at + 2 { fail .Invalid("unfinished signer information") }
-    let .Some(k) = signer else { fail .Invalid("the signer's certificate is missing") }
-    r.genuine = certs[k].checks(raw_of(c, si[at]), how, signed, octets(c, si[at + 1])?)?
-    if at == 3 { r.intact = r.genuine && bound }
+    if r.time == "" { if find_attr(m.signed, OID_TIME) is .Some(v) { r.time = std.text.from_utf8_lossy(body_of(v, der_at(v, 0, v.len())?)) } }
+    let .Some(k) = m.signer else { fail .Invalid("the signer's certificate is missing") }
+    let (same, genuine) = m.verify(content)?
+    r.genuine = genuine
+    r.intact = bound && same
     // Follow issuers among the enclosed certificates.
     let cur = k
-    for _ in 0..certs.len() {
+    for _ in 0..m.certs.len() {
         let next: Option<u64> = .None
-        for i in 0..certs.len() { if i != cur && next is .None { if certs[cur].issued_by(certs[i]) { next = .Some(i) } } }
+        for i in 0..m.certs.len() { if i != cur && next is .None { if m.certs[cur].issued_by(m.certs[i]) { next = .Some(i) } } }
         let .Some(i) = next else { break }
         cur = i
         r.chain += 1
     }
-    for i in 0..certs.len() { if i == k { r.signer = .Some(certs[i].clone()) } else { r.others.push(certs[i].clone()) } }
+    for i in 0..m.certs.len() { if i == k { r.signer = .Some(m.certs[i].clone()) } else { r.others.push(m.certs[i].clone()) } }
 }
 
 priv fn contains_bytes(d: [u8], w: [u8]) -> bool {
@@ -235,7 +178,12 @@ pub struct SignInfo {
 }
 
 /// A file that is complete except for its signature value.
-pub struct Prepared { pub file: Vec<u8>, pub range: Vec<u64> }
+pub struct Prepared {
+    pub file: Vec<u8>
+    pub range: Vec<u64>
+    /// The key for the document's integrity code, which goes into the signature.
+    pub mac_key: Vec<u8> = []
+}
 
 /// The bytes that have to be signed.
 pub fn Prepared.data(p: Prepared) -> Vec<u8> {
@@ -246,6 +194,10 @@ pub fn Prepared.data(p: Prepared) -> Vec<u8> {
 
 /// Puts signature data (such as a PKCS#7 file made elsewhere) into its place.
 pub fn Prepared.finish(p: Prepared, value: [u8]) -> Vec<u8> fails { Error } {
+    if p.mac_key.len() > 0 {
+        let whole = cms_with_attr(value, OID_MAC_DATA, mac_token(p.mac_key, p.data(), .Some(signature_value(value)?)))?
+        return Prepared { file: p.file.clone(), range: p.range.clone() }.finish(whole)?
+    }
     let at = p.range[1] + 1
     let room = p.range[2] - p.range[1] - 2
     if value.len() * 2 > room { fail .Limit("a signature of ${value.len()} bytes; raise reserve") }
@@ -270,7 +222,7 @@ pub fn Doc.prepare_signature(mut d: Doc, field: str, o: SignInfo) -> Prepared fa
     let .Some(f) = d.field(field) else { fail .Invalid("no field named $field") }
     if !(f.kind is .Signature) { fail .Invalid("$field is not a signature field") }
     if f.value.len() > 0 || d.signed(f.id) { fail .Invalid("$field is already signed") }
-    let v = Dict.typed("Sig")
+    let v = Dict.typed(if o.sub_filter == "ETSI.RFC3161" { "DocTimeStamp" } else { "Sig" })
     v.set("Filter", name("Adobe.PPKLite"))
     v.set("SubFilter", name(o.sub_filter))
     v.set("ByteRange", .Arr([.Int(0), .Int(1111111111), .Int(2222222222), .Int(3333333333)]))
@@ -298,7 +250,7 @@ pub fn Doc.prepare_signature(mut d: Doc, field: str, o: SignInfo) -> Prepared fa
         }
     }
     if d.own_form() is .Some(a) { d.set_at(a, "SigFlags", .Int(3)) }
-    let file = if d.original.len() > 0 && !d.repaired { d.save_incremental()? } else { d.save(SaveOptions {})? }
+    let file = if d.original.len() > 0 && !d.repaired { d.save_update(.Some(id))? } else { d.save_as(SaveOptions {}, .Some(id))? }
     let r = find_bytes(file, 0, RANGE_MARK)
     let c = find_bytes(file, 0, "<EEEEEEEEEEEEEEEE")
     if r >= file.len() || c >= file.len() { fail .Invalid("the signature placeholder was lost") }
@@ -307,7 +259,8 @@ pub fn Doc.prepare_signature(mut d: Doc, field: str, o: SignInfo) -> Prepared fa
     let s = "[0 $c $end ${file.len() - end}"
     let b: [u8] = s
     for i in 0..RANGE_MARK.len() - 1 { file[r + i] = if i < b.len() { b[i] } else { ' ' } }
-    Prepared { file, range }
+    let mac_key: Vec<u8> = if d.crypt is .Some(k) { k.mac_key() } else { [] }
+    Prepared { file, range, mac_key }
 }
 
 priv fn Doc.signed(d: Doc, id: Id) -> bool {
@@ -318,29 +271,20 @@ priv fn Doc.signed(d: Doc, id: Id) -> bool {
 /// A key with its certificate first and any issuers after it.
 pub struct Signer { pub key: PrivateKey, pub certs: Vec<Certificate> }
 
-/// Reads a key and certificates from PEM text, in any order; the signer's certificate has to
-/// come before its issuers.
-pub fn Signer.from_pem(d: [u8]) -> Signer fails { Error } {
-    let key: Option<PrivateKey> = .None
-    let certs: Vec<Certificate> = []
-    for b in pem_blocks(d) {
-        if b.0 == "CERTIFICATE" { certs.push(Certificate.parse(b.1)?) }
-        if b.0 == "ENCRYPTED PRIVATE KEY" { fail .Unsupported("encrypted private keys") }
-        if b.0.ends_with("PRIVATE KEY") { key = .Some(PrivateKey.parse(b.1)?) }
-    }
-    if certs.len() == 0 { fail .Invalid("no certificate in the PEM file") }
-    match move key {
-        .Some(k) => Signer { key: k, certs }
-        .None => fail .Invalid("no private key in the PEM file")
-    }
-}
+/// Reads a key without a password, and certificates, from PEM text in any order. See
+/// `Signer.read` for other files.
+pub fn Signer.from_pem(d: [u8]) -> Signer fails { Error } { Signer.read([d.to_vec()], "")? }
 
 /// A detached CAdES (PKCS#7) signature with SHA-256.
-pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } {
+pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } { s.sign_content(OID_DATA, .None, data)? }
+
+/// Signs `data`, which is of type `kind` and enclosed when it's given as `inside`.
+fn Signer.sign_content(s: Signer, kind: str, inside: Option<Vec<u8>>, data: [u8]) -> Vec<u8> fails { Error } {
+    if s.certs.len() == 0 { fail .Invalid("a private key without its certificate") }
     let c = s.certs[0]
     let sha = der_join(0x30, [der_oid(OID_SHA256), der(5, [])])
     let attrs: Vec<Vec<u8>> = [
-        der_join(0x30, [der_oid(OID_TYPE), der(0x31, der_oid(OID_DATA))])
+        der_join(0x30, [der_oid(OID_TYPE), der(0x31, der_oid(kind))])
         der_join(0x30, [der_oid(OID_DIGEST), der(0x31, der(4, std.crypto.sha256(data)))])
         // The signing certificate's hash, so that it can't be swapped.
         der_join(0x30, [der_oid(OID_CERT_V2), der(0x31, der(0x30, der(0x30, der(0x30, der(4, std.crypto.sha256(c.raw))))))])
@@ -363,7 +307,9 @@ pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } {
     ])
     let all: Vec<u8> = []
     for x in s.certs { all.push_bytes(x.raw) }
-    let sd = der_join(0x30, [der(2, [1]), der(0x31, sha), der(0x30, der_oid(OID_DATA)), der(0xA0, all), der(0x31, si)])
+    let content: Vec<Vec<u8>> = [der_oid(kind)]
+    if inside is .Some(x) { content.push(der(0xA0, der(4, x))) }
+    let sd = der_join(0x30, [der(2, [if kind == OID_DATA { 1 } else { 3 }]), der(0x31, sha), der_join(0x30, content), der(0xA0, all), der(0x31, si)])
     der_join(0x30, [der_oid(OID_SIGNED), der(0xA0, sd)])
 }
 

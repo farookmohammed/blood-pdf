@@ -19,6 +19,9 @@ pub enum Error {
     /// The document is encrypted to certificates, and no key was given that belongs to one of
     /// them. Says which certificates those are, as far as the file tells.
     NotRecipient(str)
+    /// The document has an integrity code, and it isn't right: someone changed the file, or it
+    /// got damaged. `OpenOptions.ignore_integrity` opens it anyway.
+    Tampered(str)
     /// A bound that protects against hostile files was hit.
     Limit(str)
 }
@@ -78,6 +81,8 @@ pub struct Doc {
     pub repaired: bool = false
     /// How the source file was encrypted.
     pub crypt: Option<Crypt> = .None
+    /// What the integrity code of the source file said.
+    pub integrity: Integrity = .None
     /// Highest number of bytes one stream may decode to.
     pub max_decode: u64 = 1_073_741_824
 }

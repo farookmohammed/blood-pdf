@@ -1,0 +1,65 @@
+namespace bloodpdf
+
+test "PKCS#12 key derivation and PBKDF2 against published vectors" {
+    // From the RFC 7292 test values that OpenSSL and BouncyCastle use, and RFC 7914 for SHA-256.
+    let pw = wide_password("smeg")
+    assert pkcs12_kdf("SHA-1", pw, hex_bytes("0A58CF64530D823F"), 1, 1, 24)? == hex_bytes("8AAAE6297B6CB04642AB5B077851284EB7128F1A2A7FBCA3")
+    assert pkcs12_kdf("SHA-1", pw, hex_bytes("0A58CF64530D823F"), 1, 2, 8)? == hex_bytes("79993DFE048D3B76")
+    assert pbkdf2("SHA-256", "passwd", "salt", 1, 64)? == hex_bytes(
+        "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+    )
+    assert (try pbkdf2("SHA-1", "x", "y", 0, 8)) is .Err(.Limit(_))
+}
+
+test "PKCS#12 files open with their password only" {
+    for x in [
+        (FX_P12_AES, "s3cret"), (FX_P12_OLD, "s3cret"), (FX_P12_RC4, "s3cret"), (FX_P12_RC2, "s3cret"), (FX_P12_PLAIN, "s3cret"), (FX_P12_EMPTY, "")
+        (FX_P12_WIDE, "Pässwörd€😀"), (FX_P12_PBMAC, "s3cret")
+    ] {
+        let b = unpack_data(x.0)
+        assert is_pkcs12(b)
+        let k = Signer.from_pkcs12(b, x.1)?
+        assert k.key.fits(k.certs[0]) && k.certs[0].subject.starts_with("Test")
+        assert Signer.read([b.clone()], x.1)?.certs[0].raw == k.certs[0].raw
+        assert (try Signer.from_pkcs12(b, "wrong")) is .Err(.WrongPassword)
+    }
+}
+
+test "locked private keys open with their password only" {
+    let cert = Signer.from_pem(unpack_data(FX_PEM_EC))?.certs[0].raw.clone()
+    for f in [FX_P8_AES, FX_P8_384, FX_P8_512, FX_P8_DES3, FX_P8_SCRYPT, FX_P8_MD5, FX_P8_SHA1, FX_OLDPEM_AES, FX_OLDPEM_DES3] {
+        let b = unpack_data(f)
+        let k = Signer.read([b.clone(), cert.clone()], "s3cret")?
+        assert k.key.fits(k.certs[0])
+        assert (try Signer.read([b.clone(), cert.clone()], "")) is .Err(.WrongPassword)
+        assert (try Signer.read([b.clone(), cert.clone()], "S3cret")) is .Err(.WrongPassword)
+    }
+}
+
+test "a key from a PKCS#12 file signs and decrypts" {
+    let k = Signer.from_pkcs12(unpack_data(FX_P12_OLD), "s3cret")?
+    let d = open_with_key(unpack_data(FX_CERT_HANKO), k)?
+    assert first_words(d, 1)? == "Second page (2)"
+    let p = open(unpack_data(FX_PDF_RL))?
+    let b = p.sign("S", k, SignInfo {})?
+    let c = open(b)?.signatures()[0].check(b)
+    assert c.intact && c.genuine
+}
+
+test "keys only fit their own certificates, in whatever order those come" {
+    let (r, e) = (Signer.from_pem(unpack_data(FX_PEM_RSA))?, Signer.from_pem(unpack_data(FX_PEM_EC))?)
+    assert r.key.fits(r.certs[0]) && !r.key.fits(e.certs[0]) && !e.key.fits(r.certs[0])
+    let k = Signer.read([r.certs[0].raw.clone(), unpack_data(FX_PEM_EC)], "")?
+    assert k.certs.len() == 2 && k.certs[0].raw == e.certs[0].raw
+    assert (try Signer.read([r.certs[0].raw.clone(), unpack_data(FX_P8_AES)], "s3cret")) is .Err(.Invalid(_))
+}
+
+test "damaged key files fail cleanly" {
+    let b = unpack_data(FX_P12_PLAIN)
+    for i in 0..b.len() / 7 {
+        let bad = b.clone()
+        bad[i * 7] = bad[i * 7] ^ 0x41
+        let _ = try Signer.from_pkcs12(bad, "s3cret")
+        let _ = try Signer.from_pkcs12(b.view_of()[0..i * 7], "s3cret")
+    }
+}

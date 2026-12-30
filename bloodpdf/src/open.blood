@@ -13,13 +13,26 @@ const MAX_OBJECTS: u64 = 16_000_000
 pub fn open(data: [u8]) -> Doc fails { Error } { open_with(data, "")? }
 
 /// Opens a document with its user or owner password.
-pub fn open_with(data: [u8], password: str) -> Doc fails { Error } { open_doc(data, password, .None)? }
+pub fn open_with(data: [u8], password: str) -> Doc fails { Error } { open_doc(data, OpenOptions { password: password.clone() })? }
 
 /// Opens a document that is encrypted to certificates, with the private key and certificate of
 /// one of the recipients. Other documents open as with `open`.
-pub fn open_with_key(data: [u8], key: Signer) -> Doc fails { Error } { open_doc(data, "", .Some(key.clone()))? }
+pub fn open_with_key(data: [u8], key: Signer) -> Doc fails { Error } { open_doc(data, OpenOptions { key: .Some(key.clone()) })? }
 
-priv fn open_doc(data: [u8], password: str, key: Option<Signer>) -> Doc fails { Error } {
+pub struct OpenOptions {
+    pub password: str = ""
+    /// For documents that are encrypted to certificates.
+    pub key: Option<Signer> = .None
+    /// Open a document whose integrity code is wrong or missing; `Doc.integrity` says so. Such
+    /// a document can only be saved without its encryption, or with a new one.
+    pub ignore_integrity: bool = false
+}
+
+/// Opens a document with everything there is to say about how.
+pub fn open_with_options(data: [u8], o: OpenOptions) -> Doc fails { Error } { open_doc(data, o)? }
+
+priv fn open_doc(data: [u8], o: OpenOptions) -> Doc fails { Error } {
+    let (password, key) = (o.password.clone(), o.key.clone())
     let head = find_header(data)
     if data.len() < 8 { fail .Invalid("not a PDF: the file is too short") }
     let start: u64 = if head is .Some(h) { h } else { 0 }
@@ -52,6 +65,9 @@ priv fn open_doc(data: [u8], password: str, key: Option<Signer>) -> Doc fails { 
         doc.find_root()
         if !has_catalog(doc) { fail .Invalid("no document catalog found, even after a rebuild") }
     }
+    doc.integrity = check_integrity(doc, data)
+    if doc.integrity is .Broken(why) { if !o.ignore_integrity { fail .Tampered(why.clone()) } }
+    doc.trailer.remove("AuthCode")
     doc.original = d.to_vec()
     apply_catalog_version(mut doc)
     for i in 0..doc.dirty.len() { doc.dirty[i] = false }
@@ -327,7 +343,11 @@ priv fn load_all(d: [u8], x: Xref, mut doc: Doc, password: str, key: Option<Sign
             for n in more { if x.locs[n.to_u64()] is .At(off) { doc.objs[n.to_u64()] = load_one(d, off, x.locs) } }
         }
         let e: Dict = if doc.get(doc.trailer, "Encrypt") is .Dict(m) { m.clone() } else { Dict.new() }
-        if e.len() > 0 { crypt = .Some(if is_pubsec(doc, e) { open_pubsec(doc, e, key)? } else { open_crypt(doc, e, password)? }) }
+        if e.len() > 0 {
+            let c = if is_pubsec(doc, e) { open_pubsec(doc, e, key)? } else { open_crypt(doc, e, password)? }
+            if enc_num > 0 && enc_num < x.gens.len() { c.place = .Some(Id { num: enc_num.to_u32(), gen: x.gens[enc_num] }) }
+            crypt = .Some(move c)
+        }
     }
     let rng = Rng.new([])
     for n in 1..std.num.max(x.locs.len(), 1) {

@@ -1,0 +1,137 @@
+/// Just enough HTTP to ask time stamp authorities and certificate issuers. They answer over
+/// plain HTTP by design: what they send is signed.
+namespace bloodpdf_cli
+
+const LONGEST: i64 = 30
+const LARGEST: u64 = 67_108_864
+
+priv fn no_answer(url: str, why: str) -> bloodpdf.Error { .Invalid("$url: $why") }
+
+/// Host, port and path of an `http:` address.
+priv fn split_url(url: str) -> Option<(str, u16, str)> {
+    if !url.starts_with("http://") { return .None }
+    let b: [u8] = url
+    let end: u64 = 7
+    while end < b.len() && b[end] != '/' && b[end] != '?' { end += 1 }
+    let host = std.text.from_utf8_lossy(b[7..end])
+    let path = std.text.from_utf8_lossy(b[end..])
+    if !path.starts_with("/") { path = "/$path" }
+    // Nothing that could add lines to the request.
+    for c in b { if c <= 32 || c > 126 { return .None } }
+    let port: u16 = 80
+    let parts = host.split(":")
+    if parts.len() == 2 {
+        let p = std.num.parse_u64(parts[1]) ?? 0
+        if p == 0 || p > 65535 { return .None }
+        port = p.to_u16()
+        host = parts[0].clone()
+    }
+    if host == "" || parts.len() > 2 { return .None }
+    .Some((host, port, path))
+}
+
+/// Fetches an address, sending `body` along if it isn't empty.
+priv fn fetch(url: str, kind: str, body: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { bloodpdf.Error } {
+    let .Some((host, port, path)) = split_url(url) else { fail no_answer(url, "only plain http: addresses work") }
+    let ips = std.sys.Dns.resolve(host) catch { _ => fail no_answer(url, "no such host") }
+    let addrs = std.sys.SocketAddr.from_dns(ips, port) catch { _ => fail no_answer(url, "no such host") }
+    if addrs.len() == 0 { fail no_answer(url, "no such host") }
+    let ask: Vec<u8> = []
+    ask.push_str("${if body.len() > 0 { "POST" } else { "GET" }} $path HTTP/1.1\r\nHost: $host${if port == 80 { "" } else { ":$port" }}\r\nUser-Agent: bloodpdf\r\nAccept: */*\r\nConnection: close\r\n")
+    if body.len() > 0 { ask.push_str("Content-Type: $kind\r\nContent-Length: ${body.len()}\r\n") }
+    ask.push_str("\r\n")
+    ask.push_bytes(body)
+    let fd = std.sys.Net.connect(addrs[0], .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch { _ => fail no_answer(url, "can't connect") }
+    let got = try talk(fd, ask)
+    std.sys.Net.close_quiet(move fd)
+    match got {
+        .Ok(d) => read_answer(url, d)?
+        .Err(_) => fail no_answer(url, "the connection broke, or no answer came in time")
+    }
+}
+
+/// Sends a request and collects the answer.
+priv fn talk(fd: std.os.Fd, ask: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, ask)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = std.bytes.Bytes.new()
+    let start = std.sys.Clock.wall().ns
+    while got.len() <= LARGEST {
+        let n: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut got, 65536)?) } catch {
+            std.sys.IoError { path, kind } => {
+                if !(kind is .WouldBlock) || (std.sys.Clock.wall().ns - start) / 1_000_000_000 > LONGEST { fail std.sys.IoError { path, kind } }
+                .None
+            }
+        }
+        if n is .Some(k) { if k == 0 || is_whole(got.view_of()) { break } } else { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    got.view_of().to_vec()
+}
+
+/// The value of a header, in the head of an answer.
+priv fn header(head: str, name: str) -> str {
+    let b: [u8] = head
+    let want: [u8] = name
+    let i: u64 = 0
+    while i < b.len() {
+        let end = bloodpdf.find_bytes(b, i, "\r\n")
+        let colon = i + want.len()
+        if colon < end && b[colon] == ':' {
+            let same = true
+            for k in 0..want.len() { if std.text.ascii_lower(b[i + k]) != std.text.ascii_lower(want[k]) { same = false } }
+            let from = colon + 1
+            while from < end && b[from] == ' ' { from += 1 }
+            if same { return std.text.from_utf8_lossy(b[from..end]) }
+        }
+        i = end + 2
+    }
+    ""
+}
+
+priv fn promised(head: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(header(head, "Content-Length"))
+    n
+}
+
+/// Whether everything that the head promised is there, for servers that don't hang up.
+priv fn is_whole(d: [u8]) -> bool {
+    let end = bloodpdf.find_bytes(d, 0, "\r\n\r\n")
+    if end >= d.len() { return false }
+    let head = std.text.from_utf8_lossy(d[0..end])
+    if promised(head) is .Some(n) { return d.len() - end - 4 >= n }
+    header(head, "Transfer-Encoding") != "" && bloodpdf.find_bytes(d, end, "\r\n0\r\n\r\n") < d.len()
+}
+
+priv fn read_answer(url: str, d: [u8]) -> Vec<u8> fails { bloodpdf.Error } {
+    let end = bloodpdf.find_bytes(d, 0, "\r\n\r\n")
+    if end >= d.len() || end < 12 { fail no_answer(url, "not an HTTP answer") }
+    let head = std.text.from_utf8_lossy(d[0..end])
+    if !head.starts_with("HTTP/1.") { fail no_answer(url, "not an HTTP answer") }
+    if std.text.from_utf8_lossy(d[9..12]) != "200" { fail no_answer(url, "answered with status ${std.text.from_utf8_lossy(d[9..12])}") }
+    let body = d[end + 4..]
+    if header(head, "Transfer-Encoding") == "" {
+        if promised(head) is .Some(n) {
+            if body.len() < n { fail no_answer(url, "the answer broke off") }
+            return body[0..n].to_vec()
+        }
+        return body.to_vec()
+    }
+    // In chunks, each after its length in hexadecimal.
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while true {
+        let e = bloodpdf.find_bytes(body, i, "\r\n")
+        if e >= body.len() || e - i > 200 { fail no_answer(url, "the answer broke off") }
+        let n: u64 = 0
+        for c in body[i..e] {
+            let v: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 87).to_u64() } else if c >= 'A' && c <= 'F' { (c - 55).to_u64() } else { break }
+            n = n * 16 + v
+            if n > LARGEST { fail no_answer(url, "the answer is too long") }
+        }
+        if n == 0 { return out }
+        if e + 2 + n + 2 > body.len() { fail no_answer(url, "the answer broke off") }
+        out.push_bytes(body[e + 2..e + 2 + n])
+        i = e + 4 + n
+    }
+    out
+}

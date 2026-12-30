@@ -26,6 +26,10 @@ end up in every program that uses the package. Keep these notices when you distr
 [validation profiles](https://github.com/veraPDF/veraPDF-validation-profiles), also CC BY 4.0. No
 veraPDF code is used.
 
+`pkits_fixtures.blood`, used only by the tests, holds certificates and revocation lists of NIST's
+[Public Key Interoperability Test Suite](https://csrc.nist.gov/projects/pki-testing), which is in
+the public domain, as copied in BoringSSL.
+
 `fixtures.blood` holds files made for the tests by `tools/gen_fixtures.py`. The fonts in it were
 drawn for this purpose, and its private keys are throwaway test keys.
 

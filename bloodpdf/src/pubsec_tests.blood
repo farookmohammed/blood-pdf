@@ -158,3 +158,97 @@ test "the readme's certificate example works" {
     let e = open_with_key(locked, Signer.from_pem(bob_key_and_certificate)?)?
     assert e.page_count() == 2 && !e.permissions().print && e.permissions().copy
 }
+
+test "attachments with recipients of their own" {
+    let (rsa, ec) = (Signer.from_pem(unpack_data(FX_PEM_RSA))?, Signer.from_pem(unpack_data(FX_PEM_EC))?)
+    let d = open(unpack_data(FX_PDF_RL))?
+    d.attach("note.txt", std.bytes.of_str("attached text"), "text/plain", "")
+    let pages: Vec<Recipient> = [Recipient { cert: rsa.certs[0].clone() }, Recipient { cert: ec.certs[0].clone() }]
+    let files: Vec<Recipient> = [Recipient { cert: ec.certs[0].clone() }]
+    let own = d.save(SaveOptions { encrypt_to: .Some(CertEncryptOptions { recipients: pages.clone(), attachments: files.clone(), mac: true, entropy: seed_of(5) }) })?
+    let raw = d.save(SaveOptions { compress: false, encrypt_to: .Some(CertEncryptOptions { recipients: pages, attachments: files.clone(), cipher: .Aes128, entropy: seed_of(6) }) })?
+    for b in [unpack_data(FX_CERT_SPLIT), own, raw] {
+        let all = open_with_key(b, ec)?
+        assert !(all.crypt ?? make_none()).has_locked()
+        assert all.attachment_data(all.attachments()[0])? == std.bytes.of_str("attached text")
+        // One who can't read the attachment can still change the rest, and leaves it as it is.
+        let some = open_with_key(b, rsa)?
+        assert (some.crypt ?? make_none()).has_locked() && first_words(some, 1)? == "Second page (2)"
+        assert (try some.attachment_data(some.attachments()[0])) != .Ok(std.bytes.of_str("attached text"))
+        some.set_info("Subject", "Changed")
+        for c in [some.save(SaveOptions {})?, some.save_incremental()?] {
+            let e = open_with_key(c, ec)?
+            assert e.attachment_data(e.attachments()[0])? == std.bytes.of_str("attached text")
+            assert e.get_text(e.get(e.trailer, "Info").dict() ?? Dict.new(), "Subject") == .Some("Changed")
+        }
+        // A new one would need the key.
+        some.attach("more.txt", std.bytes.of_str("more"), "text/plain", "")
+        assert (try some.save(SaveOptions {})) is .Err(.Invalid(_)) && (try some.save_incremental()) is .Err(.Invalid(_))
+        assert (try some.save(SaveOptions { encrypt_to: .Some(CertEncryptOptions { recipients: files.clone(), entropy: seed_of(1) }) })) is .Err(.WrongPassword)
+    }
+    // Attachments alone.
+    let b = d.save(SaveOptions { encrypt_to: .Some(CertEncryptOptions { recipients: [], attachments: files.clone(), entropy: seed_of(8) }) })?
+    let shut = open(b)?
+    assert first_words(shut, 1)? == "Second page (2)" && (shut.crypt ?? make_none()).has_locked()
+    let e = open_with_key(b, ec)?
+    assert e.attachment_data(e.attachments()[0])? == std.bytes.of_str("attached text")
+    let o = CertEncryptOptions { recipients: [], attachments: files, mac: true, entropy: seed_of(8) }
+    assert (try d.save(SaveOptions { encrypt_to: .Some(o) })) is .Err(.Invalid(_))
+}
+
+priv fn make_none() -> Crypt {
+    Crypt { v: 0, r: 0, key: [], strings: rc4_filter(), streams: rc4_filter(), files: rc4_filter(), named: [], p: 0, encrypt_metadata: true, owner: false, dict: Dict.new() }
+}
+
+test "streams keep the crypt filter they name" {
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    let ec = Signer.from_pem(unpack_data(FX_PEM_EC))?
+    let d = open(unpack_data(FX_PDF_RL))?
+    let p = Dict.typed("CryptFilterDecodeParms")
+    p.set("Name", name("DefEmbeddedFile"))
+    let m = Dict.typed("Test")
+    m.set("Filter", .Arr([name("Crypt")]))
+    m.set("DecodeParms", .Arr([.Dict(move p)]))
+    let id = d.add(.Stream(Stream { dict: m, data: std.bytes.of_str("under its own filter") }))
+    if d.root() is .Some(r) { d.set_at(r, "Odd", id.obj()) }
+    let two: Vec<Recipient> = [Recipient { cert: k.certs[0].clone() }, Recipient { cert: ec.certs[0].clone() }]
+    let one: Vec<Recipient> = [Recipient { cert: k.certs[0].clone() }]
+    // A new encryption doesn't have the filter; add it by saving twice.
+    let b = d.save(SaveOptions { encrypt_to: .Some(CertEncryptOptions { recipients: two, attachments: one, entropy: seed_of(2) }) })?
+    let e = open_with_key(b, k)?
+    let at = e.root() ?? Id { num: 0, gen: 0 }
+    let odd: Dict = Dict.new()
+    if e.dict_at(at) is .Some(c) { odd = c.to_owned() }
+    let there = odd.take_copy("Odd")
+    let .Some(ref_) = there.as_ref() else { fail Error.Invalid("lost") }
+    e.set_at(ref_, "Filter", .Arr([name("Crypt")]))
+    let q = Dict.new()
+    q.set("Name", name("DefEmbeddedFile"))
+    e.set_at(ref_, "DecodeParms", .Arr([.Dict(move q)]))
+    let c = e.save(SaveOptions {})?
+    let f = open_with_key(c, k)?
+    if f.resolve(there) is .Stream(s) { assert s.data == std.bytes.of_str("under its own filter") } else { assert false }
+    let g = open_with_key(open_with_key(c, k)?.save_incremental()?, ec)?
+    if g.resolve(there) is .Stream(s) { assert s.data != std.bytes.of_str("under its own filter") && (crypt_filter(s.dict) ?? "") == "DefEmbeddedFile" } else { assert false }
+    f.remove_encryption()
+    let h = open(f.save(SaveOptions {})?)?
+    if h.resolve(there) is .Stream(s) { assert crypt_filter(s.dict) is .None } else { assert false }
+}
+
+test "certificates that shouldn't be encrypted to" {
+    let certs = read_certificates(unpack_data(FX_TRUST_CERTS))?
+    let d = open(unpack_data(FX_PDF_RL))?
+    let root = certs[0].clone()
+    for c in certs { if c.subject == "Root" { root = c.clone() } }
+    for c in certs {
+        if c.subject != "Signer" && c.subject != "Encrypt only" { continue }
+        let o = CertEncryptOptions { recipients: [Recipient { cert: c.clone() }], entropy: seed_of(3) }
+        assert (try d.save(SaveOptions { encrypt_to: .Some(o.clone()) })) is .Ok(_) == (c.subject == "Encrypt only")
+        o.any_usage = true
+        assert (try d.save(SaveOptions { encrypt_to: .Some(o.clone()) })) is .Ok(_)
+        o.trust = .Some(TrustOptions { roots: [root.clone()], others: certs.clone(), now: Date { year: 2026, month: 3 } })
+        assert (try d.save(SaveOptions { encrypt_to: .Some(o.clone()) })) is .Ok(_)
+        o.trust = .Some(TrustOptions { roots: [root.clone()], others: certs.clone(), now: Date { year: 2099 } })
+        assert (try d.save(SaveOptions { encrypt_to: .Some(o) })) is .Err(.Invalid(_))
+    }
+}
