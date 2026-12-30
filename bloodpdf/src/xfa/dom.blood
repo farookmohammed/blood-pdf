@@ -48,6 +48,10 @@ pub struct Dom {
     pub head: Markup
     /// Counts changes to the tree and to names, so that what was looked up can be kept a while.
     pub stamp: u64 = 0
+    /// Parts of the form that layout made, such as headers that come again on each page.
+    pub extra: Vec<u32> = []
+    /// Breaks whose script says no.
+    pub vetoed: Set<u32> = Set.new()
 }
 
 /// A form that isn't there.

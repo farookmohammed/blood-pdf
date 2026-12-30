@@ -29,7 +29,33 @@ pub fn Session.new(move d: Doc, o: SessionOptions) -> Session {
     let j = js.Js.new(move h, o.now, o.zone, o.now.abs().to_u64() + 1)
     j.load_form()
     j.add_document_objects()
+    if j.host.doc.xfa_packets() is .Some(b) { if xfa.load_xdp(xfa.read_markup(b)) is .Some(x) {
+        j.add_xfa(x)
+        j.host.x.faces.learn(j.host.doc)
+    } }
     Session { js: move j }
+}
+
+/// The XFA form of the document as one XDP file; none when it has only a plain form, or none.
+pub fn Doc.xfa_packets(d: Doc) -> Option<Vec<u8>> {
+    let root = d.root()?
+    let c = d.dict_at(root)?
+    let form = d.get_dict(c, "AcroForm")?
+    let out: Vec<u8> = []
+    match d.get(form, "XFA") {
+        .Stream(s) => {
+            let r = try d.decode(s)
+            if r is .Ok(b) { out = b }
+        }
+        .Arr(l) => for x in l {
+            if d.resolve(x) is .Stream(s) {
+                let r = try d.decode(s)
+                if r is .Ok(b) { out.push_bytes(b) }
+            }
+        }
+        _ => {}
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
 }
 
 /// What the scripts asked for since the last call.
@@ -37,6 +63,8 @@ pub fn Session.events(mut s: Session) -> Vec<js.HostEvent> { std.mem.replace(mut
 
 /// Runs the document's own scripts and its opening action.
 pub fn Session.open(mut s: Session) {
+    let r = try s.js.open_xfa()
+    s.done(r)
     for e in s.js.host.doc.names("JavaScript") { s.act(e.1, .DocOpen) }
     if s.js.host.doc.root() is .Some(r) { if s.js.host.doc.dict_at(r) is .Some(m) {
         let o = m.take_copy("OpenAction")

@@ -68,7 +68,22 @@ fn Js.xfa_second(mut j: Js, f: u32) fails { Stop } {
 
 fn Js.xfa_lay_out(mut j: Js) {
     j.host.x.stale = false
-    j.host.x.laid = j.host.x.dom.lay_out()
+    // Breaks may depend on a script.
+    j.host.x.dom.vetoed = Set.new()
+    for n in j.host.x.dom.all(cp(j.host.x.dom.form)) {
+        if !(j.host.x.dom.nodes[n.to_u64()].tag is "breakBefore" | "breakAfter") { continue }
+        let s = j.host.x.dom.child(n, "script") ?? continue
+        let code = j.host.x.dom.content(s) ?? ""
+        if trimmed_script(code) == "" { continue }
+        let r = try j.xfa_script(j.host.x.dom.owner(n), code, !is_js_type(j.host.x.dom.attr(s, "contentType")))
+        let ok = false
+        if r is .Ok(v) { ok = j.truthy(v) }
+        if !ok { j.host.x.dom.vetoed.insert(n) }
+    }
+    let f = std.mem.replace(mut j.host.x.faces, bloodpdf.xfa.Faces.new())
+    let (l, g) = j.host.x.dom.lay_out(move f)
+    j.host.x.laid = l
+    j.host.x.faces = g
 }
 
 fn Js.xfa_settle(mut j: Js) fails { Stop } {
@@ -260,7 +275,7 @@ fn Js.xfa_changed(mut j: Js, n: u32) {
     if d != NIL { for x in j.host.x.dom.nodes[d.to_u64()].shown { if x != n { on.push(x) } } }
     for x in on {
         if !j.host.x.to_validate.contains(x) { j.host.x.to_validate.push(x) }
-        if j.host.x.users.get_view(x) is .Some(u) { for y in u { if !j.host.x.to_calculate.contains(y) { j.host.x.to_calculate.push(y) } } }
+        if j.host.x.users.get_view(x) is .Some(u) { for y in u.to_owned() { if !j.host.x.to_calculate.contains(y) { j.host.x.to_calculate.push(y) } } }
     }
 }
 
@@ -356,16 +371,16 @@ fn Js.xfa_complaint(j: Js, n: u32, hard: bool, old: bool) -> str {
 fn Js.xfa_test_null(mut j: Js, n: u32, v: u32, quiet: bool, old: bool) -> Ran {
     if j.host.x.dom.raw(n) != "" { return .Fine }
     if j.host.x.nulls.contains(n) && j.host.x.old_nulls.contains(n) { return .Fine }
-    let test = j.host.x.dom.attr(v, "nullTest")
+    let rule = j.host.x.dom.attr(v, "nullTest")
     let m = j.host.x.dom.message_of(v, "nullTest")
-    if test == "disabled" { return .Fine }
+    if rule == "disabled" { return .Fine }
     if quiet {
         if m != "" { j.host.x.null_notes.push(m) }
         return .Bad
     }
     if m == "" && old { return .Bad }
     let c = j.xfa_title(n, old)
-    match test {
+    match rule {
         "error" => {
             j.xfa_say(if m == "" { "$c cannot be blank." } else { m }, 3, 0)
             .Bad
@@ -492,3 +507,5 @@ pub fn Js.xfa_press(mut j: Js, n: u32) fails { Stop } {
     if p != NIL && j.host.x.dom.is(p, "exclGroup") { let _ = j.xfa_deep(p, "click", false, false)? }
     j.xfa_update()?
 }
+
+fn trimmed_script(s: str) -> str { s.trim().clone() }

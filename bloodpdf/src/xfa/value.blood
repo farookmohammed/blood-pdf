@@ -547,3 +547,9 @@ pub fn Dom.occur_of(d: Dom, n: u32) -> (i64, i64) {
     let most = if d.own_attr(n, "max") is .Some(_) { d.count(n, "max") } else { std.num.max(least, 1) }
     (least, most)
 }
+
+/// Whether a value could have been written by a pattern.
+pub fn Dom.fits_pattern(d: Dom, n: u32, value: str, picture: str, l: Language) -> bool {
+    let k = d.sort_of_value(n)
+    d.write_by(value, picture, k, l) is .Some(_) || d.read_by(value, picture, k, l) is .Some(_)
+}

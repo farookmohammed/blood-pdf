@@ -13,7 +13,7 @@ pub fn load_xdp(file: Markup) -> Option<Dom> {
     if local_name(head.name) == "template" { head = Markup { name: "xdp:xdp", attrs: [("xmlns:xdp", "http://ns.adobe.com/xdp/")], kids: [head.clone()], text: "" } }
     let d = Dom {
         schema: Schema.load(), nodes: [], root: 0, template: NIL, form: NIL, datasets: NIL, data: NIL, config: NIL, locales: NIL, parts: Map.new(),
-        head: Markup { name: head.name.clone(), attrs: head.attrs.clone(), kids: [], text: "" }
+        head: head.clone()
     }
     d.root = d.add(.Xdp, "xfa")
     d.set_attr(d.root, "name", "xfa")
@@ -364,4 +364,99 @@ fn Dom.take_from(mut d: Dom, n: u32, from: u32, depth: u64) {
             place = std.num.max(place, d.place(twin) + 1)
         }
     }
+}
+
+/// Reads markup into an element, in place of what it holds when `over`; without `inside` it also takes the attributes of the markup.
+pub fn Dom.load_into(mut d: Dom, n: u32, text: str, inside: bool, over: bool) {
+    let b: [u8] = text
+    let m = Markup { name: "", attrs: [], kids: [], text: "" }
+    for k in read_markup(b).kids { if k.name != "" && m.name == "" { m = k.clone() } }
+    if m.name == "" { return }
+    if d.nodes[n.to_u64()].packet is .Data {
+        if over || d.is(n, "dataValue") { for c in d.kids(n) { d.detach(c) } }
+        if d.is(n, "dataValue") {
+            d.nodes[n.to_u64()].text = ""
+            d.nodes[n.to_u64()].rich = .None
+            d.load_value(n, m, 0)
+        } else { d.load_group(n, if inside { m } else { Markup { name: "", attrs: [], kids: [m.clone()], text: "" } }, 0) }
+        d.stamp += 1
+        return
+    }
+    if !inside { for a in m.attrs { if !a.0.starts_with("xmlns") { d.set_attr(n, local_name(a.0), a.1) } } }
+    if d.sort(n) == "ContentNode" {
+        d.load_content(n, m)
+        d.stamp += 1
+        return
+    }
+    if over { for c in d.kids(n) { d.detach(c) } }
+    d.load_kids(n, m, 0)
+    d.stamp += 1
+}
+
+/// The form as it is kept in a file: what isn't in the template or the data.
+pub fn Dom.form_markup(d: Dom, n: u32) -> Markup {
+    let m = d.element_markup(n, 0)
+    if d.is(n, "form") {
+        m.attrs = [("xmlns", "http://www.xfa.org/schema/xfa-form/2.8/")]
+        if d.own_attr(n, "checksum") is .Some(c) { m.attrs.push(("checksum", c)) }
+    }
+    m
+}
+
+fn Dom.element_markup(d: Dom, n: u32, depth: u64) -> Markup {
+    let x = d.nodes[n.to_u64()]
+    let m = Markup { name: x.tag.clone(), attrs: [], kids: [], text: "" }
+    if depth > 200 { return m }
+    let names: Vec<str> = []
+    for a in x.attrs {
+        if x.tag == "form" && a.0 is "name" { continue }
+        if !names.contains(a.0) { m.attrs.push(a.clone()) }
+        names.push(a.0.clone())
+    }
+    if x.name != "" && x.tag != "form" && !names.contains("name") { m.attrs.push(("name", x.name.clone())) }
+    if x.rich is .Some(r) { m.kids.push(r.clone()) } else if x.text != "" { m.kids.push(Markup.of_text(x.text)) }
+    for c in x.kids { if !d.is(c, "pageSet") { m.kids.push(d.element_markup(c, depth + 1)) } }
+    m
+}
+
+/// The whole form with its data, as an XDP file.
+pub fn Dom.xdp_text(d: Dom) -> str {
+    let m = Markup { name: d.head.name.clone(), attrs: d.head.attrs.clone(), kids: [], text: "" }
+    let data = false
+    let form = false
+    for k in d.head.kids {
+        if k.name == "" { continue }
+        match local_name(k.name) {
+            "datasets" => {
+                if !data { m.kids.push(d.datasets_markup()) }
+                data = true
+            }
+            "form" => {
+                if !form { m.kids.push(d.form_markup(d.form)) }
+                form = true
+            }
+            _ => m.kids.push(k.clone())
+        }
+    }
+    if !data { m.kids.push(d.datasets_markup()) }
+    let out: str = ""
+    write_markup(mut out, m)
+    out
+}
+
+/// The packet that holds the data, the only one that filling in changes.
+pub fn Dom.datasets_markup(d: Dom) -> Markup {
+    let m = d.data_markup(d.datasets)
+    if m.name == "" || m.name == "_" { m.name = "xfa:datasets" }
+    let known = false
+    for a in m.attrs { if a.0 == "xmlns:xfa" { known = true } }
+    if !known { m.attrs.push(("xmlns:xfa", XFA_DATA)) }
+    m
+}
+
+/// A part of a data element for a list of choices: itself, or what it holds by a name.
+pub fn Dom.piece(d: Dom, x: u32, path: str) -> str {
+    if path is "" | "$$" { return d.content(x) ?? "" }
+    for c in d.kids(x) { if d.name(c) == path { return d.content(c) ?? "" } }
+    d.content(x) ?? ""
 }

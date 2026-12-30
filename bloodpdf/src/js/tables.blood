@@ -977,6 +977,7 @@ pub enum Native {
     DataViewSetBigint64
     DataViewGetBiguint64
     DataViewSetBiguint64
+    CalcCall
     Date
     DateNow
     DateParse
@@ -1242,6 +1243,7 @@ pub enum Native {
     GlobalDecodeUri
     GlobalEscape
     GlobalUnescape
+    XfaCall
 }
 
 /// How many arguments an internal function takes.
@@ -1255,12 +1257,14 @@ fn native_length(f: Native) -> u32 {
         .PromiseHold => 2
         .PromiseLast => 1
         .PromiseItem => 1
+        .CalcCall => 7
         .HostMethod => 2
         .HostCtor => 1
         .HostPrint => 1
         .GeneratorFunction => 1
         .AsyncFunction => 1
         .AsyncGeneratorFunction => 1
+        .XfaCall => 1
         _ => 0
     }
 }
@@ -1429,6 +1433,7 @@ fn Js.native(mut j: Js, f: Native, t: Val, a: Args) -> Val fails { Stop } {
         .DataViewSetBigint64 => data_view_set_bigint64(mut j, t, a)?
         .DataViewGetBiguint64 => data_view_get_biguint64(mut j, t, a)?
         .DataViewSetBiguint64 => data_view_set_biguint64(mut j, t, a)?
+        .CalcCall => calc_call(mut j, t, a)?
         .Date => date(mut j, t, a)?
         .DateNow => date_now(mut j, t, a)?
         .DateParse => date_parse(mut j, t, a)?
@@ -1694,6 +1699,7 @@ fn Js.native(mut j: Js, f: Native, t: Val, a: Args) -> Val fails { Stop } {
         .GlobalDecodeUri => global_decode_uri(mut j, t, a)?
         .GlobalEscape => global_escape(mut j, t, a)?
         .GlobalUnescape => global_unescape(mut j, t, a)?
+        .XfaCall => xfa_call(mut j, t, a)?
     }
 }
 

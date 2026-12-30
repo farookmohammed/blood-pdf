@@ -80,7 +80,7 @@ pub struct Hits {
     pub sure: bool
 }
 
-struct Look { by_kind: bool, all: bool, reach: Reach }
+struct Hunt { by_kind: bool, all: bool, reach: Reach }
 
 /// The part of the form that `xfa.` or `$` before a name means.
 pub fn Dom.part(d: Dom, name: str) -> Option<u32> {
@@ -131,7 +131,7 @@ pub fn Dom.step(mut d: Dom, cur: u32, st: Step, level: u64, reach: Reach, this: 
     if name.starts_with("#") {
         let n: str = name[1..].clone()
         if d.script_attr(cur, n) { return Hits { nodes: [cur], attr: n.clone(), place: 0, sure: true } }
-        let look = Look { by_kind: true, all: false, reach: reach.clone() }
+        let look = Hunt { by_kind: true, all: false, reach: reach.clone() }
         look.reach.attrs = false
         d.look(cur, n, look, level, mut h)
         if st.index == "" { for x in h.nodes { if x == cur {
@@ -155,7 +155,7 @@ pub fn Dom.step(mut d: Dom, cur: u32, st: Step, level: u64, reach: Reach, this: 
         if d.part(name) is .Some(n) { h.nodes = [n] } else if d.script_attr(cur, name) { h = Hits { nodes: [cur], attr: name.clone(), place: 0, sure: true } }
         return h
     }
-    d.look(cur, name, Look { by_kind: false, all: false, reach: reach.clone() }, level, mut h)
+    d.look(cur, name, Hunt { by_kind: false, all: false, reach: reach.clone() }, level, mut h)
     if h.nodes.len() == 0 && name == "xfa" { h.nodes = [d.root] }
     h
 }
@@ -183,7 +183,7 @@ fn Dom.first_below(d: Dom, from: u32, name: str) -> Option<u32> {
 }
 
 /// The heart of it: children, then attributes and properties, then what is beside and above.
-fn Dom.look(mut d: Dom, cur: u32, name: str, k: Look, level: u64, mut h: Hits) {
+fn Dom.look(mut d: Dom, cur: u32, name: str, k: Hunt, level: u64, mut h: Hits) {
     if level > 32 { return }
     let before = h.nodes.len()
     let members: Vec<u32> = []
@@ -246,7 +246,7 @@ fn Dom.look(mut d: Dom, cur: u32, name: str, k: Look, level: u64, mut h: Hits) {
             }
             if c == cur { continue }
             let open = if d.is_property(c) { d.is(c, "variables") || d.is(c, "pageSet") } else { d.is_clear(c) }
-            if open { d.look(c, name, Look { by_kind: k.by_kind, all: true, reach: Reach { kids: true, props: true, attrs: false, up: false, beside: false } }, level + 1, mut h) }
+            if open { d.look(c, name, Hunt { by_kind: k.by_kind, all: true, reach: Reach { kids: true, props: true, attrs: false, up: false, beside: false } }, level + 1, mut h) }
         }
         if h.nodes.len() > before {
             if d.is_clear(p) { d.widen(mut h, k.by_kind) }
@@ -256,11 +256,11 @@ fn Dom.look(mut d: Dom, cur: u32, name: str, k: Look, level: u64, mut h: Hits) {
     if k.reach.up {
         // A name without an index means the one at the same place as what is around it.
         h.place = d.index_of(p)
-        d.look(p, name, Look { by_kind: k.by_kind, all: k.all, reach: Reach { kids: false, props: true, attrs: false, up: true, beside: true } }, level + 1, mut h)
+        d.look(p, name, Hunt { by_kind: k.by_kind, all: k.all, reach: Reach { kids: false, props: true, attrs: false, up: true, beside: true } }, level + 1, mut h)
     }
 }
 
-fn inner(k: Look) -> Look { Look { by_kind: k.by_kind, all: true, reach: Reach { kids: true, props: false, attrs: false, up: false, beside: false } } }
+fn inner(k: Hunt) -> Hunt { Hunt { by_kind: k.by_kind, all: true, reach: Reach { kids: true, props: false, attrs: false, up: false, beside: false } } }
 
 /// Counts what has the same name outside an unnamed element too.
 fn Dom.widen(d: Dom, mut h: Hits, by_kind: bool) {

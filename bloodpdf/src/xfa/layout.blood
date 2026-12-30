@@ -1,0 +1,1377 @@
+/// Laying out the form on pages.
+namespace bloodpdf.xfa
+
+/// A page: its part of the form and its size in points.
+pub struct Sheet { pub node: u32, pub w: f64, pub h: f64 }
+
+/// Where a part of the form is. A part that goes on over several pages has a box on each.
+pub struct Box {
+    pub node: u32
+    /// The box this one is in, or `NIL`.
+    pub up: u32
+    pub page: i64
+    /// From the content of the box around it.
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    /// From the top left of the page.
+    pub ax: f64
+    pub ay: f64
+    /// For a text that was split: how much of it came before, and its whole height.
+    pub from: f64
+    pub full: f64
+    /// It takes no space and doesn't show.
+    pub gone: bool
+    /// Part of the page, not of what flows over it.
+    pub master: bool
+}
+
+pub struct Layout { pub pages: Vec<Sheet>, pub boxes: Vec<Box>, pub at: Map<u32, Vec<u32>> }
+
+pub fn Layout.none() -> Layout { Layout { pages: [], boxes: [], at: Map.new() } }
+
+pub fn Layout.boxes_of(l: Layout, n: u32) -> Vec<u32> { if l.at.get_view(n) is .Some(v) { v.to_owned() } else { [] } }
+
+/// The parts on a page, by kind: `field`, `draw`, `subform`, `area`, or all for an empty kind.
+pub fn Layout.content(l: Layout, d: Dom, page: u64, kind: str, master: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for b in l.boxes {
+        if b.page != page.to_i64() || b.master != master { continue }
+        let t = d.tag(b.node)
+        if t is "pageArea" | "contentArea" { if t != kind { continue } } else if kind != "" && kind != t { continue }
+        out.push(b.node)
+    }
+    out
+}
+
+const EPS: f64 = 0.0005
+const ENDLESS: f64 = 1000000000.0
+const MOST_PAGES: u64 = 10_000
+
+/// A measured part, before pages.
+struct Item {
+    node: u32
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    kids: Vec<Item>
+    /// Which row of its container it is in.
+    row: u64
+    /// Its rows may go on different pages.
+    flows: bool
+    /// Its place comes from `x` and `y` of the form though it flows.
+    pinned: bool
+    /// Something in it asks for a new page.
+    turns: bool
+    /// The break before it was obeyed.
+    turned: bool
+    gone: bool
+    left: f64
+    top: f64
+    bottom: f64
+    /// Where a text can be split, and how much of it came before.
+    cuts: Vec<f64>
+    from: f64
+    full: f64
+}
+
+struct Turn { kind: str, target: u32, anew: bool }
+struct Cut { done: Option<Item>, rest: Option<Item>, turn: Option<Turn> }
+
+pub struct Insets { pub left: f64, pub top: f64, pub right: f64, pub bottom: f64 }
+
+pub fn Dom.insets(d: Dom, n: u32) -> Insets {
+    if d.child(n, "margin") is .Some(m) { return Insets { left: d.size(m, "leftInset"), top: d.size(m, "topInset"), right: d.size(m, "rightInset"), bottom: d.size(m, "bottomInset") } }
+    Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+}
+
+/// Whether a part takes space.
+pub fn Dom.takes_space(d: Dom, n: u32) -> bool { !(d.attr(n, "presence") is "hidden" | "inactive") }
+
+fn Dom.fixed(d: Dom, n: u32, key: str) -> f64 {
+    let v = d.own_size(n, key) ?? 0.0
+    if v > EPS { v } else { -1.0 }
+}
+
+/// The size a container is given, or -1 for what isn't.
+fn Dom.given_size(d: Dom, n: u32) -> (f64, f64) {
+    if !(d.nodes[n.to_u64()].tag is "subform" | "exclGroup") { return (-1.0, -1.0) }
+    let w = d.fixed(n, "w")
+    let h = d.fixed(n, "h")
+    if w < 0.0 && d.is(n, "subform") {
+        w = d.fixed(n, "maxW")
+        let m = d.fixed(n, "maxH")
+        if m > 0.0 { h = m }
+    }
+    (w, h)
+}
+
+fn Dom.layout_of(d: Dom, n: u32) -> (str, bool) {
+    if d.is(n, "area") { return ("position", false) }
+    if d.own_attr(n, "layout") is .Some(l) { return (l, false) }
+    if d.is(d.up(n), "form") { return ("tb", true) }
+    ("position", false)
+}
+
+/// The parts of a container that are laid out; sets count as their members.
+fn Dom.parts_of(d: Dom, n: u32, mut out: Vec<u32>) {
+    for c in d.kids(n) {
+        match d.nodes[c.to_u64()].tag {
+            "subformSet" => d.parts_of(c, mut out)
+            "subform" | "exclGroup" | "area" | "field" | "draw" => out.push(c)
+            _ => {}
+        }
+    }
+}
+
+fn blank_item(n: u32) -> Item {
+    Item { node: n, x: 0.0, y: 0.0, w: 0.0, h: 0.0, kids: [], row: 0, flows: false, pinned: false, turns: false, turned: false, gone: false, left: 0.0, top: 0.0, bottom: 0.0, cuts: [], from: 0.0, full: 0.0 }
+}
+
+/// Where a part with a place goes, given its size.
+fn Dom.spot(d: Dom, n: u32, w: f64, h: f64) -> (f64, f64) {
+    let anchor: u64 = match d.attr(n, "anchorType") {
+        "topCenter" => 1
+        "topRight" => 2
+        "middleLeft" => 3
+        "middleCenter" => 4
+        "middleRight" => 5
+        "bottomLeft" => 6
+        "bottomCenter" => 7
+        "bottomRight" => 8
+        _ => 0
+    }
+    let turned: [[u64; 9]; 4] = [[0, 1, 2, 3, 4, 5, 6, 7, 8], [6, 3, 0, 7, 4, 1, 8, 5, 2], [8, 7, 6, 5, 4, 3, 2, 1, 0], [2, 5, 8, 1, 4, 7, 0, 3, 6]]
+    let a = turned[(d.turn_of(n) / 90).to_u64()][anchor]
+    let x = d.size(n, "x")
+    let y = d.size(n, "y")
+    match a / 3 { 1 => y -= h / 2.0, 2 => y -= h, _ => {} }
+    match a % 3 { 1 => x -= w / 2.0, 2 => x -= w, _ => {} }
+    (x, y)
+}
+
+/// The rotation in degrees: 0, 90, 180 or 270.
+pub fn Dom.turn_of(d: Dom, n: u32) -> i64 {
+    let r = d.count(n, "rotate") % 360
+    if r < 0 { r += 360 }
+    r / 90 * 90
+}
+
+/// Measures a part. `across` is the width that its columns of a table give it, or -1.
+fn Dom.measured(mut d: Dom, mut f: Faces, n: u32, across: f64, depth: u64) -> Item {
+    let it = blank_item(n)
+    it.gone = !d.takes_space(n)
+    if depth > 200 { return it }
+    if d.nodes[n.to_u64()].tag is "field" | "draw" {
+        d.measure_field(mut f, n, across, mut it)
+        return it
+    }
+    let edge = d.insets(n)
+    it.left = edge.left
+    it.top = edge.top
+    it.bottom = edge.bottom
+    let (gw, gh) = d.given_size(n)
+    if gw < 0.0 && across > 0.0 { gw = across }
+    let (how, forced) = d.layout_of(n)
+    let list: Vec<u32> = []
+    d.parts_of(n, mut list)
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    let room = if gw > 0.0 { gw - edge.left - edge.right } else { ENDLESS }
+    match how {
+        "tb" | "lr-tb" | "rl-tb" => {
+            it.flows = true
+            it.pinned = forced
+            if d.child(n, "bookend") is .Some(b) {
+                let from = d.nodes[n.to_u64()].source
+                let a = d.break_target(from, d.attr(b, "leader"))
+                let z = d.break_target(from, d.attr(b, "trailer"))
+                if a != NIL { let x = d.made_part(a, n) ; if x != NIL { list.insert(0, x) ?? {} } }
+                if z != NIL { let x = d.made_part(z, n) ; if x != NIL { list.push(x) } }
+            }
+            let row: u64 = 0
+            let line: Vec<Item> = []
+            let used: f64 = 0.0
+            for c in list {
+                let k = d.measured(mut f, c, -1.0, depth + 1)
+                if k.turns || d.break_before(c) is .Some(_) || d.break_after(c) is .Some(_) { it.turns = true }
+                let need = if k.gone { 0.0 } else { k.w }
+                if line.len() > 0 && (how == "tb" || used + need > room + EPS) {
+                    d.end_row(mut it, line, how, room, row, mut w, mut h)
+                    line = []
+                    used = 0.0
+                    row += 1
+                }
+                used += need
+                line.push(k)
+            }
+            if line.len() > 0 { d.end_row(mut it, line, how, room, row, mut w, mut h) }
+        }
+        "table" => {
+            it.flows = true
+            d.measure_table(mut f, n, list, room, mut it, mut w, mut h, depth)
+        }
+        _ => {
+            for c in list {
+                let k = d.measured(mut f, c, -1.0, depth + 1)
+                let (x, y) = d.spot(c, k.w, k.h)
+                k.x = x
+                k.y = y
+                if !k.gone {
+                    w = std.num.max(w, x + k.w)
+                    h = std.num.max(h, y + k.h)
+                }
+                it.kids.push(k)
+            }
+        }
+    }
+    it.w = if gw > 0.0 { gw } else { w + edge.left + edge.right }
+    it.h = if gh > 0.0 { gh } else { h + edge.top + edge.bottom }
+    it.full = it.h
+    it
+}
+
+/// Puts a line of parts below the others.
+fn Dom.end_row(d: Dom, mut it: Item, line: [Item], how: str, room: f64, row: u64, mut w: f64, mut h: f64) {
+    let sums: [f64; 3] = [0.0, 0.0, 0.0]
+    let tall: f64 = 0.0
+    let sides: Vec<u64> = []
+    for k in line {
+        let s: u64 = match d.attr(k.node, "hAlign") { "center" => 1, "right" => 2, _ => 0 }
+        sides.push(s)
+        if k.gone { continue }
+        sums[s] += k.w
+        tall = std.num.max(tall, k.h)
+    }
+    let bounded = room < ENDLESS / 2.0
+    let at: [f64; 3] = [0.0, sums[0], sums[0] + sums[1]]
+    if bounded { at = [0.0, (room + sums[0] - sums[1] - sums[2]) / 2.0, room - sums[2]] }
+    if how == "rl-tb" {
+        at = [sums[0], sums[0] + sums[1], sums[0] + sums[1] + sums[2]]
+        if bounded { at = [sums[0], (room + sums[0] + sums[1] - sums[2]) / 2.0, room] }
+    }
+    for i in 0..line.len() {
+        let k = line[i].clone()
+        let s = sides[i]
+        k.row = row
+        k.y = h
+        let own = if k.gone { 0.0 } else { k.w }
+        if how == "rl-tb" {
+            at[s] -= own
+            k.x = at[s]
+        } else {
+            k.x = at[s]
+            at[s] += own
+        }
+        if it.pinned { k.x = d.spot(k.node, k.w, k.h).0 }
+        it.kids.push(k)
+    }
+    h += tall
+    w = std.num.max(w, sums[0] + sums[1] + sums[2])
+}
+
+fn Dom.span_of(d: Dom, n: u32) -> i64 { d.count(n, "colSpan") }
+
+fn Dom.measure_table(mut d: Dom, mut f: Faces, n: u32, list: [u32], room: f64, mut it: Item, mut w: f64, mut h: f64, depth: u64) {
+    let cols: Vec<f64> = []
+    for p in d.attr(n, "columnWidths").split(" ") { if trimmed(p) != "" { cols.push(measure(p, "in")) } }
+    let given = cols.len()
+    let is_row: Vec<bool> = []
+    let rows: Vec<Item> = []
+    for c in list {
+        let r = d.is(c, "subform") && d.attr(c, "layout") is "row" | "rl-row"
+        if !(d.is(c, "subform") && d.attr(c, "layout") is "row" | "rl-row") { r = false }
+        is_row.push(r)
+        if !r {
+            rows.push(d.measured(mut f, c, -1.0, depth + 1))
+            continue
+        }
+        let k = blank_item(c)
+        k.gone = !d.takes_space(c)
+        let cells: Vec<u32> = []
+        d.parts_of(c, mut cells)
+        let at: u64 = 0
+        for x in cells {
+            let span = d.span_of(x)
+            let across: f64 = -1.0
+            if d.takes_space(x) {
+                let many = if span < 0 { given - std.num.min(at, given) } else { span.to_u64() }
+                if many > 0 && many < 10_000 && at + many <= given {
+                    let s: f64 = 0.0
+                    let open = false
+                    for i in at..at + many {
+                        s += cols[i]
+                        if cols[i] < EPS { open = true }
+                    }
+                    if !open { across = s }
+                }
+                at += std.num.min(many, 10_000)
+            }
+            k.kids.push(d.measured(mut f, x, across, depth + 1))
+        }
+        rows.push(k)
+    }
+    // Columns without a width are as wide as their widest cell.
+    for wide in 0..2 {
+        for r in 0..rows.len() {
+            if !is_row[r] || rows[r].gone { continue }
+            let at: u64 = 0
+            for k in rows[r].kids {
+                if k.gone { continue }
+                let span = d.span_of(k.node)
+                if span < 1 { break }
+                let many = std.num.min(span.to_u64(), 1000)
+                while cols.len() < at + many { cols.push(0.0) }
+                if wide == 0 && many == 1 && (at >= given || cols[at] < EPS || true) {
+                    let auto = at >= given || measure_is_open(d.attr(n, "columnWidths"), at)
+                    if auto && cols[at] < k.w { cols[at] = k.w }
+                }
+                if wide == 1 && many > 1 {
+                    let s: f64 = 0.0
+                    for i in at..at + many { s += cols[i] }
+                    let last = at + many - 1
+                    if s < k.w && (last >= given || measure_is_open(d.attr(n, "columnWidths"), last)) { cols[last] += k.w - s }
+                }
+                at += many
+            }
+        }
+    }
+    for r in 0..rows.len() {
+        let k = rows[r].clone()
+        if is_row[r] { d.set_cells(mut f, mut k, cols, depth) }
+        k.row = r
+        k.y = h
+        if d.break_before(k.node) is .Some(_) || d.break_after(k.node) is .Some(_) { it.turns = true }
+        if room < ENDLESS / 2.0 { k.x = match d.attr(k.node, "hAlign") { "center" => (room - k.w) / 2.0, "right" => room - k.w, _ => 0.0 } }
+        if !k.gone {
+            h += k.h
+            w = std.num.max(w, k.x + k.w)
+        }
+        it.kids.push(k)
+    }
+}
+
+/// Whether a column is to be as wide as what is in it.
+fn measure_is_open(widths: str, at: u64) -> bool {
+    let i: u64 = 0
+    for p in widths.split(" ") {
+        if trimmed(p) == "" { continue }
+        if i == at { return measure(p, "in") < EPS }
+        i += 1
+    }
+    true
+}
+
+fn Dom.set_cells(mut d: Dom, mut f: Faces, mut k: Item, cols: [f64], depth: u64) {
+    let edge = d.insets(k.node)
+    k.left = edge.left
+    k.top = edge.top
+    k.bottom = edge.bottom
+    let (gw, gh) = d.given_size(k.node)
+    let x: f64 = 0.0
+    let at: u64 = 0
+    let tall: f64 = 0.0
+    for i in 0..k.kids.len() {
+        let span = d.span_of(k.kids[i].node)
+        let left = cols.len() - std.num.min(at, cols.len())
+        let many = if span < 0 { left } else { std.num.min(span.to_u64(), left) }
+        if span == 0 { continue }
+        let s: f64 = 0.0
+        for j in at..at + many { s += cols[j] }
+        k.kids[i].x = x
+        if k.kids[i].gone { continue }
+        if (k.kids[i].w - s).abs() > 0.01 && s > 0.0 {
+            let again = d.measured(mut f, k.kids[i].node, s, depth + 1)
+            again.x = x
+            k.kids[i] = again
+        }
+        k.kids[i].w = s
+        x += s
+        at += many
+        tall = std.num.max(tall, k.kids[i].h)
+    }
+    if gh > 0.0 { tall = gh - edge.top - edge.bottom }
+    for i in 0..k.kids.len() {
+        let more = tall - k.kids[i].h
+        k.kids[i].h = tall
+        k.kids[i].full = tall
+        if more <= 0.0 { continue }
+        if d.child(k.kids[i].node, "para") is .Some(p) {
+            let off = match d.attr(p, "vAlign") { "middle" => more / 2.0, "bottom" => more, _ => 0.0 }
+            for j in 0..k.kids[i].kids.len() { k.kids[i].kids[j].y += off }
+        }
+    }
+    let wide = if gw > 0.0 { gw - edge.left - edge.right } else { x }
+    if d.attr(k.node, "layout") == "rl-row" { for i in 0..k.kids.len() { k.kids[i].x = wide - k.kids[i].x - k.kids[i].w } }
+    k.w = wide + edge.left + edge.right
+    k.h = tall + edge.top + edge.bottom
+    k.full = k.h
+}
+
+// Fields and drawings.
+
+/// The edges or corners of a border, always four; the last one given stands for those missing.
+pub fn Dom.edges(d: Dom, border: u32, tag: str) -> [u32; 4] {
+    let out: [u32; 4] = [NIL, NIL, NIL, NIL]
+    if border == NIL { return out }
+    let l = d.children(border, tag)
+    for i in 0..4 { if l.len() > 0 { out[i] = l[std.num.min(i, l.len() - 1)] } }
+    out
+}
+
+fn Dom.edge_width(d: Dom, e: u32) -> f64 {
+    if e == NIL { return 0.5 }
+    if d.attr(e, "presence") != "visible" { return 0.0 }
+    std.num.max(d.size(e, "thickness"), 0.0)
+}
+
+/// The space between the border of a field's box and what is in it.
+pub fn Dom.ui_insets(d: Dom, n: u32) -> Insets {
+    let none = Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    let u = d.ui_of(n)
+    if u == NIL { return none }
+    let b = d.child(u, "border") ?? NIL
+    if b != NIL { if d.attr(b, "presence") != "visible" { return none } }
+    let m = d.child(u, "margin") ?? NIL
+    if m == NIL && b == NIL { return none }
+    let e = d.edges(b, "edge")
+    let v: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0
+    for key in ["topInset", "rightInset", "bottomInset", "leftInset"] {
+        let own: Option<f64> = if m == NIL { .None } else { d.own_size(m, key) }
+        v[i] = own ?? (if b == NIL { 0.0 } else { d.edge_width(e[i]) })
+        i += 1
+    }
+    Insets { left: v[3], top: v[0], right: v[1], bottom: v[2] }
+}
+
+/// What a caption says, in its look.
+pub fn Dom.caption_paras(d: Dom, n: u32) -> Vec<Para> {
+    let c = d.child(n, "caption") ?? return []
+    d.value_paras(d.child(c, "value") ?? NIL, d.child(c, "font") ?? (d.child(n, "font") ?? NIL), d.child(c, "para") ?? NIL)
+}
+
+/// The size of the caption; both 0 when there's none.
+fn Dom.caption_size(d: Dom, mut f: Faces, n: u32) -> (f64, f64) {
+    let c = d.child(n, "caption") ?? return (0.0, 0.0)
+    if d.attr(c, "presence") != "visible" { return (0.0, 0.0) }
+    let keep = d.size(c, "reserve")
+    let upright = d.attr(c, "placement") is "top" | "bottom"
+    let paras = d.caption_paras(n)
+    let said = false
+    for p in paras { for r in p.runs { if r.text != "" { said = true } } }
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    if said {
+        let across = if !upright && keep > 0.01 && d.widget(n) != "button" { keep } else { 0.0 }
+        let b = f.block(paras, across, across > 0.0)
+        w = b.w
+        h = b.h
+        if keep > 0.01 { if upright { h = keep } else { w = keep } }
+    } else {
+        let size = d.look_of(d.child(c, "font") ?? (d.child(n, "font") ?? NIL)).size
+        if upright { h = if keep > 0.0 { keep } else { size } } else {
+            w = std.num.max(keep, 0.0)
+            h = size
+        }
+    }
+    let m = d.insets(c)
+    if keep > 0.01 { if upright { w += m.left + m.right } else { h += m.top + m.bottom } } else {
+        w += m.left + m.right
+        h += m.top + m.bottom
+    }
+    (w, h)
+}
+
+fn Dom.clamped(d: Dom, n: u32, w: f64, h: f64, across: f64) -> (f64, f64) {
+    let a = if across > 0.0 { across } else { d.within(n, w, "w", "minW", "maxW") }
+    (a, d.within(n, h, "h", "minH", "maxH"))
+}
+
+fn Dom.within(d: Dom, n: u32, v: f64, key: str, least: str, most: str) -> f64 {
+    let x = v
+    if d.own_size(n, key) is .Some(g) { return g }
+    if d.own_size(n, least) is .Some(g) { x = std.num.max(x, g) }
+    if d.own_size(n, most) is .Some(g) { if g > 0.0 { x = std.num.min(x, g) } }
+    x
+}
+
+/// The text of a field as it shows, in its look.
+pub fn Dom.field_paras(d: Dom, n: u32) -> Vec<Para> {
+    let font = d.child(n, "font") ?? NIL
+    let para = d.child(n, "para") ?? NIL
+    let v = d.child(n, "value") ?? NIL
+    if v != NIL { for x in d.kids(v) { if d.is(x, "exData") { return d.value_paras(v, font, para) } } }
+    let s = d.shown_value(n)
+    if s == "" { [] } else { d.plain_paras(s, font, para) }
+}
+
+fn Dom.wraps(d: Dom, n: u32) -> bool {
+    if d.widget(n) != "textEdit" { return false }
+    let u = d.ui_of(n)
+    u != NIL && d.is(u, "textEdit") && d.attr(u, "multiLine") == "1"
+}
+
+fn Dom.measure_field(d: Dom, mut f: Faces, n: u32, across: f64, mut it: Item) {
+    let turned = d.turn_of(n) is 90 | 270
+    let gw = if across > 0.0 { across } else { d.fixed(n, "w") }
+    let edge = d.insets(n)
+    let para = d.child(n, "para") ?? NIL
+    let indent = if para == NIL { 0.0 } else { d.size(para, "marginLeft") + d.size(para, "textIndent") }
+    let what = d.widget(n)
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    let cuts: Vec<f64> = []
+    if what == "text" {
+        let paras = d.value_paras(d.child(n, "value") ?? NIL, d.child(n, "font") ?? NIL, para)
+        let b = Block { lines: [], w: 0.0, h: 0.0 }
+        if gw > 0.0 { b = f.block(paras, std.num.max(gw - edge.left - edge.right, 1.0), true) } else {
+            b = f.block(paras, 0.0, false)
+            let most = d.own_size(n, "maxW") ?? 0.0
+            if most > 0.0 && b.w + edge.left + edge.right > most { b = f.block(paras, std.num.max(most - edge.left - edge.right, 1.0), true) }
+        }
+        w = b.w + edge.left + edge.right
+        h = b.h + edge.top + edge.bottom
+        for l in b.lines { cuts.push(edge.top + l.y + l.h) }
+    } else if what is "arc" | "line" | "rectangle" {
+        w = edge.left + edge.right
+        h = edge.top + edge.bottom
+    } else if what is "image" | "imageEdit" {
+        if d.own_size(n, "w") is .None || d.own_size(n, "h") is .None { if d.image_of(n) is .Some(p) {
+            w = p.0
+            h = p.1
+        } }
+        d.around(mut f, n, mut w, mut h, edge, indent, what == "imageEdit")
+    } else if what == "button" {
+        let (cw, ch) = d.caption_size(mut f, n)
+        w = cw + edge.left + edge.right + indent
+        h = ch + edge.top + edge.bottom
+    } else if what == "checkButton" {
+        let u = d.ui_of(n)
+        let s = if u == NIL || !d.is(u, "checkButton") { 10.0 } else { d.size(u, "size") }
+        w = s
+        h = s
+        d.around(mut f, n, mut w, mut h, edge, indent, true)
+    } else if what is "textEdit" | "numericEdit" | "dateTimeEdit" | "passwordEdit" {
+        let (cw, ch) = d.caption_size(mut f, n)
+        let c = d.child(n, "caption") ?? NIL
+        let upright = c != NIL && d.attr(c, "placement") is "top" | "bottom"
+        let u = d.ui_insets(n)
+        let paras = d.field_paras(n)
+        let size = d.look_of(d.child(n, "font") ?? NIL).size
+        if gw > 0.0 {
+            let inner = gw - edge.left - edge.right - u.left - u.right - (if upright { 0.0 } else { cw })
+            let b = f.block(paras, std.num.max(inner, 1.0), d.wraps(n))
+            // The last line is as high as its letters.
+            let th = if b.lines.len() == 0 { size } else { b.h - b.lines[b.lines.len() - 1].h + size }
+            h = th + u.top + u.bottom
+            let above = edge.top + u.top + (if upright && c != NIL && d.attr(c, "placement") == "top" { ch } else { 0.0 })
+            for l in b.lines { cuts.push(above + l.y + l.h) }
+            h = if upright { h + ch } else { std.num.max(h, ch) }
+            w = gw
+            h += edge.top + edge.bottom
+        } else {
+            let b = f.block(paras, 0.0, false)
+            w = b.w
+            h = if b.lines.len() == 0 { size } else { b.h - b.lines[b.lines.len() - 1].h + size }
+            d.around(mut f, n, mut w, mut h, edge, indent, true)
+        }
+    } else { d.around(mut f, n, mut w, mut h, edge, indent, true) }
+    let (a, b) = d.clamped(n, w, h, across)
+    if d.own_size(n, "h") is .None && cuts.len() > 1 {
+        cuts.truncate(cuts.len() - 1)
+        it.cuts = cuts
+    }
+    it.w = if turned { b } else { a }
+    it.h = if turned { a } else { b }
+    it.full = it.h
+}
+
+/// Adds the caption, the border and the margin to the size of what is in a field.
+fn Dom.around(d: Dom, mut f: Faces, n: u32, mut w: f64, mut h: f64, edge: Insets, indent: f64, ui: bool) {
+    if ui {
+        let u = d.ui_insets(n)
+        w += u.left + u.right
+        h += u.top + u.bottom
+        let (cw, ch) = d.caption_size(mut f, n)
+        if cw > 0.0 && ch > 0.0 {
+            let c = d.child(n, "caption") ?? NIL
+            if c != NIL && d.attr(c, "placement") is "top" | "bottom" {
+                h += ch
+                w = std.num.max(w, cw)
+            } else {
+                w += cw
+                h = std.num.max(h, ch)
+            }
+        }
+    }
+    w += edge.left + edge.right + indent
+    h += edge.top + edge.bottom
+}
+
+/// Where the parts of a field are, from its top left: the caption and the box that is filled in.
+pub struct Frame { pub cap: [f64; 4], pub ui: [f64; 4] }
+
+pub fn Dom.frame(d: Dom, mut f: Faces, n: u32, w: f64, h: f64) -> Frame {
+    let e = d.insets(n)
+    let r: [f64; 4] = [e.left, e.top, std.num.max(w - e.left - e.right, 0.0), std.num.max(h - e.top - e.bottom, 0.0)]
+    let out = Frame { cap: [0.0, 0.0, 0.0, 0.0], ui: r }
+    let c = d.child(n, "caption") ?? return out
+    let (cw, ch) = d.caption_size(mut f, n)
+    if cw <= 0.0 && ch <= 0.0 { return out }
+    let a = std.num.min(cw, r[2])
+    let b = std.num.min(ch, r[3])
+    match d.attr(c, "placement") {
+        "top" => {
+            out.cap = [r[0], r[1], r[2], b]
+            out.ui = [r[0], r[1] + b, r[2], r[3] - b]
+        }
+        "bottom" => {
+            out.cap = [r[0], r[1] + r[3] - b, r[2], b]
+            out.ui = [r[0], r[1], r[2], r[3] - b]
+        }
+        "right" => {
+            out.cap = [r[0] + r[2] - a, r[1], a, r[3]]
+            out.ui = [r[0], r[1], r[2] - a, r[3]]
+        }
+        _ => {
+            out.cap = [r[0], r[1], a, r[3]]
+            out.ui = [r[0] + a, r[1], r[2] - a, r[3]]
+        }
+    }
+    out
+}
+
+/// The bytes of a picture that an element holds.
+pub fn Dom.image_data(d: Dom, n: u32) -> Vec<u8> {
+    let v = d.child(n, "value") ?? return []
+    let i = d.child(v, "image") ?? return []
+    let s: str = ""
+    for c in (d.content(i) ?? "").chars() {
+        let x: u32 = c
+        if x > 32 { s.push_char(c) }
+    }
+    std.enc.base64_decode_vec(s, .Standard) ?? []
+}
+
+/// The size of a picture in points.
+fn Dom.image_of(d: Dom, n: u32) -> Option<(f64, f64)> {
+    let r = try bloodpdf.read_picture(d.image_data(n))
+    if r is .Ok(p) { .Some((p.raster.w.to_f64() * 72.0 / p.dpi.0, p.raster.h.to_f64() * 72.0 / p.dpi.1)) } else { .None }
+}
+
+// Breaks.
+
+fn Dom.break_target(mut d: Dom, from: u32, path: str) -> u32 {
+    if from == NIL { return NIL }
+    for p in path.split(" ") {
+        let s = trimmed(p)
+        if s == "" { continue }
+        if s.starts_with("#") {
+            if d.by_id(d.template, s[1..]) is .Some(n) { return n }
+            continue
+        }
+        if s.starts_with("som(") && s.ends_with(")") { s = s[4..s.len() - 1].clone() }
+        let h = d.resolve(from, s, EVERYWHERE)
+        if h.nodes.len() > 0 { return h.nodes[0] }
+    }
+    NIL
+}
+
+fn Dom.break_at(d: Dom, n: u32, before: bool) -> Option<(u32, str, str)> {
+    for c in d.kids(n) {
+        let t = d.tag(c)
+        if t == "break" {
+            let k = d.attr(c, if before { "before" } else { "after" })
+            if k != "auto" && k != "" { return .Some((c, k, d.attr(c, if before { "beforeTarget" } else { "afterTarget" }))) }
+        }
+        if t == (if before { "breakBefore" } else { "breakAfter" }) && !d.vetoed.contains(c) {
+            let k = d.attr(c, "targetType")
+            if k != "auto" && k != "" { return .Some((c, k, d.attr(c, "target"))) }
+        }
+    }
+    .None
+}
+
+fn Dom.break_before(d: Dom, n: u32) -> Option<(u32, str, str)> { d.break_at(n, true) }
+fn Dom.break_after(d: Dom, n: u32) -> Option<(u32, str, str)> { d.break_at(n, false) }
+
+fn Dom.turn_at(mut d: Dom, n: u32, before: bool, pages: u32) -> Option<Turn> {
+    if !d.takes_space(n) { return .None }
+    let (b, kind, path) = d.break_at(n, before) ?? return .None
+    .Some(Turn { kind, target: d.break_target(pages, path), anew: d.attr(b, "startNew") == "1" })
+}
+
+/// The data that parts made for a container look in.
+fn Dom.scope_of(d: Dom, n: u32) -> u32 {
+    let at = n
+    while at != NIL {
+        let x = d.nodes[at.to_u64()].data
+        if x != NIL { if d.is(x, "dataGroup") { return x } }
+        at = d.up(at)
+    }
+    d.record()
+}
+
+/// Makes a header or footer from the template for a part of the form.
+fn Dom.made_part(mut d: Dom, t: u32, n: u32) -> u32 {
+    if !d.is_container(t) { return NIL }
+    let globals: Map<str, u32> = Map.new()
+    let x = d.make(t, n, d.scope_of(n), true, true, mut globals)
+    if x == NIL { return NIL }
+    d.settle(x, d.data, false, false, mut globals, 0)
+    d.settle(x, d.data, true, false, mut globals, 0)
+    d.extra.push(x)
+    x
+}
+
+/// The overflow of a container: what it goes on with, and its header and footer, all in the template.
+fn Dom.overflow_of(mut d: Dom, n: u32, pages: u32) -> (u32, u32, u32) {
+    for c in d.kids(n) {
+        let from = d.nodes[n.to_u64()].source
+        if d.is(c, "overflow") { return (d.break_target(pages, d.attr(c, "target")), d.break_target(from, d.attr(c, "leader")), d.break_target(from, d.attr(c, "trailer"))) }
+        if d.is(c, "break") { return (d.break_target(pages, d.attr(c, "overflowTarget")), d.break_target(from, d.attr(c, "overflowLeader")), d.break_target(from, d.attr(c, "overflowTrailer"))) }
+    }
+    (NIL, NIL, NIL)
+}
+
+/// Whether two parts that follow each other must be on one page.
+fn Dom.tied(d: Dom, a: u32, b: u32) -> bool {
+    let next = if d.child(a, "keep") is .Some(k) { d.attr(k, "next") } else { "none" }
+    let last = if d.child(b, "keep") is .Some(k) { d.attr(k, "previous") } else { "none" }
+    next is "contentArea" | "pageArea" || last is "contentArea" | "pageArea"
+}
+
+fn Dom.whole(d: Dom, n: u32) -> bool { if d.child(n, "keep") is .Some(k) { d.attr(k, "intact") is "contentArea" | "pageArea" } else { false } }
+
+// Pages.
+
+struct Pager {
+    lay: Layout
+    faces: Faces
+    /// The template's pages and what is being filled.
+    pages: u32
+    page: u32
+    area: u32
+    /// How often the current kind of page came in a row.
+    times: i64
+    sets: Map<u32, i64>
+    order: str
+    /// The pages made for the last layout, to be used again.
+    old: Vec<u32>
+    form_set: u32
+    form_sets: Map<u32, u32>
+    /// The areas used on the current page.
+    used: Vec<u32>
+    /// How high the content of the last page is.
+    filled: f64
+}
+
+/// Lays the form out from the start.
+pub fn Dom.lay_out(mut d: Dom, move f: Faces) -> (Layout, Faces) {
+    let p = Pager { lay: Layout.none(), faces: f, pages: NIL, page: NIL, area: NIL, times: 0, sets: Map.new(), order: "", old: [], form_set: NIL, form_sets: Map.new(), used: [], filled: 0.0 }
+    for x in d.extra.clone() { d.detach(x) }
+    d.extra = []
+    if d.form == NIL { return (p.lay, p.faces) }
+    let root = d.child(d.form, "subform") ?? return (p.lay, p.faces)
+    let from = d.nodes[root.to_u64()].source
+    if from == NIL { return (p.lay, p.faces) }
+    p.pages = d.usual_pages(from)
+    p.order = d.attr(p.pages, "relation")
+    if d.child(root, "pageSet") is .Some(s) {
+        for n in d.all(s) { if d.is(n, "pageArea") { p.old.push(n) } }
+        for n in p.old { d.detach(n) }
+        d.detach(s)
+    }
+    p.form_set = d.clone_part(root, p.pages, false)
+    p.form_sets.insert(p.pages, p.form_set)
+    let it = d.measured(mut p.faces, root, -1.0, 0)
+    d.fill_pages(mut p, it)
+    for n in p.old { d.release(n) }
+    (p.lay, p.faces)
+}
+
+/// Forgets the data that a part shows, before the part is dropped.
+fn Dom.release(mut d: Dom, n: u32) {
+    for x in d.all(n) {
+        let v = d.nodes[x.to_u64()].data
+        if v == NIL { continue }
+        let left: Vec<u32> = []
+        for s in d.nodes[v.to_u64()].shown { if s != x { left.push(s) } }
+        d.nodes[v.to_u64()].shown = left
+        d.nodes[x.to_u64()].data = NIL
+    }
+}
+
+/// The page set of the template, with a letter page if it has none.
+fn Dom.usual_pages(mut d: Dom, from: u32) -> u32 {
+    let s = d.child(from, "pageSet") ?? NIL
+    if s == NIL {
+        s = d.add(.Template, "pageSet")
+        d.append(from, s)
+    }
+    for n in d.all(s) { if d.is(n, "pageArea") { return s } }
+    let p = d.add(.Template, "pageArea")
+    d.append(s, p)
+    let a = d.add(.Template, "contentArea")
+    for kv in [("x", "0.25in"), ("y", "0.25in"), ("w", "8in"), ("h", "10.5in")] { d.set_attr(a, kv.0, kv.1) }
+    d.append(p, a)
+    let m = d.add(.Template, "medium")
+    d.set_attr(m, "short", "8.5in")
+    d.set_attr(m, "long", "11in")
+    d.append(p, m)
+    s
+}
+
+fn Dom.explicit(d: Dom, n: u32, key: str) -> i64 {
+    let o = d.child(n, "occur") ?? return -1
+    if d.own_attr(o, key) is .Some(_) { d.count(o, key) } else { -1 }
+}
+
+/// Puts a page of a kind at the end. `area` is where the content goes on.
+fn Dom.new_page(mut d: Dom, mut p: Pager, t: u32, area: u32) {
+    if p.lay.pages.len() >= MOST_PAGES { return }
+    let set = p.form_set
+    let from = d.up(t)
+    if p.form_sets.get_view(from) is .Some(s) { set = s.to_owned() } else {
+        set = d.clone_part(p.form_set, from, false)
+        let _ = p.form_sets.insert(from, set)
+    }
+    let n = NIL
+    for i in 0..p.old.len() { if n == NIL && d.nodes[p.old[i].to_u64()].source == t {
+        n = p.old[i]
+        let _ = try p.old.remove(i)
+        break
+    } }
+    if n != NIL { d.append(set, n) } else {
+        let globals: Map<str, u32> = Map.new()
+        n = d.make(t, set, d.record(), true, true, mut globals)
+        if n == NIL { return }
+        d.settle(n, d.data, false, false, mut globals, 0)
+        d.settle(n, d.data, true, false, mut globals, 0)
+    }
+    let w: f64 = 612.0
+    let h: f64 = 792.0
+    if d.child(n, "medium") is .Some(m) {
+        let a = d.size(m, "short")
+        let b = d.size(m, "long")
+        if a > 0.0 && b > 0.0 {
+            w = a
+            h = b
+            if d.attr(m, "orientation") == "landscape" {
+                w = b
+                h = a
+            }
+        }
+    }
+    let page = p.lay.pages.len().to_i64()
+    p.lay.pages.push(Sheet { node: n, w, h })
+    let top = p.lay.add(n, NIL, page, 0.0, 0.0, w, h, 0.0, 0.0, true)
+    // What the page itself holds, drawings first.
+    let parts: Vec<u32> = []
+    d.parts_of(n, mut parts)
+    for draws in [true, false] {
+        for c in parts {
+            if d.is(c, "draw") != draws { continue }
+            let k = d.measured(mut p.faces, c, -1.0, 0)
+            let (x, y) = d.spot(c, k.w, k.h)
+            k.x = x
+            k.y = y
+            p.lay.put(k, top, page, 0.0, 0.0, true)
+        }
+    }
+    p.page = t
+    p.area = area
+    p.used = [area]
+    p.filled = 0.0
+}
+
+fn Layout.add(mut l: Layout, n: u32, up: u32, page: i64, x: f64, y: f64, w: f64, h: f64, ax: f64, ay: f64, master: bool) -> u32 {
+    let i = l.boxes.len().to_u32()
+    l.boxes.push(Box { node: n, up, page, x, y, w, h, ax, ay, from: 0.0, full: h, gone: false, master })
+    let v = l.boxes_of(n)
+    v.push(i)
+    let _ = l.at.insert(n, v)
+    i
+}
+
+/// Puts a measured part and all in it on a page. `ax` and `ay` are where the content around it starts.
+fn Layout.put(mut l: Layout, it: Item, up: u32, page: i64, ax: f64, ay: f64, master: bool) {
+    let i = l.add(it.node, up, page, it.x, it.y, it.w, it.h, ax + it.x, ay + it.y, master)
+    l.boxes[i.to_u64()].from = it.from
+    l.boxes[i.to_u64()].full = it.full
+    l.boxes[i.to_u64()].gone = it.gone
+    for k in it.kids { l.put(k, i, page, ax + it.x + it.left, ay + it.y + it.top, master) }
+}
+
+fn Dom.first_area(d: Dom, t: u32) -> u32 { d.child(t, "contentArea") ?? NIL }
+
+/// Pages that must be there though nothing asks for them.
+fn Dom.least_pages(mut d: Dom, mut p: Pager, t: u32, done: i64, target: bool) {
+    let least = d.explicit(t, "min")
+    let a = d.first_area(t)
+    if least < 1 && target && a == NIL { least = 1 }
+    for _ in std.num.max(done, 0)..std.num.max(std.num.min(least, 1000), std.num.max(done, 0)) { d.new_page(mut p, t, a) }
+}
+
+fn Dom.least_sets(mut d: Dom, mut p: Pager, s: u32, all: bool) {
+    let least = std.num.min(d.explicit(s, "min"), 1000)
+    let done = if all { 0 } else { p.sets.get(s) ?? 0 }
+    if done >= least { return }
+    for _ in done..least { for c in d.kids(s) { if d.is(c, "pageArea") { d.least_pages(mut p, c, 0, false) } else if d.is(c, "pageSet") { d.least_sets(mut p, c, true) } } }
+    let _ = p.sets.insert(s, least)
+}
+
+/// Finds the next kind of page in a set, after `start` or from its beginning.
+fn Dom.find_page(mut d: Dom, mut p: Pager, set: u32, start: u32, want: u32, area: u32, depth: u64) -> bool {
+    if depth > 50 { return false }
+    let goal = want
+    if start == NIL {
+        let most = d.explicit(set, "max")
+        if most >= 0 && most <= (p.sets.get(set) ?? 0) { return false }
+    }
+    let on = start == NIL
+    let found = false
+    for c in d.kids(set) {
+        if c == start {
+            on = true
+            continue
+        }
+        if !on { continue }
+        if d.is(c, "pageSet") {
+            if d.find_page(mut p, c, NIL, goal, area, depth + 1) {
+                found = true
+                break
+            }
+            d.least_sets(mut p, c, true)
+            continue
+        }
+        if !d.is(c, "pageArea") { continue }
+        if goal != NIL && goal != c {
+            d.least_pages(mut p, c, 0, false)
+            continue
+        }
+        let a = d.first_area(c)
+        if a == NIL {
+            if goal == c {
+                d.least_pages(mut p, c, 0, true)
+                goal = NIL
+            }
+            continue
+        }
+        d.new_page(mut p, c, if area == NIL { a } else { area })
+        p.times = 1
+        found = true
+        break
+    }
+    if start == NIL && found { let _ = p.sets.insert(set, (p.sets.get(set) ?? 0) + 1) }
+    found
+}
+
+/// The kind of page for a place in a document with left and right pages or a first and last one.
+fn Dom.placed_page(d: Dom, p: Pager, number: u64, last: bool, count: u64) -> u32 {
+    let best = NIL
+    let other = NIL
+    for c in d.all(p.pages) {
+        if !d.is(c, "pageArea") || d.first_area(c) == NIL { continue }
+        let side = d.attr(c, "oddOrEven")
+        if p.order == "duplexPaginated" && ((side == "odd" && number % 2 != 0) || (side == "even" && number % 2 != 1)) { continue }
+        let at = d.attr(c, "pagePosition")
+        let want: str = if last { if count == 1 { "only" } else { "last" } } else if number == 0 { "first" } else { "rest" }
+        if at == want && best == NIL { best = c }
+        if at == "any" && other == NIL { other = c }
+    }
+    if best != NIL { return best }
+    if last { NIL } else { other }
+}
+
+/// Goes on to the next area or page; `want` and `area` name one of the template.
+fn Dom.advance(mut d: Dom, mut p: Pager, want: u32, area: u32, anew: bool) -> bool {
+    let count = p.lay.pages.len()
+    if count >= MOST_PAGES { return false }
+    if p.page != NIL && !anew && (want == NIL || want == p.page) {
+        // Another area of the same page.
+        let next = NIL
+        if area == NIL {
+            let past = false
+            for c in d.children(p.page, "contentArea") {
+                if past && next == NIL { next = c }
+                if c == p.area { past = true }
+            }
+        } else if d.up(area) == p.page { next = area }
+        if next != NIL && !p.used.contains(next) {
+            p.area = next
+            p.used.push(next)
+            return true
+        }
+    }
+    if p.order is "simplexPaginated" | "duplexPaginated" {
+        let t = if want != NIL { want } else { d.placed_page(p, count, false, 0) }
+        if t == NIL { t = p.page }
+        if t == NIL { for c in d.all(p.pages) { if t == NIL && d.is(c, "pageArea") && d.first_area(c) != NIL { t = c } } }
+        if t == NIL { return false }
+        d.new_page(mut p, t, if area == NIL { d.first_area(t) } else { area })
+        return p.lay.pages.len() > count
+    }
+    if p.page == NIL { if d.find_page(mut p, p.pages, NIL, want, area, 0) { return true } } else {
+        let t = p.page
+        if want == NIL || want == t {
+            let most = d.explicit(t, "max")
+            if most < 0 || p.times < most {
+                let n = p.times + 1
+                d.new_page(mut p, t, if area == NIL { d.first_area(t) } else { area })
+                p.times = n
+                return p.lay.pages.len() > count
+            }
+        }
+        d.least_pages(mut p, t, p.times, false)
+        if d.find_page(mut p, d.up(t), t, want, area, 0) { return true }
+        let set = d.up(t)
+        for _ in 0..50 {
+            if set == NIL { break }
+            if d.find_page(mut p, set, NIL, want, area, 0) { return true }
+            d.least_sets(mut p, set, false)
+            if set == p.pages { break }
+            if d.find_page(mut p, d.up(set), set, want, area, 0) { return true }
+            set = d.up(set)
+        }
+    }
+    // No page may come any more, but nothing is to be lost.
+    let t = if want != NIL { want } else { p.page }
+    if t == NIL { for c in d.all(p.pages) { if t == NIL && d.is(c, "pageArea") && d.first_area(c) != NIL { t = c } } }
+    if t == NIL || d.first_area(t) == NIL { return false }
+    d.new_page(mut p, t, d.first_area(t))
+    p.lay.pages.len() > count
+}
+
+fn Dom.follow(mut d: Dom, mut p: Pager, t: Option<Turn>) -> bool {
+    let .Some(x) = t else { return d.advance(mut p, NIL, NIL, false) }
+    if x.target != NIL && d.is(x.target, "contentArea") { return d.advance(mut p, d.up(x.target), x.target, false) }
+    let want = if x.target != NIL && d.is(x.target, "pageArea") { x.target } else { NIL }
+    if x.kind == "contentArea" { return d.advance(mut p, NIL, NIL, false) }
+    if !d.advance(mut p, want, NIL, true) { return false }
+    if x.kind is "pageOdd" | "pageEven" {
+        let odd = p.lay.pages.len() % 2 == 1
+        if odd != (x.kind == "pageOdd") { return d.advance(mut p, want, NIL, true) }
+    }
+    true
+}
+
+fn Dom.fill_pages(mut d: Dom, mut p: Pager, first: Item) {
+    // A break before the very first part says which page to start with.
+    let start: Option<Turn> = .None
+    let at = first.node
+    for _ in 0..50 {
+        if d.turn_at(at, true, p.pages) is .Some(t) {
+            start = .Some(t)
+            break
+        }
+        if !d.is(at, "subform") { break }
+        let l: Vec<u32> = []
+        d.parts_of(at, mut l)
+        let next = NIL
+        for c in l { if next == NIL && d.is(c, "subform") && d.takes_space(c) { next = c } }
+        if next == NIL { break }
+        at = next
+    }
+    let ok = false
+    if start is .Some(t) { if t.target != NIL { ok = if d.is(t.target, "contentArea") { d.advance(mut p, d.up(t.target), t.target, true) } else { d.advance(mut p, t.target, NIL, true) } } }
+    if !ok && !d.advance(mut p, NIL, NIL, true) { return }
+    let rest = first.clone()
+    loop {
+        let page = p.lay.pages.len().to_i64() - 1
+        let sheet = p.lay.pages[page.to_u64()].node
+        let area = NIL
+        for c in d.children(sheet, "contentArea") { if d.nodes[c.to_u64()].source == p.area { area = c } }
+        if area == NIL { return }
+        let x = d.size(area, "x")
+        let y = d.size(area, "y")
+        let room = d.size(area, "h")
+        if room < EPS { room = ENDLESS }
+        let up = p.lay.boxes_of(sheet)[0]
+        let i = p.lay.add(area, up, page, x, y, d.size(area, "w"), d.size(area, "h"), x, y, true)
+        let c = d.take(mut p, rest, room, true)
+        if c.done is .None && c.turn is .None { c = Cut { done: .Some(rest.clone()), rest: .None, turn: .None } }
+        if c.done is .Some(it) {
+            let k = it.clone()
+            if d.layout_of(first.node).0 != "position" || true {
+                let (sx, sy) = d.spot(k.node, k.w, k.h)
+                k.x = if d.layout_of(k.node).1 { sx } else { 0.0 }
+                k.y = if d.layout_of(k.node).1 { sy } else { 0.0 }
+            }
+            p.filled = std.num.max(p.filled, k.h)
+            p.lay.put(k, i, page, x, y, false)
+        }
+        let .Some(more) = c.rest else { break }
+        rest = more.clone()
+        if !d.follow(mut p, c.turn) { break }
+    }
+    d.end_pages(mut p)
+}
+
+/// Pages that the rules ask for after the content has ended.
+fn Dom.end_pages(mut d: Dom, mut p: Pager) {
+    let count = p.lay.pages.len()
+    if p.order is "simplexPaginated" | "duplexPaginated" {
+        let t = d.placed_page(p, count - 1, true, count)
+        if t == NIL || t == p.page { return }
+        if d.size(d.first_area(t), "h") + EPS < p.filled { return }
+        // The last page is of another kind: its content moves there.
+        let old = p.lay.clone()
+        let page = count.to_i64() - 1
+        p.lay = Layout.none()
+        for i in 0..count - 1 { p.lay.pages.push(old.pages[i].clone()) }
+        for b in old.boxes { if b.page < page {
+            let i = p.lay.add(b.node, b.up, b.page, b.x, b.y, b.w, b.h, b.ax, b.ay, b.master)
+            p.lay.boxes[i.to_u64()] = b.clone()
+        } }
+        let gone = old.pages[count - 1].node
+        d.release(gone)
+        d.detach(gone)
+        d.new_page(mut p, t, d.first_area(t))
+        let sheet = p.lay.pages[count - 1].node
+        let area = d.child(sheet, "contentArea") ?? return
+        let x = d.size(area, "x")
+        let y = d.size(area, "y")
+        let up = p.lay.add(area, p.lay.boxes_of(sheet)[0], page, x, y, d.size(area, "w"), d.size(area, "h"), x, y, true)
+        let moved: Map<u32, u32> = Map.new()
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        for i in 0..old.boxes.len() {
+            let b = old.boxes[i].clone()
+            if b.page != page { continue }
+            if b.master {
+                if d.is(b.node, "contentArea") {
+                    dx = x - b.ax
+                    dy = y - b.ay
+                }
+                continue
+            }
+            let k = p.lay.add(b.node, moved.get(b.up) ?? up, page, b.x, b.y, b.w, b.h, b.ax + dx, b.ay + dy, false)
+            p.lay.boxes[k.to_u64()].from = b.from
+            p.lay.boxes[k.to_u64()].full = b.full
+            p.lay.boxes[k.to_u64()].gone = b.gone
+            let _ = moved.insert(i.to_u32(), k)
+        }
+        return
+    }
+    let t = p.page
+    if t == NIL { return }
+    d.least_pages(mut p, t, p.times, false)
+    let at = t
+    for _ in 0..50 {
+        let set = d.up(at)
+        let on = false
+        for c in d.kids(set) {
+            if on { if d.is(c, "pageArea") { d.least_pages(mut p, c, 0, false) } else if d.is(c, "pageSet") { d.least_sets(mut p, c, true) } }
+            if c == at { on = true }
+        }
+        d.least_sets(mut p, set, false)
+        if set == p.pages { break }
+        at = set
+    }
+}
+
+/// Whether a break must be obeyed. `start` is when nothing is on the page yet.
+fn Dom.must_turn(d: Dom, p: Pager, t: Turn, start: bool) -> bool {
+    let here = t.target != NIL && (t.target == p.page || t.target == p.area)
+    if start { return t.target != NIL && !here }
+    t.anew || !here
+}
+
+/// As much of a part as there is room for, and what is left.
+fn Dom.take(mut d: Dom, mut p: Pager, it: Item, room: f64, start: bool) -> Cut {
+    if it.gone || (it.h <= room + EPS && !it.turns) { return Cut { done: .Some(it.clone()), rest: .None, turn: .None } }
+    if !it.flows {
+        let at: f64 = 0.0
+        for c in it.cuts { if c - it.from <= room + EPS && c - it.from > EPS { at = c } }
+        if at > 0.0 && !d.whole(it.node) {
+            let a = it.clone()
+            let b = it.clone()
+            a.h = at - it.from
+            b.from = at
+            b.h = it.full - at
+            return Cut { done: .Some(a), rest: .Some(b), turn: .None }
+        }
+        return if start { Cut { done: .Some(it.clone()), rest: .None, turn: .None } } else { Cut { done: .None, rest: .Some(it.clone()), turn: .None } }
+    }
+    if !start && it.h > room + EPS && d.whole(it.node) { return Cut { done: .None, rest: .Some(it.clone()), turn: .None } }
+    let (goal, head, foot) = d.overflow_of(it.node, p.pages)
+    let tail: Option<Item> = .None
+    if foot != NIL && it.h > room + EPS {
+        let x = d.made_part(foot, it.node)
+        if x != NIL { tail = .Some(d.measured(mut p.faces, x, -1.0, 0)) }
+    }
+    let below: f64 = if tail is .Some(t) { t.h } else { 0.0 }
+    let base = if it.kids.len() > 0 { it.kids[0].y } else { 0.0 }
+    let put: Vec<Item> = []
+    let left: Vec<Item> = []
+    let used: f64 = 0.0
+    let turn: Option<Turn> = .None
+    let i: u64 = 0
+    let n = it.kids.len()
+    while i < n {
+        let j = i
+        let tall: f64 = 0.0
+        let inner = false
+        while j < n {
+            if it.kids[j].row != it.kids[i].row { break }
+            if !it.kids[j].gone { tall = std.num.max(tall, it.kids[j].h) }
+            if it.kids[j].turns { inner = true }
+            j += 1
+        }
+        let first = start && put.len() == 0
+        if !it.kids[i].turned { if d.turn_at(it.kids[i].node, true, p.pages) is .Some(t) {
+            if d.must_turn(p, t, first) {
+                turn = .Some(t)
+                for k in i..n { left.push(it.kids[k].clone()) }
+                left[0].turned = true
+                break
+            }
+        } }
+        let free = room - it.top - it.bottom - used - (if j < n { below } else { 0.0 })
+        if tall <= free + EPS && !inner {
+            for k in i..j {
+                let x = it.kids[k].clone()
+                x.y -= base
+                put.push(x)
+            }
+            used += tall
+        } else {
+            let whole = false
+            if j == i + 1 {
+                let c = d.take(mut p, it.kids[i], free, first)
+                if c.done is .Some(x) {
+                    let y = x.clone()
+                    y.y = used
+                    if !y.gone { used += y.h }
+                    put.push(y)
+                }
+                if c.rest is .Some(x) {
+                    left.push(x.clone())
+                    for k in j..n { left.push(it.kids[k].clone()) }
+                    turn = c.turn.clone()
+                    if c.done is .None && c.turn is .None { d.keep_ties(mut put, mut left, mut used) }
+                    break
+                }
+                if c.turn is .Some(_) {
+                    for k in j..n { left.push(it.kids[k].clone()) }
+                    turn = c.turn.clone()
+                    break
+                }
+                whole = true
+            }
+            if !whole {
+                if !first {
+                    for k in i..n { left.push(it.kids[k].clone()) }
+                    d.keep_ties(mut put, mut left, mut used)
+                    break
+                }
+                for k in i..j {
+                    let x = it.kids[k].clone()
+                    x.y -= base
+                    put.push(x)
+                }
+                used += tall
+            }
+        }
+        if d.turn_at(it.kids[j - 1].node, false, p.pages) is .Some(t) {
+            if d.must_turn(p, t, false) {
+                turn = .Some(t)
+                for k in j..n { left.push(it.kids[k].clone()) }
+                break
+            }
+        }
+        i = j
+    }
+    let ended = left.len() == 0
+    if ended { return Cut { done: .Some(it.with(move put, used, true)), rest: .None, turn: turn.clone() } }
+    let b = it.clone()
+    b.kids = left
+    // Rows keep their distances.
+    let sum: f64 = 0.0
+    let y0 = b.kids[0].y
+    if b.kids.len() > 1 && b.kids[0].from == 0.0 { for k in 0..b.kids.len() { if !b.kids[k].gone { sum = std.num.max(sum, b.kids[k].y - y0 + b.kids[k].h) } } } else {
+        let k: u64 = 0
+        while k < b.kids.len() {
+            let tall: f64 = 0.0
+            let row = b.kids[k].row
+            while k < b.kids.len() {
+                if b.kids[k].row != row { break }
+                b.kids[k].y = sum
+                if !b.kids[k].gone { tall = std.num.max(tall, b.kids[k].h) }
+                k += 1
+            }
+            sum += tall
+        }
+    }
+    d.close_up(mut b)
+    sum = 0.0
+    for k in b.kids { if !k.gone { sum = std.num.max(sum, k.y + k.h) } }
+    b.h = sum + it.top + it.bottom
+    if put.len() == 0 { return Cut { done: .None, rest: .Some(b), turn: turn.clone() } }
+    if tail is .Some(t) {
+        let x = t.clone()
+        x.y = used
+        used += x.h
+        put.push(x)
+    }
+    if head != NIL {
+        let x = d.made_part(head, it.node)
+        if x != NIL {
+            let k = d.measured(mut p.faces, x, -1.0, 0)
+            for q in 0..b.kids.len() { b.kids[q].y += k.h }
+            k.row = b.kids[0].row
+            if k.row > 0 { k.row -= 1 } else { for q in 0..b.kids.len() { b.kids[q].row += 1 } }
+            b.h += k.h
+            b.kids.insert(0, k) ?? {}
+        }
+    }
+    if turn is .None && goal != NIL { turn = .Some(Turn { kind: "pageArea", target: goal, anew: true }) }
+    Cut { done: .Some(it.with(move put, used, false)), rest: .Some(b), turn: turn.clone() }
+}
+
+/// Rows start at the top again.
+fn Dom.close_up(d: Dom, mut b: Item) {
+    let y = b.kids[0].y
+    for k in 0..b.kids.len() { b.kids[k].y -= y }
+}
+
+fn Item.with(it: Item, move kids: Vec<Item>, used: f64, last: bool) -> Item {
+    let a = it.clone()
+    a.kids = kids
+    let h = used + it.top + it.bottom
+    a.h = if last { std.num.max(h, if it.turns { h } else { it.h }) } else { h }
+    a.full = a.h
+    a
+}
+
+/// Takes back what must stay with the part that doesn't fit.
+fn Dom.keep_ties(d: Dom, mut put: Vec<Item>, mut left: Vec<Item>, mut used: f64) {
+    let k = put.len()
+    let next = left[0].node
+    while k > 0 {
+        if !d.tied(put[k - 1].node, next) { break }
+        next = put[k - 1].node
+        k -= 1
+    }
+    // All of it: then there is no way to keep them together.
+    if k == 0 || k == put.len() { return }
+    let back: Vec<Item> = []
+    for i in k..put.len() {
+        if !put[i].gone { used = std.num.min(used, put[i].y) }
+        back.push(put[i].clone())
+    }
+    let y: f64 = 0.0
+    if back.len() > 0 { y = back[back.len() - 1].y + back[back.len() - 1].h }
+    let from = left[0].y
+    for x in left {
+        let z = x.clone()
+        z.y = z.y - from + y
+        back.push(z)
+    }
+    left = back
+    put.truncate(k)
+}

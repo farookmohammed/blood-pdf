@@ -46,7 +46,7 @@ fn FormEvent.text(e: FormEvent) -> str {
     let u = utf16(e.old)
     let a = std.num.min(std.num.max(e.start, 0).to_u64(), u.len())
     let b = std.num.max(std.num.min(std.num.max(e.end, 0).to_u64(), u.len()), a)
-    "${from_utf16(u[..a])}${e.change}${from_utf16(u[b..])}"
+    "${utf8(u[..a])}${e.change}${utf8(u[b..])}"
 }
 
 /// A list of nodes: those below `of`, as they are now, or `items`.
@@ -57,6 +57,8 @@ pub struct XfaRun {
     pub dom: bloodpdf.xfa.Dom
     pub on: bool
     pub laid: bloodpdf.xfa.Layout
+    /// The fonts text is measured with.
+    pub faces: bloodpdf.xfa.Faces
     objs: Map<u32, u32>
     lists: Vec<NodeList>
     node_proto: u32
@@ -107,7 +109,7 @@ pub struct XfaRun {
 
 pub fn XfaRun.none() -> XfaRun {
     XfaRun {
-        dom: bloodpdf.xfa.Dom.none(), on: false, laid: bloodpdf.xfa.Layout.none(), objs: Map.new(), lists: [], node_proto: NONE, list_proto: NONE, methods: Map.new(), runner: .Undef, calc_obj: NONE
+        dom: bloodpdf.xfa.Dom.none(), on: false, laid: bloodpdf.xfa.Layout.none(), faces: bloodpdf.xfa.Faces.new(), objs: Map.new(), lists: [], node_proto: NONE, list_proto: NONE, methods: Map.new(), runner: .Undef, calc_obj: NONE
         scopes: Map.new(), this: NIL, calc: false, resolving: 0, missed: Set.new(), missed_at: (0, NIL), ev: .None, last: .None, answer: "", target: NIL, reads: .None, users: Map.new(), to_calculate: []
         calculated: Map.new(), to_validate: [], added: [], moved: [], calculates: true, validates: true, ignored: Set.new(), nulls: Set.new(), old_nulls: Set.new(), null_notes: []
         fresh: Set.new(), focus: NIL, page: 0, stage: 0, stale: false, depth: 0, locked: 0
@@ -133,7 +135,8 @@ fn Js.xfa_roots(j: Js, mut todo: Vec<Val>) {
     if !x.on { return }
     todo.push(x.runner)
     for o in [x.node_proto, x.list_proto, x.calc_obj] { if o != NONE { todo.push(.Obj(o)) } }
-    for m in [x.objs, x.scopes] { for k in m.keys_view() { if m.get_view(k) is .Some(o) { todo.push(.Obj(o.to_owned())) } } }
+    for k in x.objs.keys_view() { if x.objs.get_view(k) is .Some(o) { todo.push(.Obj(o.to_owned())) } }
+    for k in x.scopes.keys_view() { if x.scopes.get_view(k) is .Some(o) { todo.push(.Obj(o.to_owned())) } }
     for k in x.methods.keys_view() { if x.methods.get_view(k) is .Some(o) { todo.push(.Obj(o.to_owned())) } }
 }
 
@@ -336,7 +339,9 @@ fn Js.xfa_read(mut j: Js, n: u32) {
     let on: Vec<u32> = []
     let o = j.host.x.dom.owner(n)
     if o != NIL { on.push(o) } else { on = j.host.x.dom.nodes[n.to_u64()].shown.clone() }
-    if j.host.x.reads is .Some(r) { for x in on { if !r.contains(x) { r.push(x) } } }
+    let all: Vec<u32> = std.mem.replace(mut j.host.x.reads, .None) ?? []
+    for x in on { if !all.contains(x) { all.push(x) } }
+    j.host.x.reads = .Some(all)
 }
 
 /// The value of a node's own content, as text, number or nothing.
@@ -722,7 +727,8 @@ fn Js.xfa_script(mut j: Js, n: u32, code: str, calc: bool) -> Val fails { Stop }
     let s = j.str(text)
     let old = std.mem.replace(mut j.host.x.this, n)
     let old_calc = std.mem.replace(mut j.host.x.calc, calc)
-    let r = try j.call(j.host.x.runner, this, [s])
+    let run = j.host.x.runner
+    let r = try j.call(run, this, [s])
     j.host.x.this = old
     j.host.x.calc = old_calc
     r?

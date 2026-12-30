@@ -1,0 +1,1143 @@
+/// The functions and operators that FormCalc scripts use once they are JavaScript.
+namespace bloodpdf.js
+
+const BAD_CALC: str = "Argument mismatch in property or function argument."
+
+/// The named characters of HTML.
+const ENTITIES: str = "34 quot 38 amp 60 lt 62 gt 160 nbsp 161 iexcl 162 cent 163 pound 164 curren 165 yen 166 brvbar 167 sect 168 uml 169 copy 170 ordf 171 laquo 172 not 173 shy 174 reg 175 macr 176 deg 177 plusmn 178 sup2 179 sup3 180 acute 181 micro 182 para 183 middot 184 cedil 185 sup1 186 ordm 187 raquo 188 frac14 189 frac12 190 frac34 191 iquest 192 Agrave 193 Aacute 194 Acirc 195 Atilde 196 Auml 197 Aring 198 AElig 199 Ccedil 200 Egrave 201 Eacute 202 Ecirc 203 Euml 204 Igrave 205 Iacute 206 Icirc 207 Iuml 208 ETH 209 Ntilde 210 Ograve 211 Oacute 212 Ocirc 213 Otilde 214 Ouml 215 times 216 Oslash 217 Ugrave 218 Uacute 219 Ucirc 220 Uuml 221 Yacute 222 THORN 223 szlig 224 agrave 225 aacute 226 acirc 227 atilde 228 auml 229 aring 230 aelig 231 ccedil 232 egrave 233 eacute 234 ecirc 235 euml 236 igrave 237 iacute 238 icirc 239 iuml 240 eth 241 ntilde 242 ograve 243 oacute 244 ocirc 245 otilde 246 ouml 247 divide 248 oslash 249 ugrave 250 uacute 251 ucirc 252 uuml 253 yacute 254 thorn 255 yuml 338 OElig 339 oelig 352 Scaron 353 scaron 376 Yuml 402 fnof 710 circ 732 tilde 913 Alpha 914 Beta 915 Gamma 916 Delta 917 Epsilon 918 Zeta 919 Eta 920 Theta 921 Iota 922 Kappa 923 Lambda 924 Mu 925 Nu 926 Xi 927 Omicron 928 Pi 929 Rho 931 Sigma 932 Tau 933 Upsilon 934 Phi 935 Chi 936 Psi 937 Omega 945 alpha 946 beta 947 gamma 948 delta 949 epsilon 950 zeta 951 eta 952 theta 953 iota 954 kappa 955 lambda 956 mu 957 nu 958 xi 959 omicron 960 pi 961 rho 962 sigmaf 963 sigma 964 tau 965 upsilon 966 phi 967 chi 968 psi 969 omega 977 thetasym 978 upsih 982 piv 8194 ensp 8195 emsp 8201 thinsp 8204 zwnj 8205 zwj 8206 lrm 8207 rlm 8211 ndash 8212 mdash 8216 lsquo 8217 rsquo 8218 sbquo 8220 ldquo 8221 rdquo 8222 bdquo 8224 dagger 8225 Dagger 8226 bull 8230 hellip 8240 permil 8242 prime 8243 Prime 8249 lsaquo 8250 rsaquo 8254 oline 8260 frasl 8364 euro 8465 image 8472 weierp 8476 real 8482 trade 8501 alefsym 8592 larr 8593 uarr 8594 rarr 8595 darr 8596 harr 8629 crarr 8656 lArr 8657 uArr 8658 rArr 8659 dArr 8660 hArr 8704 forall 8706 part 8707 exist 8709 empty 8711 nabla 8712 isin 8713 notin 8715 ni 8719 prod 8721 sum 8722 minus 8727 lowast 8730 radic 8733 prop 8734 infin 8736 ang 8743 and 8744 or 8745 cap 8746 cup 8747 int 8756 there4 8764 sim 8773 cong 8776 asymp 8800 ne 8801 equiv 8804 le 8805 ge 8834 sub 8835 sup 8836 nsub 8838 sube 8839 supe 8853 oplus 8855 otimes 8869 perp 8901 sdot 8968 lceil 8969 rceil 8970 lfloor 8971 rfloor 9001 lang 9002 rang 9674 loz 9824 spades 9827 clubs 9829 hearts 9830 diams"
+
+/// The object that translated scripts call `pfm_rt`.
+fn Js.calc_object(mut j: Js) -> Val {
+    if j.host.x.calc_obj != NONE { return .Obj(cp(j.host.x.calc_obj)) }
+    let o = j.plain()
+    j.host.x.calc_obj = o
+    let more: Vec<str> = ["is_ary", "get_val", "get_jsobj", "is_obj", "var_filter", "concat_obj", "asgn_val_op", "log_or_op", "log_and_op", "log_not_op", "eq_op", "neq_op", "lt_op", "le_op", "gt_op", "ge_op", "plus_op", "minus_op", "mul_op", "div_op", "pos_op", "neg_op", "dot_acc", "dotdot_acc"]
+    for n in bloodpdf.xfa.CALC_FUNCTIONS { more.push(n.clone()) }
+    for n in more {
+        let s = j.str(n)
+        let f = j.native_fn(.CalcCall, [s])
+        j.put(o, n, f)
+    }
+    .Obj(o)
+}
+
+fn Js.calc_fail(mut j: Js, s: str) -> Stop { j.error(P_Error, s) }
+
+fn Js.calc_count(mut j: Js, a: Args, least: u64, most: u64, name: str) fails { Stop } {
+    if a.n < least || a.n > most { fail j.calc_fail("Incorrect number of parameters calling method '$name'.") }
+}
+
+/// What an object stands for in a calculation.
+fn Js.calc_default(mut j: Js, v: Val) -> Val fails { Stop } {
+    let n = j.xfa_node(v)
+    if n == NIL { return .Undef }
+    if !j.host.x.dom.script_attr(n, "{default}") { return .Undef }
+    j.xfa_get(n, "{default}")?
+}
+
+fn Js.calc_member(mut j: Js, v: Val, name: Val) -> Val fails { Stop } {
+    if name is .Null { return j.calc_default(v)? }
+    let s = j.to_text(name)?
+    let k = j.intern(s).to_u64()
+    j.get(v, k)?
+}
+
+fn Js.calc_ref(mut j: Js, v: Val) -> Option<Vec<Val>> fails { Stop } {
+    if !(v is .Obj(_)) { return .None }
+    if !j.is_array(v)? { return .None }
+    .Some(j.collect_list(v)?)
+}
+
+/// The value behind an argument: a reference's first object, an object's default, or itself.
+fn Js.calc_plain(mut j: Js, v: Val) -> Val fails { Stop } {
+    if j.calc_ref(v)? is .Some(l) {
+        if l.len() < 3 { return .Undef }
+        return j.calc_member(l[2], l[1])?
+    }
+    if v is .Obj(_) { return j.calc_default(v)? }
+    v
+}
+
+fn Js.calc_arg(mut j: Js, a: Args, i: u64) -> Val fails { Stop } { j.calc_plain(j.arg(a, i))? }
+
+/// All the values behind arguments, from `from` on. With `strict` a reference to nothing is an error.
+fn Js.calc_spread(mut j: Js, a: Args, from: u64, strict: bool) -> Vec<Val> fails { Stop } {
+    let out: Vec<Val> = []
+    for i in from..a.n {
+        let v = j.arg(a, i)
+        if j.calc_ref(v)? is .Some(l) {
+            if l.len() < 3 {
+                if strict { fail j.calc_fail(BAD_CALC) }
+                continue
+            }
+            for k in 2..l.len() { out.push(j.calc_member(l[k], l[1])?) }
+        } else { out.push(j.calc_plain(v)?) }
+    }
+    out
+}
+
+fn is_nil(v: Val) -> bool { v is .Null | .Undef | .Hole }
+
+fn Js.calc_num(mut j: Js, v: Val) -> f64 fails { Stop } {
+    match v {
+        .Num(x) => x
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Str(_) => to_num_text(j.to_text(v)?)
+        .Undef | .Null | .Hole => 0.0
+        .Obj(_) => {
+            let p = j.calc_plain(v)?
+            if p is .Obj(_) { 0.0 } else { j.calc_num(p)? }
+        }
+        _ => 0.0
+    }
+}
+
+fn Js.calc_f32(mut j: Js, v: Val) -> f64 fails { Stop } { f32_of(j.calc_num(v)?) }
+
+fn whole_of(x: f64) -> i64 { if x != x { 0 } else { std.num.clamp(x, -2147483648.0, 2147483647.0).trunc().to_i64() } }
+
+fn Js.calc_int(mut j: Js, v: Val) -> i64 fails { Stop } { whole_of(j.calc_f32(v)?) }
+
+fn Js.calc_text(mut j: Js, v: Val) -> str fails { Stop } {
+    match v {
+        .Undef | .Null | .Hole => ""
+        .Bool(b) => if b { "1" } else { "0" }
+        .Obj(_) => {
+            let p = j.calc_plain(v)?
+            if p is .Obj(_) { "" } else { j.calc_text(p)? }
+        }
+        _ => j.to_text(v)?
+    }
+}
+
+fn yes(b: bool) -> Val { .Num(if b { 1.0 } else { 0.0 }) }
+
+/// How many times to pay; none for a number that makes no sense.
+fn Js.calc_periods(mut j: Js, v: Val) -> u64 fails { Stop } {
+    let n = j.calc_f32(v)?
+    if n < 1.0 || n > 2147483647.0 || n != n { return 0 }
+    j.calc_steps(n.trunc().to_u64())?
+    n.trunc().to_u64()
+}
+
+/// Counts long arithmetic as steps, so that a limit on a script holds here too.
+fn Js.calc_steps(mut j: Js, n: u64) fails { Stop } { if n > 5_000_000 { fail j.calc_fail(BAD_CALC) } }
+
+fn grown(rate: f64, n: u64) -> f64 {
+    let x: f64 = 1.0
+    for _ in 0..n { x *= 1.0 + rate }
+    x
+}
+
+// js internal/7
+fn calc_call(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let name = j.to_text(j.kept(0))?
+    if name.ends_with("_op") { return j.calc_operator(name, a)? }
+    match name {
+        "is_ary" => .Bool(j.is_array(j.arg(a, 0))?)
+        "is_obj" => .Bool(j.arg(a, 0) is .Obj(_))
+        "get_val" => j.calc_arg(a, 0)?
+        "get_jsobj" => {
+            let v = j.arg(a, 0)
+            if j.calc_ref(v)? is .Some(l) { if l.len() < 3 { .Undef } else { l[2] } } else { v }
+        }
+        "var_filter" => {
+            let v = j.arg(a, 0)
+            if j.calc_ref(v)? is .Some(l) {
+                if l.len() == 0 { return v }
+                let flag = j.calc_num(l[0])?
+                if flag == 4.0 { return .Undef }
+                if flag == 3.0 && l.len() > 2 { return l[2] }
+            }
+            j.calc_plain(v)?
+        }
+        "concat_obj" => {
+            let out: Vec<Val> = []
+            for i in 0..a.n {
+                let v = j.arg(a, i)
+                if j.calc_ref(v)? is .Some(l) { if l.len() > 2 { for k in 2..l.len() { out.push(if l[1] is .Null { l[k] } else { j.calc_member(l[k], l[1])? }) } } } else { out.push(v) }
+            }
+            j.array(out)
+        }
+        "dot_acc" => j.calc_access(a, false)?
+        "dotdot_acc" => j.calc_access(a, true)?
+        "Abs" | "Ceil" | "Floor" | "Mod" | "Round" | "Avg" | "Count" | "Max" | "Min" | "Sum" => j.calc_arithmetic(name, a)?
+        "Apr" | "Cterm" | "FV" | "Ipmt" | "NPV" | "Pmt" | "PPmt" | "PV" | "Rate" | "Term" => j.calc_money(name, a)?
+        "Choose" | "Exists" | "HasValue" | "Oneof" | "Within" | "If" | "Ref" | "UnitType" | "UnitValue" | "Eval" => j.calc_logic(name, t, a)?
+        "Date" | "Time" | "Date2Num" | "DateFmt" | "IsoDate2Num" | "IsoTime2Num" | "LocalDateFmt" | "LocalTimeFmt" | "Num2Date" | "Num2GMTime" | "Num2Time" | "Time2Num" | "TimeFmt" => j.calc_time(name, a)?
+        // Scripts don't reach the network.
+        "Get" | "Post" | "Put" => fail j.calc_fail("Server does not permit operation.")
+        _ => j.calc_words(name, a)?
+    }
+}
+
+fn Js.calc_operator(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    let one = name is "log_not_op" | "pos_op" | "neg_op"
+    if a.n != (if one { 1 } else { 2 }) { fail j.calc_fail("Compiler error.") }
+    if name == "asgn_val_op" { return j.calc_assign(a)? }
+    let x = j.calc_arg(a, 0)?
+    if one {
+        if is_nil(x) { return .Null }
+        let v = j.calc_num(x)?
+        return match name { "log_not_op" => yes(v == 0.0), "neg_op" => .Num(0.0 - v), _ => .Num(v) }
+    }
+    let y = j.calc_arg(a, 1)?
+    let both = is_nil(x) && is_nil(y)
+    let none = is_nil(x) || is_nil(y)
+    let words = x is .Str(_) && y is .Str(_)
+    match name {
+        "log_or_op" => if both { .Null } else { yes(j.calc_f32(x)? != 0.0 || j.calc_f32(y)? != 0.0) }
+        "log_and_op" => if both { .Null } else { yes(j.calc_f32(x)? != 0.0 && j.calc_f32(y)? != 0.0) }
+        "eq_op" | "neq_op" => {
+            let same = if none { both } else if words { j.to_text(x)? == j.to_text(y)? } else {
+                let p = j.calc_num(x)?
+                p == j.calc_num(y)?
+            }
+            yes(same == (name == "eq_op"))
+        }
+        "lt_op" | "le_op" | "gt_op" | "ge_op" => {
+            if none { return yes(both && name is "le_op" | "ge_op") }
+            if words {
+                let p = j.to_text(x)?
+                let c = bytes_order(p, j.to_text(y)?)
+                return .Bool(match name { "lt_op" => c < 0, "le_op" => c <= 0, "gt_op" => c > 0, _ => c >= 0 })
+            }
+            let p = j.calc_num(x)?
+            let q = j.calc_num(y)?
+            yes(match name { "lt_op" => p < q, "le_op" => p <= q, "gt_op" => p > q, _ => p >= q })
+        }
+        _ => {
+            if both { return .Null }
+            let p = j.calc_num(x)?
+            let q = j.calc_num(y)?
+            match name {
+                "plus_op" => .Num(p + q)
+                "minus_op" => .Num(p - q)
+                "mul_op" => .Num(p * q)
+                _ => {
+                    if q == 0.0 { fail j.calc_fail("Divide by zero.") }
+                    .Num(p / q)
+                }
+            }
+        }
+    }
+}
+
+fn bytes_order(a: [u8], b: [u8]) -> i64 {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+fn Js.calc_set(mut j: Js, o: Val, v: Val) fails { Stop } {
+    let n = j.xfa_node(o)
+    let ok = false
+    if n != NIL { ok = j.host.x.dom.script_attr(n, "{default}") }
+    if !ok { fail j.calc_fail("asgn_val_op doesn't have a default property.") }
+    j.xfa_put(n, "{default}", v)?
+}
+
+fn Js.calc_assign(mut j: Js, a: Args) -> Val fails { Stop } {
+    let to = j.arg(a, 0)
+    let v = j.calc_arg(a, 1)?
+    if j.calc_ref(to)? is .Some(l) {
+        if l.len() > 2 { for i in 2..l.len() {
+            if !(l[i] is .Obj(_)) { fail j.calc_fail("asgn_val_op doesn't have a default property.") }
+            if l[1] is .Null { j.calc_set(l[i], v)? } else {
+                let s = j.to_text(l[1])?
+                let k = j.intern(s).to_u64()
+                j.set(l[i], k, v, false)?
+            }
+        } }
+    } else if to is .Obj(_) { j.calc_set(to, v)? }
+    v
+}
+
+/// `a.b[1]` and `a..b`: a reference to what is found, `[1, property or null, object ...]`.
+fn Js.calc_access(mut j: Js, a: Args, deep: bool) -> Val fails { Stop } {
+    if a.n < 4 || a.n > 5 { fail j.calc_fail("Compiler error.") }
+    let name = j.to_text(j.arg(a, 2))?
+    let kind = j.calc_int(j.arg(a, 3))?
+    let som = name.clone()
+    if a.n < 5 { if kind != 0 { som.push("[*]") } } else {
+        let i = j.calc_int(j.arg(a, 4))?
+        if kind != 0 { som.push(if kind == 1 || i == 0 { "[$i]" } else if kind == 2 { if i < 0 { "[-${-i}]" } else { "[+$i]" } } else if i < 0 { "[${-i}]" } else { "[-$i]" }) }
+    }
+    let from = j.arg(a, 0)
+    let objs: Vec<Val> = []
+    let listed = false
+    if j.calc_ref(from)? is .Some(l) {
+        listed = true
+        if l.len() > 2 { for i in 2..l.len() { objs.push(if l[1] is .Null { l[i] } else { j.calc_member(l[i], l[1])? }) } }
+    } else if from is .Obj(_) { objs.push(from) } else if is_nil(from) && !deep && j.to_text(j.arg(a, 1))? == "" { objs.push(.Null) } else {
+        // A name that JavaScript knows may still be meant as part of the form.
+        let said = j.to_text(j.arg(a, 1))?
+        if said != "" {
+            let h = j.xfa_resolve(cp(j.host.x.this), said, bloodpdf.xfa.EVERYWHERE)?
+            if h.attr == "" { for n in h.nodes { objs.push(j.xfa_obj(n)?) } }
+        }
+    }
+    let found: Vec<Val> = []
+    let prop: Val = .Null
+    for o in objs {
+        let n = cp(j.host.x.this)
+        let text = som.clone()
+        let reach = bloodpdf.xfa.Reach { kids: true, props: true, attrs: true, up: false, beside: false }
+        if o is .Null { reach = bloodpdf.xfa.EVERYWHERE } else {
+            n = j.xfa_node(o)
+            if n == NIL {
+                if o is .Obj(_) && !deep {
+                    // A list or an object of the script.
+                    let .Obj(oi) = o else { continue }
+                    let k = j.intern(name).to_u64()
+                    if name != "" && j.has(oi, k)? {
+                        found.push(o)
+                        prop = j.str(name)
+                    } else if j.xfa_listed(o) is .Some(l) { if name == "" && a.n == 5 {
+                        let i = j.calc_int(j.arg(a, 4))?
+                        if i >= 0 && i.to_u64() < l.len() { found.push(j.xfa_obj(l[i.to_u64()])?) }
+                    } }
+                }
+                continue
+            }
+            if name == "" {
+                let own = j.host.x.dom.name(n)
+                text = "${if own == "" { "#${j.host.x.dom.tag(n)}" } else { own }}$som"
+                reach = bloodpdf.xfa.Reach { kids: false, props: false, attrs: false, up: false, beside: true }
+            } else if som == "*" { reach = bloodpdf.xfa.Reach { kids: true, props: false, attrs: false, up: false, beside: false } }
+        }
+        if deep {
+            for m in j.calc_below(n, name, som)? { found.push(j.xfa_obj(m)?) }
+            continue
+        }
+        let h = j.xfa_resolve(n, text, reach)?
+        if h.attr == "" {
+            for m in h.nodes { found.push(j.xfa_obj(m)?) }
+            continue
+        }
+        for m in h.nodes {
+            let v = j.xfa_get(m, h.attr)?
+            if v is .Obj(_) { found.push(v) } else {
+                prop = j.str(h.attr)
+                found.push(j.xfa_obj(m)?)
+            }
+        }
+    }
+    if found.len() == 0 {
+        // A method is asked for by the next step.
+        if objs.len() > 0 && !(objs[0] is .Null) && name != "" && !deep {
+            let k = j.intern(name).to_u64()
+            let .Obj(oi) = objs[0] else { return .Undef }
+            if j.has(oi, k)? { return j.array([.Num(1.0), j.str(name), objs[0]]) }
+        }
+        let said = j.to_text(j.arg(a, 1))?
+        fail j.calc_fail("An attempt was made to reference property '${if said == "" { name.clone() } else { said }}' of a non-object in SOM expression $name.")
+    }
+    let _ = listed
+    let out: Vec<Val> = [.Num(1.0), prop]
+    out.append_copy(found)
+    j.array(out)
+}
+
+fn Js.xfa_listed(j: Js, v: Val) -> Option<Vec<u32>> {
+    let .Obj(o) = v else { return .None }
+    if j.objs[o.to_u64()].kind is .Host { what, id } { if what == XFA_LIST { return .Some(j.host.x.listed(id)) } }
+    .None
+}
+
+/// The first parts of a name at any depth, all that share one parent.
+fn Js.calc_below(mut j: Js, n: u32, name: str, som: str) -> Vec<u32> fails { Stop } {
+    let by = name.starts_with("#")
+    let plain: str = if by { name[1..].clone() } else { name.clone() }
+    for m in j.host.x.dom.all(n) {
+        if m == n { continue }
+        let hit = if by { j.host.x.dom.is(m, plain) } else { j.host.x.dom.name(m) == plain }
+        if !hit { continue }
+        let h = j.xfa_resolve(j.host.x.dom.up(m), som, bloodpdf.xfa.Reach { kids: true, props: true, attrs: false, up: false, beside: false })?
+        if h.attr == "" && h.nodes.len() > 0 { return h.nodes.clone() }
+    }
+    []
+}
+
+fn Js.calc_arithmetic(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    match name {
+        "Abs" | "Ceil" | "Floor" => {
+            j.calc_count(a, 1, 1, name)?
+            let v = j.calc_arg(a, 0)?
+            if is_nil(v) { return .Null }
+            if name == "Abs" { return .Num(j.calc_num(v)?.abs()) }
+            let x = j.calc_f32(v)?
+            .Num(if name == "Ceil" { std.f64.ceil(x) } else { std.f64.floor(x) })
+        }
+        "Mod" => {
+            j.calc_count(a, 2, 2, name)?
+            let p = j.calc_arg(a, 0)?
+            let q = j.calc_arg(a, 1)?
+            if is_nil(p) || is_nil(q) { return .Null }
+            let x = j.calc_f32(p)?
+            let y = j.calc_f32(q)?
+            if y == 0.0 { fail j.calc_fail("Divide by zero.") }
+            if y.abs() > 3.5e38 || y != y { return .Num(0.0 / 0.0) }
+            .Num(x - y * (x / y).trunc())
+        }
+        "Round" => {
+            j.calc_count(a, 1, 2, name)?
+            let v = j.calc_arg(a, 0)?
+            if is_nil(v) { return .Null }
+            let x = j.calc_f32(v)?
+            let places: i64 = 0
+            if a.n > 1 {
+                let p = j.calc_arg(a, 1)?
+                if is_nil(p) { return .Null }
+                places = std.num.clamp(j.calc_int(p)?, 0, 12)
+            }
+            // The number was rounded to seven digits or so already; round what that stands for.
+            let u: f64 = 1.0
+            for _ in 0..places { u *= 10.0 }
+            .Num((x * u).round() / u)
+        }
+        _ => {
+            if a.n == 0 { fail j.calc_fail("Incorrect number of parameters calling method '$name'.") }
+            let count: f64 = 0.0
+            let sum: f64 = 0.0
+            let best: f64 = 0.0
+            for v in j.calc_spread(a, 0, name is "Max" | "Min" | "Count" | "Sum")? {
+                if is_nil(v) { continue }
+                let x = j.calc_num(v)?
+                if count == 0.0 || (name == "Max" && x > best) || (name == "Min" && x < best) { best = x }
+                sum += x
+                count += 1.0
+            }
+            if name == "Count" { return .Num(count) }
+            if count == 0.0 { return .Null }
+            .Num(match name { "Sum" => sum, "Avg" => sum / count, _ => best })
+        }
+    }
+}
+
+fn Js.calc_money(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    let need: u64 = if name is "Ipmt" | "PPmt" { 5 } else { 3 }
+    let told: str = match name { "Cterm" => "CTerm", "Ipmt" => "IPmt", _ => name.clone() }
+    if name == "NPV" { j.calc_count(a, 2, 1000000, told)? } else { j.calc_count(a, need, need, told)? }
+    let v: Vec<Val> = []
+    for i in 0..a.n {
+        let x = j.calc_arg(a, i)?
+        if is_nil(x) { return .Null }
+        v.push(x)
+    }
+    let p = j.calc_num(v[0])?
+    let q = j.calc_num(v[1])?
+    match name {
+        "Apr" => {
+            let n = j.calc_periods(v[2])?
+            if p <= 0.0 || q <= 0.0 || n == 0 { fail j.calc_fail(BAD_CALC) }
+            let k = n.to_f64()
+            let r = 2.0 * (k * q - p) / (k * p)
+            let g = grown(r, n)
+            let off = r * g / (g - 1.0) - q / p
+            let tries: u64 = 0
+            while off.abs() > 0.00000001 && tries < 200 {
+                let slope = ((g + r * k * (g / (1.0 + r))) * (g - 1.0) - r * g * k * (g / (1.0 + r))) / ((g - 1.0) * (g - 1.0))
+                if slope == 0.0 || slope != slope { return .Null }
+                r -= off / slope
+                g = grown(r, n)
+                off = r * g / (g - 1.0) - q / p
+                tries += 1
+            }
+            .Num(r * 12.0)
+        }
+        "Cterm" => {
+            let r = f32_of(p)
+            let f = f32_of(q)
+            let i = j.calc_f32(v[2])?
+            if r <= 0.0 || f <= 0.0 || i <= 0.0 { fail j.calc_fail(BAD_CALC) }
+            .Num(std.f64.ln(f32_of(f / i)) / std.f64.ln(f32_of(1.0 + r)))
+        }
+        "FV" => {
+            let n = j.calc_periods(v[2])?
+            if p <= 0.0 || q < 0.0 || n == 0 { fail j.calc_fail(BAD_CALC) }
+            .Num(if q == 0.0 { p * n.to_f64() } else { p * (grown(q, n) - 1.0) / q })
+        }
+        "NPV" => {
+            if p <= 0.0 { fail j.calc_fail(BAD_CALC) }
+            let sum: f64 = 0.0
+            for i in 1..v.len() { sum = (sum + j.calc_num(v[v.len() - i])?) / (1.0 + p) }
+            .Num(sum)
+        }
+        "Pmt" => {
+            let n = j.calc_periods(v[2])?
+            if p <= 0.0 || q <= 0.0 || n == 0 { fail j.calc_fail(BAD_CALC) }
+            let g = std.f64.pow(1.0 + q, n.to_f64())
+            .Num(p * q * g / (g - 1.0))
+        }
+        "PV" => {
+            let n = j.calc_periods(v[2])?
+            if p <= 0.0 || q < 0.0 || n == 0 { fail j.calc_fail(BAD_CALC) }
+            .Num(if q == 0.0 { p * n.to_f64() } else { p * ((1.0 - 1.0 / std.f64.pow(1.0 + q, n.to_f64())) / q) })
+        }
+        "Rate" => {
+            let n = j.calc_periods(v[2])?
+            if p <= 0.0 || q <= 0.0 || n == 0 { fail j.calc_fail(BAD_CALC) }
+            .Num(f32_of(std.f64.pow(p / q, 1.0 / n.to_f64()) - 1.0))
+        }
+        "Term" => {
+            let f = j.calc_num(v[2])?
+            if p <= 0.0 || q <= 0.0 || f <= 0.0 { fail j.calc_fail(BAD_CALC) }
+            .Num(std.f64.ln(f / p * q + 1.0) / std.f64.ln(1.0 + q))
+        }
+        _ => {
+            // How much of some payments goes to the interest, or to the loan itself.
+            let pay = j.calc_f32(v[2])?
+            let first = j.calc_f32(v[3])?
+            let months = j.calc_f32(v[4])?
+            let left = f32_of(p)
+            let r = f32_of(f32_of(q) / 12.0)
+            if left <= 0.0 || r <= 0.0 || pay <= 0.0 || first < 0.0 || months < 0.0 { fail j.calc_fail(BAD_CALC) }
+            if pay < left * r {
+                if name == "Ipmt" { return .Num(0.0) }
+                fail j.calc_fail(BAD_CALC)
+            }
+            let all = (std.f64.log10(pay / left) - std.f64.log10(pay / left - r)) / std.f64.log10(1.0 + r)
+            let end = whole_of(first + months - 1.0)
+            if all == all && all < 2147483647.0 { end = std.num.min(end, whole_of(all)) }
+            if end > 5_000_000 { fail j.calc_fail(BAD_CALC) }
+            let sum: f64 = 0.0
+            for i in 0..std.num.max(end, 0) {
+                let cost = left * r
+                if i.to_f64() >= first - 1.0 { sum += if name == "Ipmt" { cost } else { pay - cost } }
+                left -= pay - cost
+            }
+            .Num(sum)
+        }
+    }
+}
+
+fn Js.calc_same(mut j: Js, a: Val, b: Val) -> bool fails { Stop } {
+    match a {
+        .Str(_) => {
+            let s = j.calc_text(a)?
+            s == j.calc_text(b)?
+        }
+        .Num(_) => {
+            if is_nil(b) { return false }
+            let x = j.calc_f32(a)?
+            x == j.calc_f32(b)?
+        }
+        .Bool(x) => x == j.truthy(b)
+        .Null => b is .Null
+        _ => false
+    }
+}
+
+fn Js.calc_logic(mut j: Js, name: str, t: Val, a: Args) -> Val fails { Stop } {
+    match name {
+        "Choose" => {
+            if a.n < 2 { fail j.calc_fail("Incorrect number of parameters calling method 'Choose'.") }
+            let v = j.calc_arg(a, 0)?
+            if is_nil(v) { return .Null }
+            let i = j.calc_int(v)?
+            let l = j.calc_spread(a, 1, false)?
+            let s: str = if i >= 1 && i.to_u64() <= l.len() { j.calc_text(l[i.to_u64() - 1])? } else { "" }
+            j.str(s)
+        }
+        "Exists" => {
+            j.calc_count(a, 1, 1, name)?
+            yes(j.arg(a, 0) is .Obj(_))
+        }
+        "HasValue" => {
+            j.calc_count(a, 1, 1, name)?
+            let v = j.calc_arg(a, 0)?
+            match v {
+                .Str(_) => yes(j.to_text(v)?.trim() != "")
+                .Num(_) | .Bool(_) => yes(true)
+                _ => yes(false)
+            }
+        }
+        "Oneof" => {
+            if a.n < 2 { fail j.calc_fail("Incorrect number of parameters calling method 'Oneof'.") }
+            let v = j.calc_arg(a, 0)?
+            for x in j.calc_spread(a, 1, false)? { if j.calc_same(v, x)? { return yes(true) } }
+            yes(false)
+        }
+        "Within" => {
+            j.calc_count(a, 3, 3, name)?
+            let v = j.calc_arg(a, 0)?
+            if v is .Null { return .Undef }
+            let p = j.calc_arg(a, 1)?
+            let q = j.calc_arg(a, 2)?
+            if v is .Num(_) {
+                let x = j.calc_f32(v)?
+                let low = j.calc_f32(p)?
+                return yes(x >= low && x <= j.calc_f32(q)?)
+            }
+            let s = j.calc_text(v)?
+            let low = j.calc_text(p)?
+            yes(bytes_order(s, low) >= 0 && bytes_order(s, j.calc_text(q)?) <= 0)
+        }
+        "If" => {
+            j.calc_count(a, 3, 3, name)?
+            let v = j.calc_arg(a, 0)?
+            j.calc_arg(a, if j.truthy(v) { 1 } else { 2 })?
+        }
+        "Ref" => {
+            j.calc_count(a, 1, 1, name)?
+            let v = j.arg(a, 0)
+            if v is .Bool(_) | .Str(_) | .Num(_) { return v }
+            if v is .Null { return j.array([.Num(4.0), .Null, .Null]) }
+            let o = v
+            if j.calc_ref(v)? is .Some(l) {
+                if l.len() < 3 { fail j.calc_fail(BAD_CALC) }
+                if !(l[1] is .Null) || l[2] is .Null { fail j.calc_fail(BAD_CALC) }
+                o = l[2]
+            } else if !(v is .Obj(_)) { fail j.calc_fail(BAD_CALC) }
+            j.array([.Num(3.0), .Null, o])
+        }
+        "Eval" => {
+            j.calc_count(a, 1, 1, name)?
+            let s = j.calc_text(j.calc_arg(a, 0)?)?
+            if s == "" { return .Null }
+            let n = j.xfa_node(t)
+            if n == NIL { n = cp(j.host.x.this) }
+            j.xfa_script(n, s, true)?
+        }
+        _ => {
+            j.calc_count(a, 1, if name == "UnitType" { 1 } else { 2 }, name)?
+            let v = j.calc_arg(a, 0)?
+            if v is .Null { return .Null }
+            let s = j.calc_text(v)?
+            if name == "UnitType" {
+                if s == "" { return j.str("") }
+                return j.str(unit_in(s))
+            }
+            let (x, at) = bloodpdf.xfa.number_at(s, 0)
+            let unit = unit_word(s[at..])
+            let to = unit.clone()
+            if a.n > 1 {
+                let u = j.calc_text(j.calc_arg(a, 1)?)?
+                to = unit_word(u[bloodpdf.xfa.number_at(u, 0).1..])
+            }
+            // Inches per unit.
+            if inches_in(unit) == 0.0 { return .Num(0.0) }
+            let d = inches_in(to)
+            .Num(if unit == to { x } else { x * inches_in(unit) / (if d == 0.0 { 1.0 } else { d }) })
+        }
+    }
+}
+
+fn inches_in(w: str) -> f64 {
+    match w { "mm" | "millimeters" => 1.0 / 25.4, "cm" | "centimeters" => 1.0 / 2.54, "pt" | "points" => 1.0 / 72.0, "mp" | "millipoints" => 1.0 / 72000.0, "in" | "inches" => 1.0, _ => 0.0 }
+}
+
+fn unit_word(s: str) -> str {
+    let w = std.text.lower(s.trim_start())
+    for p in w.split(" ") { return p.clone() }
+    ""
+}
+
+/// The unit that a measure is in, by its first letters.
+fn unit_in(s: str) -> str {
+    let low = std.text.lower(s.trim_start())
+    let b: [u8] = low
+    let i: u64 = 0
+    let blank = false
+    // 0 at the start, 1 after digits, 2 after something else.
+    let state: u8 = 0
+    while i < b.len() {
+        let c = b[i]
+        let digit = (c >= 48 && c <= 57) || c == 45 || c == 46
+        if c == 32 || (c >= 9 && c <= 13) {
+            if state != 1 { return "in" }
+            blank = true
+        } else if digit {
+            if blank { return "in" }
+            state = 1
+        } else if (c == 99 || c == 112 || c == 109) && i + 1 < b.len() {
+            let n = b[i + 1]
+            let next = (n >= 48 && n <= 57) || n == 45 || n == 46
+            if state < 2 && !next {
+                if c == 99 { return "cm" }
+                if c == 112 { return "pt" }
+                return if n == 112 || low[i..].starts_with("millip") { "mp" } else { "mm" }
+            }
+            state = 2
+        } else { state = 2 }
+        i += 1
+    }
+    "in"
+}
+
+fn Js.calc_language(mut j: Js, a: Args, i: u64) -> bloodpdf.xfa.Language fails { Stop } {
+    let s: str = if a.n > i { j.calc_text(j.calc_arg(a, i)?)? } else { "" }
+    if s != "" { return j.host.x.dom.language(s) }
+    let n = cp(j.host.x.this)
+    if n == NIL { return j.host.x.dom.language("") }
+    j.host.x.dom.speech(n)
+}
+
+/// A pattern of a language by its style: 1 short, 3 long, 4 full, else medium.
+fn calc_style(l: [str], style: i64) -> str { 
+    let i: u64 = match style { 1 => 3, 3 => 1, 4 => 0, _ => 2 }
+    l[i].clone()
+ }
+
+/// The letters that a language uses in date patterns.
+fn own_letters(p: str, l: bloodpdf.xfa.Language, date: bool) -> str {
+    let w: str = match if l.name.len() >= 2 { l.name[..2].clone() } else { "" } { "de" => "GuMtkHmsSEDFwWahKzZ", "fr" => "GaMjkHmsSEDFwWahKzZ", "es" | "it" | "nl" | "pt" => "GuMtkHmsSEDFwWahKzZ", _ => "GyMdkHmsSEDFwWahKzZ" }
+    if l.name.starts_with("de") { w = "GjMtkHmsSEDFwWahKzZ" }
+    if l.name.starts_with("nl") { w = "GjMdkHmsSEDFwWahKzZ" }
+    if l.name.starts_with("es") || l.name.starts_with("pt") || l.name.starts_with("it") { w = "GaMdkHmsSEDFwWahKzZ" }
+    let b: [u8] = w
+    let out: str = ""
+    let quoted = false
+    for c in p.chars() {
+        let v: u32 = c
+        if v == 39 {
+            quoted = !quoted
+            continue
+        }
+        let at: i64 = -1
+        if !quoted {
+            if date { at = match v { 68 => 3, 69 => 9, 77 => 2, 89 => 1, _ => -1 } } else { at = match v { 65 => 14, 68 => 3, 69 => 9, 72 => 15, 77 => 6, 83 => 7, 89 => 1, 90 => 17, _ => -1 } }
+        }
+        if at >= 0 { out.push_byte(b[at.to_u64()]) } else { out.push_char(c) }
+    }
+    out
+}
+
+/// Days since the last one of 1899, or 0 for what isn't a date.
+fn day_count(s: str) -> i64 {
+    let t: str = s.clone()
+    if (try std.text.find(s, "T")) is .Ok(i) { t = s[..i].clone() }
+    let (y, m, d) = bloodpdf.xfa.read_date(t) ?? return 0
+    if y < 1900 { return 0 }
+    bloodpdf.xfa.day_number(y, m, d) - bloodpdf.xfa.day_number(1900, 1, 1) + 1
+}
+
+fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn Js.calc_time(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    match name {
+        "Date" | "Time" => {
+            j.calc_count(a, 0, 0, name)?
+            let ms = j.now.floor()
+            let days = std.f64.floor(ms / 86400000.0)
+            if name == "Date" { return .Num(days + 25568.0) }
+            return .Num(ms - days * 86400000.0)
+        }
+        "DateFmt" | "TimeFmt" | "LocalDateFmt" | "LocalTimeFmt" => {
+            j.calc_count(a, 0, 2, if name == "DateFmt" { "Date2Num" } else { name.clone() })?
+            let style: i64 = 0
+            if a.n > 0 {
+                let v = j.calc_arg(a, 0)?
+                if v is .Null { return .Null }
+                style = j.calc_int(v)?
+                if style < 0 || style > 4 { style = 0 }
+            }
+            if a.n > 1 { if j.calc_arg(a, 1)? is .Null { return .Null } }
+            let l = j.calc_language(a, 1)?
+            let date = name is "DateFmt" | "LocalDateFmt"
+            let p = calc_style(if date { l.dates } else { l.times }, style)
+            return j.str(if name.starts_with("Local") { own_letters(p, l, date) } else { p })
+        }
+        "IsoDate2Num" => {
+            j.calc_count(a, 1, 1, name)?
+            let v = j.calc_arg(a, 0)?
+            if is_nil(v) { return .Null }
+            return .Num(day_count(j.calc_text(v)?).to_f64())
+        }
+        "IsoTime2Num" => {
+            j.calc_count(a, 1, 1, name)?
+            let v = j.calc_arg(a, 0)?
+            if is_nil(v) { return .Null }
+            let s = j.calc_text(v)?
+            // A time by itself counts too, as the language's definition has it.
+            if (try std.text.find(s, "T")) is .Ok(i) { s = s[i + 1..].clone() }
+            let t = bloodpdf.xfa.read_time(s, 0) ?? return .Num(0.0)
+            return .Num((t.0 * 3600000 + t.1 * 60000 + t.2 * 1000 + t.3 + 1).to_f64())
+        }
+        _ => {}
+    }
+    j.calc_count(a, 1, 3, name)?
+    let v: Vec<Val> = []
+    for i in 0..a.n {
+        let x = j.calc_arg(a, i)?
+        if is_nil(x) { return .Null }
+        v.push(x)
+    }
+    let format: str = if a.n > 1 { j.calc_text(v[1])? } else { "" }
+    let l = j.calc_language(a, 2)?
+    let sort: bloodpdf.xfa.Sort = if name.contains("Date") { .Date } else { .Time }
+    if format == "" { format = calc_style(if name.contains("Date") { l.dates } else { l.times }, 0) }
+    match name {
+        "Date2Num" => {
+            let s = j.calc_text(v[0])?
+            let d = j.host.x.dom.read_by(s, "date{$format}", sort, l) ?? s
+            .Num(day_count(d).to_f64())
+        }
+        "Time2Num" => {
+            let s = j.calc_text(v[0])?
+            if s == "" { return .Num(0.0) }
+            let d = j.host.x.dom.read_by(s, "time{$format}", sort, l) ?? s
+            let t = bloodpdf.xfa.read_time(d, 0) ?? return .Num(0.0)
+            // Patterns read a time into the language's zone.
+            let ms = (t.0 * 60 + t.1 - (if d.ends_with("Z") { 0 } else { l.zone })) * 60000 + t.2 * 1000 + t.3
+            .Num(((ms % 86400000 + 86400000) % 86400000 + 1).to_f64())
+        }
+        "Num2Date" => {
+            let n = j.calc_int(v[0])?
+            if n < 1 { return .Null }
+            if n > 2_900_000 { return j.str("") }
+            let (y, m, d) = bloodpdf.xfa.date_of_number(bloodpdf.xfa.day_number(1900, 1, 1) + n - 1)
+            let s = j.host.x.dom.write_by("$y-${two_digits(m)}-${two_digits(d)}", "date{$format}", sort, l) ?? ""
+            j.str(s)
+        }
+        _ => {
+            let n = j.calc_int(v[0])?
+            if n.abs() < 1 { return .Null }
+            let ms = ((n - 1) % 86400000 + 86400000) % 86400000
+            let q = l.clone()
+            if name == "Num2GMTime" { q.zone = 0 }
+            let text = "${two_digits(ms / 3600000)}:${two_digits(ms / 60000 % 60)}:${two_digits(ms / 1000 % 60)}.${if ms % 1000 < 100 { "0" } else { "" }}${two_digits(ms % 1000)}Z"
+            let s = j.host.x.dom.write_by(text, "time{$format}", sort, q) ?? ""
+            j.str(s)
+        }
+    }
+}
+
+/// How a pattern without a name is meant.
+fn guess_sort(p: str) -> bloodpdf.xfa.Sort {
+    let low: [u8] = std.text.lower(p)
+    let quoted = false
+    let kind: bloodpdf.xfa.Sort = .Unknown
+    let date = false
+    for c in low {
+        if c == 39 { quoted = !quoted }
+        if quoted || c == 39 { continue }
+        if date {
+            if c == 't' { return .DateTime }
+            continue
+        }
+        match c {
+            'h' | 'k' => return .Time
+            'x' | 'o' | '0' => return .Text
+            'v' | '8' | '$' => return .Num
+            'y' | 'j' => date = true
+            'a' => kind = .Text
+            'z' | 's' | 'e' | ',' | '.' => kind = .Num
+            _ => {}
+        }
+    }
+    if date { .Date } else { kind }
+}
+
+fn Js.calc_picture(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    j.calc_count(a, 2, if name == "Format" { 100 } else { 2 }, name)?
+    let v = j.calc_arg(a, 1)?
+    if name == "Parse" && is_nil(v) { return .Null }
+    let p = j.calc_text(j.calc_arg(a, 0)?)?
+    let s = j.calc_text(v)?
+    let l = j.calc_language(a, 9999)?
+    let named = p.starts_with("date") || p.starts_with("time") || p.starts_with("text") || p.starts_with("num")
+    let sorts: Vec<bloodpdf.xfa.Sort> = []
+    if named { sorts.push(bloodpdf.xfa.sort_of(p)) } else {
+        let g = guess_sort(p)
+        if g is .Unknown {
+            sorts.push(.Num)
+            sorts.push(.Text)
+        } else { sorts.push(g) }
+    }
+    for g in sorts {
+        let q = p.clone()
+        if !named { match g {
+            .DateTime => {
+                let i = std.text.find(p, "T") ?? return j.str("")
+                q = "date{${p[..i]}} time{${p[i + 1..]}}"
+            }
+            .Date => q = "date{$p}"
+            .Time => q = "time{$p}"
+            .Num => q = "num{$p}"
+            _ => q = "text{$p}"
+        } }
+        let r = if name == "Format" { j.host.x.dom.write_by(s, q, g, l) } else { j.host.x.dom.read_by(s, q, g, l) }
+        if r is .Some(x) {
+            if g is .Num && name == "Parse" { return .Num(to_num_text(x)) }
+            return j.str(x)
+        }
+    }
+    j.str("")
+}
+
+/// Cuts text at bytes without cutting a letter in two.
+fn cut(s: str, from: i64, count: i64) -> str {
+    let b: [u8] = s
+    let a = std.num.clamp(from, 0, b.len().to_i64()).to_u64()
+    let z = std.num.clamp(a.to_i64() + std.num.max(count, 0), 0, b.len().to_i64()).to_u64()
+    while a < b.len() && b[a] & 0xC0 == 0x80 { a += 1 }
+    while z < b.len() && b[z] & 0xC0 == 0x80 { z += 1 }
+    if a >= z { "" } else { s[a..z].clone() }
+}
+
+fn letters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.chars() {
+        let x: str = ""
+        x.push_char(c)
+        out.push(x)
+    }
+    out
+}
+
+fn Js.calc_words(mut j: Js, name: str, a: Args) -> Val fails { Stop } {
+    let (least, most): (u64, u64) = match name {
+        "At" | "Left" | "Right" => (2, 2)
+        "Len" | "Ltrim" | "Rtrim" | "Space" => (1, 1)
+        "Lower" | "Upper" | "Decode" | "Encode" => (1, 2)
+        "Concat" => (1, 100000)
+        "Replace" => (2, 3)
+        "Str" | "WordNum" => (1, 3)
+        "Stuff" => (3, 4)
+        "Substr" => (3, 3)
+        "Uuid" => (0, 1)
+        _ => (0, 100000)
+    }
+    j.calc_count(a, least, most, name)?
+    if name is "Format" | "Parse" { return j.calc_picture(name, a)? }
+    let v: Vec<Val> = []
+    for i in 0..a.n { v.push(j.calc_arg(a, i)?) }
+    if name == "Concat" {
+        let s: str = ""
+        let some = false
+        for x in v {
+            if is_nil(x) { continue }
+            some = true
+            s.push(j.calc_text(x)?)
+        }
+        return if some { j.str(s) } else { .Null }
+    }
+    if name == "Uuid" {
+        let dash = a.n > 0
+        if dash { dash = j.calc_int(v[0])? != 0 }
+        let r: Vec<u8> = []
+        for _ in 0..16 {
+            let x = math_random(mut j, .Undef, a)?
+            r.push(if x is .Num(v) { (v * 256.0).to_u8() } else { 0 })
+        }
+        r[6] = r[6] & 0x0F | 0x40
+        let s: str = ""
+        for i in 0..16 {
+            if dash && i is 4 | 6 | 8 | 10 { s.push("-") }
+            s.push(hex_two(r[i].to_u32()))
+        }
+        return j.str(s)
+    }
+    if name != "Replace" { for i in 0..std.num.min(a.n, 3) { if is_nil(v[i]) && !(name == "Str" && i > 0) { return .Null } } }
+    let s = j.calc_text(v[0])?
+    let size = s.len().to_i64()
+    match name {
+        "At" => {
+            let w = j.calc_text(v[1])?
+            if w == "" { return .Num(1.0) }
+            if (try std.text.find(s, w)) is .Ok(i) { .Num(i.to_f64() + 1.0) } else { .Num(0.0) }
+        }
+        "Left" => {
+            let n = j.calc_int(v[1])?
+            j.str(cut(s, 0, n))
+        }
+        "Right" => {
+            let n = std.num.clamp(j.calc_int(v[1])?, 0, size)
+            j.str(cut(s, size - n, n))
+        }
+        "Len" => .Num(s.len().to_f64())
+        "Lower" => j.str(std.text.lower(s))
+        "Upper" => j.str(std.text.upper(s))
+        "Ltrim" => j.str(s.trim_start())
+        "Rtrim" => j.str(s.trim_end())
+        "Space" => {
+            let n = j.calc_int(v[0])?
+            if n > 15654908 { fail j.calc_fail("String too long.") }
+            j.str(" ".repeat(std.num.max(n, 0).to_u64()))
+        }
+        "Replace" => {
+            if is_nil(v[0]) || is_nil(v[1]) { return j.str("") }
+            let w = j.calc_text(v[1])?
+            let x: str = if a.n > 2 { j.calc_text(v[2])? } else { "" }
+            if w == "" { return j.str(s) }
+            if x.len() > w.len() && s.len() / w.len() * x.len() > 100_000_000 { fail j.calc_fail("String too long.") }
+            j.str(s.replace(w, x))
+        }
+        "Stuff" => {
+            let from: i64 = 1
+            let drop: i64 = 0
+            if size > 0 {
+                from = std.num.clamp(j.calc_int(v[1])?, 1, size)
+                drop = std.num.clamp(j.calc_int(v[2])?, 0, size - from + 1)
+            }
+            let x: str = if a.n > 3 { j.calc_text(v[3])? } else { "" }
+            j.str("${cut(s, 0, from - 1)}$x${cut(s, from - 1 + drop, size)}")
+        }
+        "Substr" => {
+            let from = std.num.max(j.calc_int(v[1])?, 1) - 1
+            let n = j.calc_int(v[2])?
+            j.str(cut(s, from, n))
+        }
+        "Str" => {
+            let x = j.calc_f32(v[0])?
+            let w: i64 = 10
+            if a.n > 1 { w = j.calc_int(v[1])? }
+            if w > 15654908 { fail j.calc_fail("String too long.") }
+            let p: i64 = 0
+            if a.n > 2 { p = std.num.clamp(j.calc_int(v[2])?, 0, 15) }
+            let t = fixed_text(x, p.to_u64())
+            if t.len().to_i64() > w { return j.str("*".repeat(std.num.max(w, 0).to_u64())) }
+            j.str("${" ".repeat((w - t.len().to_i64()).to_u64())}$t")
+        }
+        "WordNum" => {
+            let x = j.calc_f32(v[0])?
+            let style: i64 = 0
+            if a.n > 1 { style = j.calc_int(v[1])? }
+            if x != x || x < 0.0 || x > 922337203685477550.0 { return j.str("*") }
+            if style < 0 || style > 2 { return j.str("") }
+            let t = fixed_text(x, 2)
+            let i = t.len() - 3
+            let out = in_words(t[..i])
+            if style > 0 { out.push(" Dollars") }
+            if style > 1 { out.push(" And ${in_words(t[i + 1..])} Cents") }
+            j.str(out)
+        }
+        "Decode" | "Encode" => {
+            let way: str = if a.n > 1 { std.text.lower(j.calc_text(v[1])?) } else { "url" }
+            j.str(if name == "Decode" { decoded(s, way) } else { encoded(s, way) })
+        }
+        _ => .Undef
+    }
+}
+
+fn hex_two(v: u32) -> str {
+    let d: [u8] = "0123456789abcdef"
+    let s: str = ""
+    s.push_byte(d[(v / 16 % 16).to_u64()])
+    s.push_byte(d[(v % 16).to_u64()])
+    s
+}
+
+fn encoded(s: str, way: str) -> str {
+    let names: Map<u32, str> = Map.new()
+    if way == "html" {
+        let k: u32 = 0
+        for w in ENTITIES.split(" ") { if k == 0 { k = to_num_text(w).to_u32() } else {
+            let _ = names.insert(k, w.clone())
+            k = 0
+        } }
+        let _ = names.insert(39, "apos")
+    } else { for p in [(34u32, "quot"), (38u32, "amp"), (39u32, "apos"), (60u32, "lt"), (62u32, "gt")] { let _ = names.insert(p.0, p.1.clone()) } }
+    let out: str = ""
+    let odd: str = " <>\"#%{}|\\^~[]`;/?:@=&"
+    for c in s.chars() {
+        let v: u32 = c
+        if way is "html" | "xml" {
+            if names.get_view(v) is .Some(n) { out.push("&$n;") } else if v >= 32 && v <= 126 { out.push_char(c) } else if v < 256 { out.push("&#x${hex_two(v)};") } else if v < 65536 { out.push("&#x${hex_two(v / 256)}${hex_two(v % 256)};") }
+            continue
+        }
+        let one: str = ""
+        one.push_char(c)
+        if v >= 32 && v <= 126 && !odd.contains(one) { out.push_char(c) } else {
+            if v > 0xFFFF { out.push("%${hex_two(v >> 16)}") }
+            if v > 0xFF { out.push("%${hex_two(v >> 8 & 255)}") }
+            out.push("%${hex_two(v & 255)}")
+        }
+    }
+    out
+}
+
+fn hex_val(c: u8) -> i64 { if c >= 48 && c <= 57 { (c - 48).to_i64() } else if c >= 97 && c <= 102 { (c - 87).to_i64() } else if c >= 65 && c <= 70 { (c - 55).to_i64() } else { -1 } }
+
+fn decoded(s: str, way: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    if !(way is "html" | "xml") {
+        let text: str = ""
+        while i < b.len() {
+            if b[i] != 37 {
+                out.push(b[i])
+                i += 1
+                continue
+            }
+            if i + 2 >= b.len() { return "" }
+            let p = hex_val(b[i + 1])
+            let q = hex_val(b[i + 2])
+            if p < 0 || q < 0 { return "" }
+            text = ""
+            bloodpdf.push_cp(mut text, (p * 16 + q).to_u32())
+            let t: [u8] = text
+            for c in t { out.push(c) }
+            i += 3
+        }
+        return std.text.from_utf8_lossy(out)
+    }
+    let text: str = ""
+    while i < b.len() {
+        if b[i] != 38 {
+            let from = i
+            while i < b.len() && b[i] != 38 { i += 1 }
+            text.push(s[from..i])
+            continue
+        }
+        let from = i + 1
+        i += 1
+        while i < b.len() && b[i] != 59 { i += 1 }
+        let name = s[from..i].clone()
+        let ended = i < b.len()
+        i += 1
+        if name.starts_with("#") {
+            if !ended && name.len() < 3 { break }
+            let n: [u8] = name
+            if n.len() < 2 { break }
+            let base: i64 = if n[1] == 120 || n[1] == 88 { 16 } else { 10 }
+            let v: i64 = 0
+            for k in (if base == 16 { 2u64 } else { 1 })..n.len() {
+                let h = hex_val(n[k])
+                if h < 0 || h >= base { return "" }
+                v = std.num.min(v * base + h, 0x110000)
+            }
+            if v > 0 && v < 0x110000 { bloodpdf.push_cp(mut text, v.to_u32()) }
+            continue
+        }
+        if name is "quot" | "amp" | "apos" | "lt" | "gt" {
+            text.push(match name { "quot" => "\"", "amp" => "&", "apos" => "'", "lt" => "<", _ => ">" })
+            continue
+        }
+        if way == "html" {
+            let k: u32 = 0
+            for w in ENTITIES.split(" ") { if k == 0 { k = to_num_text(w).to_u32() } else {
+                if w == name { bloodpdf.push_cp(mut text, k) }
+                k = 0
+            } }
+        }
+    }
+    text
+}
+
+fn capital(w: str) -> str { "${std.text.upper(w[..1])}${w[1..]}" }
+
+/// A whole number in English words, as it goes on a cheque.
+fn in_words(n: str) -> str {
+    let ones: [str; 20] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+    let tens: [str; 10] = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"]
+    let big: [str; 4] = ["Trillion", " Thousand ", " Million ", " Billion "]
+    let b: [u8] = n
+    let out: str = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let left = b.len() - i
+        let k = if left % 3 == 0 { 3u64 } else { left % 3 }
+        let v: u64 = 0
+        for q in i..i + k { v = v * 10 + (b[q] - 48).to_u64() }
+        if v >= 100 { out.push("${capital(ones[v / 100])} Hundred ") }
+        let r = v % 100
+        if r < 20 { out.push(capital(ones[r])) } else { out.push("${tens[r / 10]}-${ones[r % 10]}") }
+        i += k
+        let groups = (b.len() - i) / 3
+        if groups > 0 { out.push(if groups % 4 == 0 { " Trillion " } else { big[groups % 4].clone() }) }
+    }
+    out
+}

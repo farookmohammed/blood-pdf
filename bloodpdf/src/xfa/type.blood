@@ -50,7 +50,7 @@ pub fn Faces.learn(mut f: Faces, d: bloodpdf.Doc) {
     let .Some(form) = d.get_dict(c, "AcroForm") else { return }
     let .Some(dr) = d.get_dict(form, "DR") else { return }
     let .Some(fonts) = d.get_dict(dr, "Font") else { return }
-    for k in fonts.key_list() {
+    for k in fonts.keys {
         let .Some(m) = d.get_dict(fonts, k) else { continue }
         let x = m.to_owned()
         if d.get_arr(m, "DescendantFonts") is .Some(l) { if l.len() > 0 { if d.resolve(l[0]) is .Dict(i) { x = i.clone() } } }
@@ -58,7 +58,7 @@ pub fn Faces.learn(mut f: Faces, d: bloodpdf.Doc) {
         for key in ["FontFile2", "FontFile3", "FontFile"] {
             if d.get(fd, key) is .Stream(s) {
                 let r = try d.decode(s)
-                if r is .Ok(b) { let _ = f.files.insert(plain_font_name(d.get_name(m, "BaseFont")), b.to_vec()) }
+                if r is .Ok(b) { let _ = f.files.insert(plain_font_name(d.get_name(m, "BaseFont")), b) }
                 break
             }
         }
@@ -68,10 +68,8 @@ pub fn Faces.learn(mut f: Faces, d: bloodpdf.Doc) {
 /// The standard font nearest to a name.
 fn near_font(face: str, bold: bool, slant: bool) -> str {
     let n = std.text.lower(face)
-    let has = |w: str| -> bool { n.contains(w) }
     if n is "symbol" { return "Symbol" }
     if n.contains("dingbat") || n == "wingdings" { return "ZapfDingbats" }
-    let _ = has("")
     let kind: u8 = 0
     for w in ["times", "georgia", "garamond", "minion", "serif", "palatino", "cambria", "bookman", "century", "roman"] { if n.contains(w) && !n.contains("sans") { kind = 1 } }
     for w in ["courier", "mono", "consol", "typewriter", "letter gothic", "ocr"] { if n.contains(w) { kind = 2 } }
@@ -97,13 +95,14 @@ pub fn Faces.pick(mut f: Faces, l: Look, text: str) -> u64 {
         let key = plain_font_name("${l.face}${if l.bold { "bold" } else { "" }}${if l.slant { "italic" } else { "" }}")
         let own = "file:$key"
         let i: Option<u64> = .None
-        if f.at.get_view(own) is .Some(x) { i = .Some(x.to_owned()) } else if f.files.get(key) is .Ok(b) {
+        if f.at.get_view(own) is .Some(x) { i = .Some(x.to_owned()) } else if f.files.contains(key) {
+            let b: Vec<u8> = f.files.get(key) ?? []
             let r = try f.doc.embed_font(b)
             if r is .Ok(x) {
                 i = .Some(f.fonts.len())
                 f.fonts.push(x)
                 let _ = f.at.insert(own, f.fonts.len() - 1)
-            } else { let _ = try f.files.remove(key) }
+            } else { let _ = f.files.remove(key) }
         }
         if i is .Some(k) { if f.fonts[k].covers(text) { return k } }
     }
@@ -167,7 +166,7 @@ pub fn Faces.block(mut f: Faces, paras: [Para], width: f64, wrap: bool) -> Block
                 }
                 for w in words_of(parts[k]) {
                     let full = f.width(r.look, w)
-                    let bare = w.trim_end()
+                    let bare: str = w.trim_end().clone()
                     let need = if bare == w { full } else { f.width(r.look, bare) }
                     if wrap && room > 0.0 && x + need > room + 0.01 && line.len() > 0 && bare != "" {
                         b.end_line(line, usual, p, mut f)
@@ -196,7 +195,7 @@ pub fn Faces.block(mut f: Faces, paras: [Para], width: f64, wrap: bool) -> Block
                         x += full
                         continue
                     }
-                    line.push(Bit { x, w: full, text: w, look: r.look.clone() })
+                    line.push(Bit { x, w: full, text: w.clone(), look: r.look.clone() })
                     x += full
                 }
             }
@@ -226,7 +225,7 @@ fn Block.end_line(mut b: Block, bits: Vec<Bit>, usual: Look, p: Para, mut f: Fac
     let kept: Vec<Bit> = bits.clone()
     if kept.len() > 0 {
         let k = kept.len() - 1
-        let s = kept[k].text.trim_end()
+        let s: str = kept[k].text.trim_end().clone()
         if s != kept[k].text {
             kept[k].w = f.width(kept[k].look, s)
             kept[k].text = s
@@ -397,7 +396,10 @@ fn Rich.walk(mut r: Rich, m: Markup, l: Look, depth: u64) {
     for s in styles(m) {
         let v = std.text.lower(s.1)
         match s.0 {
-            "font-family" => k.face = trimmed(s.1.replace("'", "").replace("\"", "")).split(",").to_vec()[0].clone()
+            "font-family" => {
+                let whole = s.1.replace("'", "").replace("\"", "")
+                k.face = trimmed(whole[..std.text.find(whole, ",") ?? whole.len()])
+            }
             "font-size" => { if measure(s.1, "pt") > 0.1 { k.size = measure(s.1, "pt") } }
             "font-weight" => k.bold = v == "bold" || v is "600" | "700" | "800" | "900"
             "font-style" => k.slant = v is "italic" | "oblique"

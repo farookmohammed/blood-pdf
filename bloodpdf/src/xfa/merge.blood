@@ -48,8 +48,9 @@ pub fn Dom.merge(mut d: Dom) {
 fn Dom.is_plain_part(d: Dom, c: u32, managed: bool) -> bool {
     match d.nodes[c.to_u64()].tag {
         "occur" => !managed
-        "proto" | "instanceManager" => false
-        "pageSet" | "variables" => true
+        // Pages are made when the form is laid out.
+        "proto" | "instanceManager" | "pageSet" => false
+        "variables" => true
         _ => !d.is_container(c)
     }
 }
