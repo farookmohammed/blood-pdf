@@ -26,6 +26,10 @@ let page = d.page(0)?
 let words = d.page_text(page, bloodpdf.TextOptions {})
 let png = bloodpdf.encode_png(d.render(page, bloodpdf.RenderOptions { dpi: 150.0 })?, 150.0)
 
+// Print: to a file, or as the body of a message to a printer (see ipp.blood)
+let two_up = bloodpdf.PrintOptions { columns: 2, sides: .LongEdge, paper: .Some(bloodpdf.A4) }
+let ps = d.print(two_up, .PostScript)?              // or .Pdf, or .PwgRaster
+
 // Change
 d.set_field("person.name", ["Ann"])?
 d.set_rotation(page, 90)
@@ -43,6 +47,16 @@ let c = bloodpdf.Canvas.new()
 c.text(mut f, 24.0, 72.0, 760.0, "Hello")
 n.draw(p, c, false)
 let file = n.save(bloodpdf.SaveOptions {})?
+```
+
+Rendering can be done in steps, so that a program can show what is there so far, do other work
+or give up:
+
+```blood
+let job = d.start_render(page, bloodpdf.RenderOptions { dpi: 150.0 })?
+while !job.step(d, 500) {                           // up to 500 units of work at a time
+    show(job.image(), job.progress())
+}
 ```
 
 Images can be added as JPEG 2000 with `add_raster_jpx`, and black and white pages as JBIG2 with
@@ -100,6 +114,9 @@ blood build --release -o bpdf
 ./bpdf sign in.pdf out.pdf ann.p12 keypass=SECRET tsa=http://tsa.example/
 ./bpdf signatures out.pdf roots=roots.pem online=yes
 ./bpdf validate in.pdf 2b               # PDF/A; the level is optional
+./bpdf print in.pdf out.ps nup=2x2 paper=a4
+./bpdf print in.pdf ipp://printer.local/ipp/print pages=1-4 sides=long
+./bpdf printer ipp://printer.local/ipp/print
 ```
 
 ## Tests
@@ -110,9 +127,9 @@ blood test
 
 The tests need nothing but the compiler. They check the code against published vectors and
 against files made by other programs (libjpeg, OpenJPEG, OpenJPH, libtiff, jbig2enc, Brotli,
-ReportLab, qpdf, PDFium, pyHanko, PDFBox, OpenSSL), which are stored in the `*_fixtures.blood`
-files of `bloodpdf/src/data`. The certificate chain tests are NIST's (PKITS). The PDF/A tests use
-files of the veraPDF corpus, in
+ReportLab, qpdf, PDFium, pyHanko, PDFBox, OpenSSL, Little CMS), which are stored in the
+`*_fixtures.blood` files of `bloodpdf/src/data`. The certificate chain tests are NIST's (PKITS).
+The PDF/A tests use files of the veraPDF corpus, in
 `pdfa_fixtures.blood`.
 
 GitHub Actions runs them on Linux (x86-64 and Arm) and macOS (Arm) for every push and pull
@@ -129,7 +146,7 @@ release, and creates the release first if there is none.
 
 | Files in `bloodpdf/src` | What they do |
 | --- | --- |
-| `obj` `lexer` `open` `save` `filters` `textstring` | Objects, parsing, repair, writing |
+| `obj` `lexer` `open` `mend` `save` `filters` `textstring` | Objects, parsing, repair, writing |
 | `cipher` `cipher_old` `crypt` `pubsec` `mac` | Encryption, integrity codes |
 | `der` `secretnum` `keyfile` `cms` `sign` | Certificates, private keys, signatures |
 | `trust` `revocation` `proof` | Certificate chains, CRLs and OCSP, time stamps, stored validation data |
@@ -138,8 +155,9 @@ release, and creates the release first if there is none.
 | `text` `bidi` | Text extraction and search |
 | `jpeg` `jpeg_arith` `jpx` `jpx_ht` `jpx_enc` `jbig2` `jbig2_enc` `mq` `ccitt` `png` `raster` `image` | Images |
 | `brotli` | The Brotli filter |
-| `path` `function` `color` `content` `interp` `scan` `shading` `render` | Content streams and rendering |
+| `path` `function` `color` `icc` `content` `interp` `scan` `shading` `render` `progress` | Content streams and rendering |
 | `canvas` `annot` `annot_draw` `forms` `nav` `docinfo` `xml` | Drawing, annotations, forms, bookmarks, metadata |
+| `print` `postscript` `pwg` `ipp` | Printing |
 | `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |
 | `*_tests` | Tests |
 

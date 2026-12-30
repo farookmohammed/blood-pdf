@@ -49,8 +49,16 @@ if command -v openssl > /dev/null; then
   has signatures.txt "  trusted yes"
 fi
 
+"$bpdf" print form.pdf sheet.pdf nup=2x1 paper=a4
+"$bpdf" info sheet.pdf > sheet.txt
+has sheet.txt "pages 1"
+"$bpdf" print form.pdf sheet.ps booklet
+has sheet.ps "%%Pages: 2"
+"$bpdf" print form.pdf sheet.pwg dpi=72 gray
+[ "$(head -c 13 sheet.pwg)" = RaS2PwgRaster ] || die "sheet.pwg is not printer raster"
+
 if command -v qpdf > /dev/null; then
-  for f in form filled merged; do qpdf --check "$f.pdf"; done
+  for f in form filled merged sheet; do qpdf --check "$f.pdf"; done
   qpdf --password=user --check locked.pdf
 fi
 echo "smoke: ok"

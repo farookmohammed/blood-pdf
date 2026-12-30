@@ -46,6 +46,8 @@ and keypass=SECRET if that is locked; integrity=ignore opens files whose integri
                                .pem or .p12 file (keypass=SECRET); tsa=http://... adds a time
                                stamp, keep=yes stores proof= and online=yes revocation data
   stamp IN OUT tsa=http://...  add a time stamp for the whole file, after keep=yes data
+  print IN TO [SETTING...]     lay out pages and print them to a file or a printer
+  printer URI                  what a network printer can do
   convert IN OUT               image to .png, .jpg, .jp2, .jb2, .ppm or .g4 (raw fax rows);
                                a quality from 1 to 100 may follow for .jpg and .jp2
 "#
@@ -66,7 +68,7 @@ priv fn jpx_options(q: str) -> bloodpdf.JpxOptions {
     bloodpdf.JpxOptions { lossless: v < 1, quality: v }
 }
 
-priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
+priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage, PrinterError } {
     let a: Vec<str> = []
     let pass = Access {}
     for x in all { if a.len() == 0 || !pass.take(a[0], x)? { a.push(x.clone()) } }
@@ -122,7 +124,15 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, st
         stamp_file(a, std.sys.Fs.read(a[1])?, pass)?
         return
     }
+    if cmd == "printer" {
+        show_printer(a[1])?
+        return
+    }
     let d = read(a[1], pass)?
+    if cmd == "print" {
+        print_to(d, a)?
+        return
+    }
     if cmd == "info" {
         say("version ${d.version.0}.${d.version.1}")?
         say("pages ${d.page_count()}")?
@@ -208,6 +218,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Rand
     } catch {
         Usage { .. } => {
             std.sys.Stdio.eprintln(USAGE)
+            std.sys.Stdio.eprintln(PRINT_USAGE)
             2
         }
         std.sys.IoError { path, kind } => {
@@ -216,6 +227,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Rand
         }
         std.os.Errno { .. } => {
             std.sys.Stdio.eprintln("bloodpdf: no random numbers available")
+            1
+        }
+        PrinterError { why } => {
+            std.sys.Stdio.eprintln("bloodpdf: $why")
             1
         }
         bloodpdf.Error.NotRecipient(who) => {

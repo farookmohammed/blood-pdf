@@ -1,7 +1,7 @@
 /// Commands for forms, bookmarks and annotations.
 namespace bloodpdf_cli
 
-priv fn joined(xs: [str]) -> str {
+fn joined(xs: [str]) -> str {
     let s: str = ""
     for x in xs {
         if s != "" { s.push(" | ") }

@@ -1,0 +1,250 @@
+/// Printing to files and to printers on the network.
+namespace bloodpdf_cli
+
+const PRINT_USAGE: str = r#"  TO is a file ending in .pdf, .ps or .pwg, or a printer: ipp://HOST[:PORT]/PATH,
+  or socket://HOST[:PORT] for one that takes the data as it is. SETTINGs:
+    pages=1-3,7  set=odd|even  reverse  copies=N  uncollated
+    paper=a4|a3|a5|letter|legal|WxH (points)  margin=POINTS  scale=actual|shrink|fit|stretch
+    nup=COLSxROWS  booklet  border  sides=one|long|short  norotate  corner
+    gray  dpi=N  noannots  level2  as=pdf|ps|pwg
+"#
+
+/// What went wrong between here and the printer.
+priv struct PrinterError { why: str }
+
+priv struct Target { scheme: str, host: str, port: u64, path: str }
+
+priv fn parse_target(s: str) -> Option<Target> {
+    let at = s.find("://") catch { _ => return .None }
+    let scheme = s[0..at].clone()
+    let rest = s[at + 3..].clone()
+    let slash = rest.find("/") catch { _ => rest.len() }
+    let host = rest[0..slash].clone()
+    let port: u64 = if scheme == "socket" { 9100 } else if scheme == "http" { 80 } else { 631 }
+    // An IPv6 address is in brackets and has colons of its own.
+    let tail = if host.starts_with("[") { host.find("]") ?? 0 } else { 0 }
+    let colon = host.find_from(":", tail) catch { _ => host.len() }
+    if colon < host.len() {
+        port = std.num.parse_u64(host[colon + 1..]) ?? 0
+        host = host[0..colon].clone()
+    }
+    if host == "" || port == 0 || port > 65535 { return .None }
+    .Some(Target { scheme, host, port, path: if slash < rest.len() { rest[slash..].clone() } else { "/" } })
+}
+
+priv fn Target.dial(t: Target) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { PrinterError } {
+    let ip = t.host.replace("[", "").replace("]", "")
+    let found: Vec<str> = [ip.clone()]
+    if (try std.sys.IpAddr.parse(ip)) is .Err(_) { found = std.sys.Dns.resolve(ip) catch { _ => fail PrinterError { why: "no address found for $ip" } } }
+    let why = "can't reach $ip"
+    for a in found {
+        let to = std.sys.SocketAddr.parse_ip(a, t.port.to_u16()) catch { _ => continue }
+        let c = try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 15, nsec: 0 }))
+        match move c {
+            .Ok(fd) => return move fd
+            .Err(e) => why = "can't connect to $a port ${t.port}: ${e.kind}"
+        }
+    }
+    fail PrinterError { why }
+}
+
+/// Sends one IPP message and waits for the answer.
+priv fn Target.ask(t: Target, m: bloodpdf.IppMessage) -> bloodpdf.IppMessage needs { std.sys.Net, std.sys.Dns } fails { PrinterError, std.sys.IoError, bloodpdf.Error } {
+    let body = m.encode()
+    let head = "POST ${t.path} HTTP/1.1\r\nHost: ${t.host}:${t.port}\r\nContent-Type: application/ipp\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let got = t.exchange(std.bytes.of_str(head), body)?
+    let answer = http_body(got)?
+    bloodpdf.IppMessage.decode(answer)?
+}
+
+/// Sends everything, then reads until the other side closes or the answer is complete.
+priv fn Target.exchange(t: Target, head: [u8], body: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Dns } fails { PrinterError, std.sys.IoError } {
+    let fd = t.dial()?
+    let in = std.bytes.Bytes.new()
+    let r = try {
+        std.sys.Net.send(fd, head)?
+        std.sys.Net.send(fd, body)?
+        while std.sys.Net.recv_upto(fd, mut in, 65536)? > 0 { if in.len() > 50_000_000 || http_done(in) { break } }
+    }
+    std.sys.Net.close_quiet(move fd)
+    r?
+    std.bytes.Bytes.into_vec(move in)
+}
+
+/// Where the header of the final answer starts and ends, past any `100 Continue`.
+priv fn http_head(d: [u8]) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    while true {
+        let end = bloodpdf.find_bytes(d, from, "\r\n\r\n")
+        if end >= d.len() { return .None }
+        if from + 12 <= d.len() && d[from + 9] == '1' {
+            from = end + 4
+            continue
+        }
+        return .Some((from, end + 4))
+    }
+    .None
+}
+
+priv fn http_field(head: str, name: str) -> Option<str> {
+    for l in head.lines() {
+        let at = l.find(":") catch { _ => continue }
+        if std.text.lower(l[0..at]) == name { return .Some(l[at + 1..].trim().clone()) }
+    }
+    .None
+}
+
+priv fn http_done(d: [u8]) -> bool {
+    let .Some(h) = http_head(d) else { return false }
+    let head = std.text.from_utf8_lossy(d[h.0..h.1])
+    if http_field(head, "content-length") is .Some(n) { return d.len() >= h.1 + (std.num.parse_u64(n) ?? 0) }
+    if http_field(head, "transfer-encoding") is .Some(_) { return unchunk(d[h.1..]) is .Some(_) }
+    false
+}
+
+/// The body in `Transfer-Encoding: chunked` form put together; nothing while it is incomplete.
+priv fn unchunk(d: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while true {
+        let n: u64 = 0
+        let digits: u64 = 0
+        while at < d.len() && bloodpdf.is_hex(d[at]) && digits < 8 {
+            n = n * 16 + bloodpdf.hex_val(d[at]).to_u64()
+            at += 1
+            digits += 1
+        }
+        let line = bloodpdf.find_bytes(d, at, "\r\n")
+        if digits == 0 || line >= d.len() { return .None }
+        if n == 0 { return .Some(out) }
+        at = line + 2
+        if at + n + 2 > d.len() { return .None }
+        out.push_bytes(d[at..at + n])
+        at += n + 2
+    }
+    .None
+}
+
+priv fn http_body(d: [u8]) -> Vec<u8> fails { PrinterError } {
+    let .Some(h) = http_head(d) else { fail PrinterError { why: "the printer closed the connection without an answer" } }
+    let head = std.text.from_utf8_lossy(d[h.0..h.1])
+    let status = std.num.parse_u64(head[9..std.num.min(12, head.len())]) ?? 0
+    if status == 426 { fail PrinterError { why: "the printer only takes encrypted connections, which aren't supported" } }
+    if status != 200 { fail PrinterError { why: "the printer answered with HTTP status $status" } }
+    if http_field(head, "transfer-encoding") is .Some(_) { return unchunk(d[h.1..]) ?? [] }
+    d[h.1..].to_vec()
+}
+
+priv fn pair(s: str) -> Option<(f64, f64)> {
+    let p = s.split("x")
+    if p.len() != 2 { return .None }
+    let (a, b) = (std.num.parse_f64(p[0]) ?? 0.0, std.num.parse_f64(p[1]) ?? 0.0)
+    if a > 0.0 && b > 0.0 { .Some((a, b)) } else { .None }
+}
+
+/// Reads `print`'s settings. `form` is the format asked for by name.
+priv fn print_options(d: bloodpdf.Doc, a: [str], mut form: str) -> bloodpdf.PrintOptions fails { bloodpdf.Error, Usage } {
+    let o = bloodpdf.PrintOptions {}
+    for x in a {
+        let eq = x.find("=") catch { _ => x.len() }
+        let v: str = if eq < x.len() { x[eq + 1..].clone() } else { "" }
+        match x[0..eq] {
+            "pages" => o.pages = bloodpdf.parse_page_list(v, d.page_count())?
+            "set" => o.set = if v == "odd" { .Odd } else if v == "even" { .Even } else { fail Usage {} }
+            "reverse" => o.reverse = true
+            "copies" => o.copies = std.num.parse_u64(v) catch { _ => fail Usage {} }
+            "uncollated" => o.collate = false
+            "paper" => o.paper = match v {
+                "a4" => .Some(bloodpdf.A4)
+                "letter" => .Some(bloodpdf.LETTER)
+                "a3" => .Some((841.89, 1190.551))
+                "a5" => .Some((419.528, 595.276))
+                "legal" => .Some((612.0, 1008.0))
+                _ => if pair(v) is .Some(p) { .Some(p) } else { fail Usage {} }
+            }
+            "margin" => o.margin = std.num.parse_f64(v) catch { _ => fail Usage {} }
+            "scale" => o.scaling = match v { "actual" => .Actual, "shrink" => .Shrink, "fit" => .Fit, "stretch" => .Stretch, _ => fail Usage {} }
+            "nup" => {
+                let .Some(p) = pair(v) else { fail Usage {} }
+                o.columns = p.0.to_u64()
+                o.rows = p.1.to_u64()
+            }
+            "booklet" => o.booklet = true
+            "border" => o.border = true
+            "sides" => o.sides = match v { "one" => .One, "long" => .LongEdge, "short" => .ShortEdge, _ => fail Usage {} }
+            "norotate" => o.auto_rotate = false
+            "corner" => o.center = false
+            "gray" => o.gray = true
+            "dpi" => o.dpi = std.num.parse_f64(v) catch { _ => fail Usage {} }
+            "noannots" => o.annotations = false
+            "level2" => o.level2 = true
+            "as" => form = v
+            _ => fail Usage {}
+        }
+    }
+    o
+}
+
+priv fn format_named(s: str) -> Option<bloodpdf.PrintFormat> {
+    match s { "pdf" => .Some(.Pdf), "ps" => .Some(.PostScript), "pwg" => .Some(.PwgRaster), _ => .None }
+}
+
+/// `print IN TO [SETTING...]`
+priv fn print_to(d: bloodpdf.Doc, a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns } fails { std.sys.IoError, bloodpdf.Error, Usage, PrinterError } {
+    if a.len() < 3 { fail Usage {} }
+    let form = ""
+    let o = print_options(d, a[3..], mut form)?
+    let want = format_named(form)
+    if form != "" && want is .None { fail Usage {} }
+    let .Some(t) = parse_target(a[2]) else {
+        for e in ["pdf", "ps", "pwg"] { if want is .None && a[2].ends_with(".$e") { want = format_named(e) } }
+        let .Some(f) = want else { fail Usage {} }
+        std.sys.Fs.write(a[2], d.print(o, f)?)?
+        return
+    }
+    if t.scheme == "socket" {
+        let data = d.print(o, want ?? .PostScript)?
+        let fd = t.dial()?
+        let r = try {
+            std.sys.Net.send(fd, data)?
+            std.sys.Net.shutdown_write(fd)?
+        }
+        std.sys.Net.close_quiet(move fd)
+        r?
+        say("sent ${data.len()} bytes to ${t.host}")?
+        return
+    }
+    if t.scheme != "ipp" && t.scheme != "http" { fail PrinterError { why: "${t.scheme}:// isn't supported; use ipp:// or socket://" } }
+    let uri = "ipp://${t.host}:${t.port}${t.path}"
+    let about = t.ask(bloodpdf.ipp_printer_request(uri))?
+    if !about.ok() { fail PrinterError { why: about.problem() } }
+    let f = want ?? about.best_format() ?? .Pdf
+    if f is .PwgRaster {
+        let kinds = about.texts("pwg-raster-document-type-supported")
+        if kinds.len() > 0 && !kinds.contains("srgb_8") { o.gray = true }
+        // Only the resolutions it lists will do.
+        let list = about.texts("pwg-raster-document-resolution-supported")
+        if list.len() > 0 && !list.contains("${o.dpi.to_u64()}x${o.dpi.to_u64()}dpi") {
+            o.dpi = std.num.parse_f64(list[0].split("x")[0]) ?? o.dpi
+        }
+    }
+    let parts = a[1].split("/")
+    let m = bloodpdf.ipp_print_request(uri, "", parts[parts.len() - 1], f, o, d.print(o, f)?)
+    let r = t.ask(m)?
+    if !r.ok() { fail PrinterError { why: r.problem() } }
+    say("job ${r.int("job-id") ?? 0} sent as ${f.mime()}")?
+}
+
+/// `printer URI`: what it is and what it takes.
+priv fn show_printer(s: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Dns } fails { std.sys.IoError, bloodpdf.Error, Usage, PrinterError } {
+    let .Some(t) = parse_target(s) else { fail Usage {} }
+    let m = t.ask(bloodpdf.ipp_printer_request("ipp://${t.host}:${t.port}${t.path}"))?
+    if !m.ok() { fail PrinterError { why: m.problem() } }
+    for k in [
+        "printer-name", "printer-make-and-model", "printer-location", "printer-state", "printer-is-accepting-jobs", "document-format-supported"
+        "media-default", "media-ready", "sides-supported", "print-color-mode-supported", "printer-resolution-supported", "pwg-raster-document-resolution-supported"
+    ] {
+        let v = m.texts(k)
+        if v.len() > 0 { say("$k: ${joined(v)}")? }
+    }
+}

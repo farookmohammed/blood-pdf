@@ -1,0 +1,90 @@
+namespace bloodpdf
+
+/// A page with a form in a form, a group, text, a pattern and an annotation.
+priv fn busy_page() -> Doc fails { Error } {
+    let d = Doc.new()
+    let p = d.add_page(60.0, 60.0)
+    let inner = Canvas.new()
+    inner.fill_color(.Rgb(0.0, 0.0, 1.0))
+    inner.fill_rect(0.0, 0.0, 10.0, 10.0)
+    let a = d.add_form(inner, Rect.new(0.0, 0.0, 10.0, 10.0), false)
+    let outer = Canvas.new()
+    outer.draw_form(a, Matrix.translate(5.0, 5.0))
+    outer.fill_color(.Rgb(0.0, 1.0, 0.0))
+    outer.fill_rect(20.0, 0.0, 10.0, 10.0)
+    let b = d.add_form(outer, Rect.new(0.0, 0.0, 40.0, 40.0), true)
+    let c = Canvas.new()
+    c.fill_color(.Rgb(1.0, 0.0, 0.0))
+    c.fill_rect(0.0, 50.0, 10.0, 10.0)
+    c.draw_form(b, Matrix {})
+    let f = d.standard_font("Helvetica")?
+    c.text(mut f, 12.0, 5.0, 30.0, "Wait")
+    d.draw(p, c, false)
+    let n = d.add_annotation(p, "Square", Rect.new(40.0, 40.0, 58.0, 58.0))
+    d.set_at(n, "IC", reals([1.0, 1.0, 0.0]))
+    d.set_at(n, "F", .Int(4))
+    let _ = d.make_appearance(n)
+    d
+}
+
+test "a page rendered in small steps is the same as one rendered at once" {
+    let d = busy_page()?
+    let p = d.page(0)?
+    let want = d.render(p, RenderOptions { dpi: 100.0 })?
+    for amount in [1u64, 7, 50] {
+        let j = d.start_render(p, RenderOptions { dpi: 100.0 })?
+        let last = 0.0
+        let steps: u64 = 0
+        while !j.step(d, amount) {
+            assert j.progress() >= last
+            last = j.progress()
+            steps += 1
+        }
+        assert j.finished() && j.progress() == 1.0
+        assert steps >= 2
+        assert j.image().data == want.data
+        // Going on after the end changes nothing.
+        assert j.step(d, amount)
+        assert j.image().data == want.data
+    }
+}
+
+test "a paused page shows what is there so far" {
+    let d = busy_page()?
+    let j = d.start_render(d.page(0)?, RenderOptions {})?
+    // Paint exactly one object: the red square.
+    while j.progress() < 0.2 { let _ = j.step(d, 1) }
+    while j.progress() <= 0.2 { let _ = j.step(d, 1) }
+    let half = j.image()
+    assert half.data[0] == 255 && half.data[1] == 0
+    let yellow: u64 = (5 * 60 + 50) * 3
+    assert half.data[yellow + 2] == 255
+    assert !j.run(d) { => true }
+    assert !j.finished()
+    assert j.run(d) { => false }
+    let full = j.image()
+    assert full.data[yellow] == 255 && full.data[yellow + 2] == 0
+}
+
+test "printing shows other annotations and layers than the screen" {
+    let d = Doc.new()
+    let p = d.add_page(20.0, 20.0)
+    for flags in [4i64, 32 + 4, 0, 2 + 4] {
+        let x = if flags == 4 { 0.0 } else if flags == 36 { 5.0 } else if flags == 0 { 10.0 } else { 15.0 }
+        let n = d.add_annotation(p, "Square", Rect.new(x, 0.0, x + 5.0, 20.0))
+        d.set_at(n, "F", .Int(flags))
+        let form = Canvas.new()
+        form.fill_rect(0.0, 0.0, 5.0, 20.0)
+        let ap = Dict.new()
+        ap.set("N", d.add_form(form, Rect.new(0.0, 0.0, 5.0, 20.0), false).obj())
+        d.set_at(n, "AP", .Dict(ap))
+    }
+    let screen = d.render(p, RenderOptions {})?
+    let paper = d.render(p, RenderOptions { printing: true })?
+    let dark = [[true, false, true, false], [true, true, false, false]]
+    for i in 0..4u64 {
+        let k = (10 * 20 + i * 5 + 2) * 3
+        assert (screen.data[k] == 0) == dark[0][i]
+        assert (paper.data[k] == 0) == dark[1][i]
+    }
+}

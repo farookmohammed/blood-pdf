@@ -62,7 +62,7 @@ priv fn open_doc(data: [u8], o: OpenOptions) -> Doc fails { Error } {
         doc.repaired = true
         let fixed = rebuild(d)
         load_all(d, fixed, mut doc, password, key)?
-        find_root(mut doc)
+        doc.find_root()
         if !has_catalog(doc) { fail .Invalid("no document catalog found, even after a rebuild") }
     }
     doc.integrity = check_integrity(doc, data)
@@ -71,6 +71,7 @@ priv fn open_doc(data: [u8], o: OpenOptions) -> Doc fails { Error } {
     doc.original = d.to_vec()
     apply_catalog_version(mut doc)
     for i in 0..doc.dirty.len() { doc.dirty[i] = false }
+    doc.mend_pages()
     doc
 }
 
@@ -78,8 +79,8 @@ priv fn blank(version: (u8, u8)) -> Doc {
     Doc { objs: [.Null], gens: [65535], dirty: [false], trailer: Dict.new(), version, original: [] }
 }
 
-priv fn has_catalog(d: Doc) -> bool {
-    if d.get(d.trailer, "Root") is .Dict(c) { d.get(c, "Pages") is .Dict(_) } else { false }
+fn has_catalog(d: Doc) -> bool {
+    if d.get(d.trailer, "Root").dict() is .Some(c) { d.get(c, "Pages").dict() is .Some(_) } else { false }
 }
 
 priv fn apply_catalog_version(mut d: Doc) {
@@ -189,8 +190,8 @@ priv fn read_table(d: [u8], start: u64, mut x: Xref) -> Dict fails { Error } {
             at += 1
             // Some producers number a table that holds object 0 from 1.
             if i == 0 && first == 1 && c == 'f' && gen == 65535 { base = 0 }
-            if c == 'n' { x.set(base + i, if off == 0 { .Free } else { .At(off) }, gen.to_u32()) }
-            else if c == 'f' { x.set(base + i, .Free, gen.to_u32()) }
+            if c == 'n' { x.set(base + i, if off == 0 { .Free } else { .At(off) }, gen_of(gen)) }
+            else if c == 'f' { x.set(base + i, .Free, gen_of(gen)) }
             else { fail .Syntax { what: "bad xref entry", at } }
         }
     }
@@ -229,8 +230,8 @@ priv fn read_xref_stream(d: [u8], start: u64, mut x: Xref) -> Dict fails { Error
             let a = be_uint(data, p + w0, w1)
             let b = be_uint(data, p + w0 + w1, w2)
             p += row
-            if kind == 0 { x.set(n + i, .Free, b.to_u32()) }
-            else if kind == 1 { x.set(n + i, .At(a), b.to_u32()) }
+            if kind == 0 { x.set(n + i, .Free, gen_of(b)) }
+            else if kind == 1 { x.set(n + i, .At(a), gen_of(b)) }
             else if kind == 2 { x.set(n + i, .Packed { stm: a.to_u32(), idx: b.to_u32() }, 0) }
         }
         k += 2
@@ -424,10 +425,38 @@ priv fn unpack(doc: Doc, s: Stream) -> Vec<(u64, Obj)> fails { Error } {
     out
 }
 
+/// Where to go on scanning after a stream that starts at `from`. Its `/Length` may be wrong
+/// and its `endstream` missing, which mustn't hide the objects that follow.
+/// `ahead` remembers the next `endstream`, so that a file without them is searched only once.
+priv fn stream_end(d: [u8], from: u64, m: Dict, mut ahead: u64) -> u64 {
+    let n = m.num_or("Length", -1)
+    if n >= 0 && from + n.to_u64() <= d.len() {
+        let q = from + n.to_u64()
+        if eat_word(d, mut q, "endstream") { return q }
+    }
+    if ahead < from { ahead = find_bytes(d, from, "endstream") }
+    // With none left, the data may hold the rest of the file.
+    if ahead >= d.len() { return from }
+    let at = from
+    while true {
+        // An `endobj` with another object right after it also ends the stream.
+        at = std.bytes.find(d, at, ahead, "endobj")
+        if at >= ahead { return ahead }
+        at += 6
+        let p = at
+        if read_uint(d, mut p) is .Some(_) && read_uint(d, mut p) is .Some(_) && eat_word(d, mut p, "obj") { return at }
+    }
+    ahead
+}
+
+/// A generation number; damaged files hold ones that don't fit.
+priv fn gen_of(v: u64) -> u32 { std.num.min(v, 65535).to_u32() }
+
 /// Rebuilds the cross-reference by scanning for `N G obj`. The last definition of a number wins.
 fn rebuild(d: [u8]) -> Xref {
     let x = Xref { locs: [.Free], gens: [0], trailer: Dict.new() }
     let stms: Vec<(u64, u64)> = []
+    let ahead: u64 = 0
     let i: u64 = 0
     while i < d.len() {
         let c = d[i]
@@ -446,7 +475,7 @@ fn rebuild(d: [u8]) -> Xref {
                         }
                         if n < MAX_OBJECTS {
                             x.locs[n] = .At(i)
-                            x.gens[n] = gen.to_u32()
+                            x.gens[n] = gen_of(gen)
                         }
                         let q = p
                         let o = parse_value(d, mut q, true) catch { _ => Obj.Null }
@@ -455,13 +484,13 @@ fn rebuild(d: [u8]) -> Xref {
                                 if t.is_name("ObjStm") { stms.push((n, p)) }
                                 if t.is_name("XRef") { merge_trailer(mut x.trailer, m) }
                                 if t.is_name("Catalog") && !x.trailer.has("Root") {
-                                    x.trailer.set("Root", .Ref(n.to_u32(), gen.to_u32()))
+                                    x.trailer.set("Root", .Ref(n.to_u32(), gen_of(gen)))
                                 }
                             }
                             // Skip binary stream data.
                             let r = q
                             if eat_word(d, mut r, "stream") {
-                                q = find_bytes(d, r, "endstream")
+                                q = stream_end(d, r, m, mut ahead)
                             }
                             i = std.num.max(q, p)
                             continue
@@ -517,26 +546,6 @@ priv fn merge_trailer(mut into: Dict, m: Dict) {
     for k in ["Root", "Info", "ID", "Encrypt"] {
         if m.get(k) is .Some(v) { into.set(k, v.to_owned()) }
     }
-}
-
-/// After a rebuild: if `/Root` is unusable, take any catalog, else any page tree root.
-priv fn find_root(mut d: Doc) {
-    if has_catalog(d) { return }
-    let cat: u64 = 0
-    let pages: u64 = 0
-    for i in 1..std.num.max(d.objs.len(), 1) {
-        if d.objs[i] is .Dict(m) {
-            let t: view str = match m.get("Type") { .Some(x) => x.name_str(), .None => "" }
-            if t == "Catalog" { cat = i }
-            if t == "Pages" && !m.has("Parent") { pages = i }
-        }
-    }
-    if cat > 0 { d.trailer.set("Root", .Ref(cat.to_u32(), 0)) }
-    if has_catalog(d) || pages == 0 { return }
-    let c = Dict.typed("Catalog")
-    c.set("Pages", .Ref(pages.to_u32(), 0))
-    let id = d.add(.Dict(move c))
-    d.trailer.set("Root", id.obj())
 }
 
 /// Reads an FDF file's objects. The result has no pages; the form data is `/Root /FDF`.
