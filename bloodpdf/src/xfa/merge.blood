@@ -1,0 +1,496 @@
+/// Joins the template and the data into the form that is shown.
+namespace bloodpdf.xfa
+
+/// The containers of a part of the template in order, to be searched for one that has data.
+struct Walk { list: Vec<u32>, ends: Vec<u64>, at: u64 }
+
+/// What was found for a container of the template.
+struct Match { data: u32, own: bool, how: str }
+
+fn Dom.walk(d: Dom, n: u32) -> Walk {
+    let w = Walk { list: [], ends: [], at: 0 }
+    d.walk_into(n, mut w)
+    w
+}
+
+fn Dom.walk_into(d: Dom, n: u32, mut w: Walk) {
+    let i = w.list.len()
+    w.list.push(n)
+    w.ends.push(0)
+    for c in d.nodes[n.to_u64()].kids { if d.is_container(c) { d.walk_into(c, mut w) } }
+    w.ends[i] = w.list.len()
+}
+
+/// Makes the form anew from the template and the data.
+pub fn Dom.merge(mut d: Dom) {
+    d.want_data()
+    for n in d.all(d.datasets) { d.nodes[n.to_u64()].shown = [] }
+    for c in d.kids(d.form) { d.detach(c) }
+    let top = d.record()
+    let from = NIL
+    if top != NIL { for c in d.children(d.template, "subform") { if from == NIL && d.name(c) == d.name(top) { from = c } } }
+    if from == NIL { from = d.child(d.template, "subform") ?? return }
+    let root = d.clone_part(d.form, from, false)
+    if top == NIL {
+        top = d.add(.Data, "dataGroup")
+        let s = d.name(from)
+        d.nodes[top.to_u64()].name = if s == "" { "form" } else { s }
+        d.insert_at(d.data, top, 0)
+    }
+    d.bind(root, top, true)
+    let globals: Map<str, u32> = Map.new()
+    for c in d.kids(from) { if d.is_plain_part(c, true) { let _ = d.clone_part(root, c, true) } else if d.is_container(c) { let _ = d.make(c, root, top, false, true, mut globals) } }
+    d.settle(root, d.data, false, false, mut globals, 0)
+    d.settle(root, d.data, true, false, mut globals, 0)
+}
+
+/// Parts that go into the form as they are.
+fn Dom.is_plain_part(d: Dom, c: u32, managed: bool) -> bool {
+    match d.nodes[c.to_u64()].tag {
+        "occur" => !managed
+        "proto" | "instanceManager" => false
+        "pageSet" | "variables" => true
+        _ => !d.is_container(c)
+    }
+}
+
+fn Dom.clone_part(mut d: Dom, p: u32, t: u32, deep: bool) -> u32 {
+    if deep {
+        let n = d.double(t, .Form)
+        d.append(p, n)
+        return n
+    }
+    let x = d.nodes[t.to_u64()].clone()
+    x.kids = []
+    x.up = NIL
+    x.packet = .Form
+    x.source = t
+    x.data = NIL
+    x.shown = []
+    d.nodes.push(x)
+    let n = d.nodes.len().to_u32() - 1
+    d.append(p, n)
+    n
+}
+
+/// How often a part may be there: at least, at most (-1 for no end) and at first.
+pub fn Dom.occurs(d: Dom, n: u32) -> (i64, i64, i64) {
+    let o = NIL
+    if d.is(n, "occur") { o = n } else { o = d.child(n, "occur") ?? return (1, 1, 1) }
+    let least = if d.own_attr(o, "min") is .Some(_) { d.count(o, "min") } else { 1 }
+    if least < 0 { least = 1 }
+    let most = if d.own_attr(o, "max") is .Some(_) { d.count(o, "max") } else { std.num.max(least, 1) }
+    if d.own_attr(o, "max") is .None && d.own_attr(o, "min") is .None { most = 1 }
+    if most >= 0 && most < least { most = least }
+    let first = if d.own_attr(o, "initial") is .Some(_) { d.count(o, "initial") } else { least }
+    (least, most, std.num.max(first, least))
+}
+
+const ONCE: (i64, i64, i64) = (1, 1, 1)
+const MOST_NODES: u64 = 3_000_000
+
+fn Dom.make(mut d: Dom, t: u32, p: u32, scope: u32, once: bool, merge: bool, mut globals: Map<str, u32>) -> u32 {
+    match d.nodes[t.to_u64()].tag {
+        "area" | "pageArea" | "subform" | "subformSet" => d.make_group(t, p, scope, once, merge, mut globals)
+        "contentArea" | "draw" | "exclGroup" | "field" => d.make_field(t, p, scope, merge, mut globals)
+        _ => NIL
+    }
+}
+
+fn Dom.make_field(mut d: Dom, t: u32, p: u32, scope: u32, merge: bool, mut globals: Map<str, u32>) -> u32 {
+    let n = d.clone_part(p, t, false)
+    for c in d.kids(t) { if d.is_plain_part(c, true) { let _ = d.clone_part(n, c, true) } else if d.is(t, "exclGroup") && d.is(c, "field") { let _ = d.make_field(c, n, NIL, false, mut globals) } }
+    if merge && scope != NIL && !(d.is(t, "draw") || d.is(t, "contentArea")) {
+        let w = d.walk(t)
+        let m = d.match_data(t, scope, true, mut w, mut globals)
+        if m.data != NIL { d.bind(n, m.data, true) }
+    } else { d.ready(n) }
+    n
+}
+
+/// Fills one copy of a group.
+fn Dom.fill_group(mut d: Dom, t: u32, n: u32, scope: u32, managed: bool, merge: bool, mut globals: Map<str, u32>) {
+    for c in d.kids(t) {
+        if d.nodes.len() > MOST_NODES { return }
+        if d.is_plain_part(c, managed) { let _ = d.clone_part(n, c, true) } else if d.is_container(c) { let _ = d.make(c, n, scope, false, merge, mut globals) }
+    }
+}
+
+fn Dom.make_group(mut d: Dom, t: u32, p: u32, scope: u32, once: bool, merge: bool, mut globals: Map<str, u32>) -> u32 {
+    let tag = d.tag(t)
+    let managed = !d.is(p, "area")
+    let single = once
+    let sub = tag is "subform" | "subformSet"
+    if !once && sub && managed {
+        let m = d.add(.Form, "instanceManager")
+        d.set_attr(m, "name", "_${d.name(t)}")
+        d.nodes[m.to_u64()].source = t
+        if d.child(t, "occur") is .Some(o) { let _ = d.clone_part(m, o, true) }
+        d.append(p, m)
+        if d.is(p, "pageArea") { single = true }
+    }
+    let (least, most, first) = if !single && sub { d.occurs(t) } else { ONCE }
+    let relation = if tag == "subformSet" { d.attr(t, "relation") } else { "ordered" }
+    let made: i64 = 0
+    let result = NIL
+    let above: str = ""
+    if merge && most != 0 {
+        let w = d.walk(t)
+        if tag is "subformSet" | "area" { w.at = 1 } else {
+            let row: Vec<(u32, u32)> = []
+            while (most < 0 || made < most) && d.nodes.len() < MOST_NODES {
+                let m = d.match_data(t, scope, false, mut w, mut globals)
+                if m.data == NIL || !m.own { break }
+                above = m.how.clone()
+                let n = d.clone_part(p, t, false)
+                if result == NIL { result = n }
+                d.bind(n, m.data, true)
+                row.push((n, m.data))
+                made += 1
+            }
+            for r in row { d.fill_group(t, r.0, r.1, managed, true, mut globals) }
+        }
+        while (most < 0 || made < most) && d.nodes.len() < MOST_NODES {
+            let m = d.match_data(t, scope, false, mut w, mut globals)
+            if m.data == NIL || (m.how == "dataRef" && above == "dataRef") { break }
+            let before = d.bound(scope)
+            let n = d.clone_part(p, t, false)
+            if result == NIL { result = n }
+            made += 1
+            if relation == "ordered" { d.fill_group(t, n, scope, managed, true, mut globals) } else { d.fill_by_data(t, n, scope, managed, relation == "choice", mut globals) }
+            // An endless repeat must use up data each time.
+            if most < 0 && d.bound(scope) == before { break }
+        }
+    }
+    let need = if made == 0 { first } else { least }
+    while made < need && d.nodes.len() < MOST_NODES {
+        let n = d.clone_part(p, t, false)
+        if result == NIL { result = n }
+        let found = false
+        for c in d.kids(t) {
+            if d.is_plain_part(c, managed) { let _ = d.clone_part(n, c, true) } else if d.is_container(c) {
+                if found && relation == "choice" { continue }
+                let _ = d.make(c, n, scope, false, merge, mut globals)
+                found = true
+            }
+        }
+        made += 1
+    }
+    result
+}
+
+fn Dom.bound(d: Dom, scope: u32) -> u64 {
+    if scope == NIL { return 0 }
+    let n: u64 = 0
+    for c in d.all(scope) { n += d.nodes[c.to_u64()].shown.len() }
+    n
+}
+
+/// For a set whose members come as the data has them.
+fn Dom.fill_by_data(mut d: Dom, t: u32, n: u32, scope: u32, managed: bool, one: bool, mut globals: Map<str, u32>) {
+    let hits: Vec<(u32, u32)> = []
+    let rest: Vec<u32> = []
+    for c in d.kids(t) {
+        if d.is_plain_part(c, managed) {
+            let _ = d.clone_part(n, c, true)
+            continue
+        }
+        if !d.is_container(c) { continue }
+        let w = d.walk(c)
+        let m = d.match_data(c, scope, false, mut w, mut globals)
+        if m.data == NIL { rest.push(c) } else { hits.push((c, m.data)) }
+    }
+    let order: Vec<u32> = []
+    for k in d.kids(scope) { for h in hits { if h.1 == k && !order.contains(h.0) { order.push(h.0) } } }
+    for h in hits { if !order.contains(h.0) { order.push(h.0) } }
+    if one {
+        if order.len() > 0 { let _ = d.make(order[0], n, scope, false, true, mut globals) }
+        return
+    }
+    for c in order { let _ = d.make(c, n, scope, false, true, mut globals) }
+    for c in rest { let _ = d.make(c, n, scope, false, true, mut globals) }
+}
+
+/// The kind of data a container shows.
+fn Dom.data_kind(d: Dom, n: u32) -> str { if d.is(n, "subform") || d.is_multi(n) { "dataGroup" } else { "dataValue" } }
+
+fn Dom.bind_match(d: Dom, n: u32) -> str { if d.child(n, "bind") is .Some(b) { d.attr(b, "match") } else { "once" } }
+
+/// Looks for data for a container, or for the first one in it that has some.
+fn Dom.match_data(mut d: Dom, t: u32, scope: u32, force: bool, mut w: Walk, mut globals: Map<str, u32>) -> Match {
+    while w.at < w.list.len() {
+        let c = w.list[w.at]
+        if !(d.nodes[c.to_u64()].tag is "subform" | "field" | "exclGroup") || d.occurs(c).1 == 0 {
+            w.at += 1
+            continue
+        }
+        let want = d.data_kind(c)
+        let how = d.bind_match(c)
+        let hit = NIL
+        match how {
+            "none" => {}
+            "global" => if force {
+                if want == "dataValue" { hit = d.global_data(d.name(c), scope, want, mut globals) } else { hit = d.once_data(d.name(c), scope, want) }
+            }
+            "dataRef" => {
+                let b = d.child(c, "bind") ?? NIL
+                hit = d.ref_data(d.attr(b, "ref"), scope, want, force)
+                if hit == NIL {
+                    w.at = w.ends[w.at]
+                    continue
+                }
+            }
+            _ => hit = d.once_data(d.name(c), scope, want)
+        }
+        if hit != NIL { return Match { data: hit, own: c == t, how } }
+        w.at += 1
+    }
+    Match { data: NIL, own: false, how: "" }
+}
+
+fn Dom.once_data(d: Dom, name: str, scope: u32, want: str) -> u32 {
+    if name == "" { return NIL }
+    let at = scope
+    let last = NIL
+    while at != NIL && d.nodes[at.to_u64()].packet is .Data {
+        for c in d.nodes[at.to_u64()].kids {
+            let x = d.nodes[c.to_u64()]
+            if x.name == name && c != last && x.shown.len() == 0 && x.tag == want { return c }
+        }
+        last = at
+        at = d.up(at)
+    }
+    NIL
+}
+
+fn Dom.global_data(d: Dom, name: str, scope: u32, want: str, mut globals: Map<str, u32>) -> u32 {
+    if name == "" { return NIL }
+    if globals.get_view(name) is .Some(n) { return n.to_owned() }
+    let at = scope
+    while at != NIL && d.nodes[at.to_u64()].packet is .Data {
+        for c in d.all(at) {
+            let x = d.nodes[c.to_u64()]
+            if x.name == name && x.shown.len() == 0 && x.tag == want {
+                let _ = globals.insert(name.clone(), c)
+                return c
+            }
+        }
+        at = d.up(at)
+    }
+    NIL
+}
+
+fn Dom.ref_data(mut d: Dom, path: str, scope: u32, want: str, force: bool) -> u32 {
+    let h = d.resolve(scope, path, if path == "name" { INSIDE } else { EVERYWHERE })
+    if h.nodes.len() == 0 || h.attr != "" { return NIL }
+    if h.nodes.len() == 1 {
+        let n = h.nodes[0]
+        return if d.is(n, want) && (force || d.nodes[n.to_u64()].shown.len() == 0) { n } else { NIL }
+    }
+    for n in h.nodes { if d.nodes[n.to_u64()].shown.len() == 0 { return if d.is(n, want) { n } else { NIL } } }
+    NIL
+}
+
+/// Follows a path through data, adding what is missing. Tells whether the end was there already.
+fn Dom.make_path(mut d: Dom, scope: u32, path: str, want: str) -> Option<(u32, bool)> {
+    let steps = parse_som(path)?
+    let at = scope
+    let there = true
+    for i in 0..steps.len() {
+        let st = steps[i]
+        if st.name.starts_with("$") || st.name.starts_with("!") || (st.name is "xfa" | "datasets" | "data" && i < 2) {
+            let h = d.step(at, st, i, INSIDE, scope, 0)
+            if h.nodes.len() == 0 { return .None }
+            at = h.nodes[0]
+            continue
+        }
+        if st.name == "" || st.name.starts_with("#") || !(d.nodes[at.to_u64()].packet is .Data) { return .None }
+        let same: Vec<u32> = []
+        for c in d.kids(at) { if d.name(c) == st.name { same.push(c) } }
+        let index: u64 = 0
+        let every = st.index == "[*]"
+        if st.index != "" && !every {
+            let (v, _) = number_at(st.index, 1)
+            index = std.num.clamp(v, 0.0, 1000.0).to_u64()
+        }
+        let last = i + 1 == steps.len()
+        if every && last { index = same.len() }
+        if index < same.len() {
+            at = same[index]
+            continue
+        }
+        there = false
+        let made = at
+        for _ in same.len()..index + 1 {
+            made = d.add(.Data, if last { want.clone() } else { "dataGroup" })
+            d.nodes[made.to_u64()].name = st.name.clone()
+            d.append(at, made)
+        }
+        at = made
+    }
+    .Some((at, there))
+}
+
+/// Ties a container to its data. The value goes to the form, or the other way.
+fn Dom.bind(mut d: Dom, n: u32, data: u32, to_form: bool) {
+    d.nodes[n.to_u64()].data = data
+    if !d.nodes[data.to_u64()].shown.contains(n) { d.nodes[data.to_u64()].shown.push(n) }
+    if !(d.nodes[n.to_u64()].tag is "field" | "exclGroup") { return }
+    d.ready(n)
+    if to_form { d.show_data(n) } else { d.start_data(n) }
+}
+
+/// Data for what has none: made where the container stands. `refs` is the second round, for paths.
+fn Dom.settle(mut d: Dom, n: u32, scope: u32, refs: bool, below: bool, mut globals: Map<str, u32>, depth: u64) {
+    if depth > 300 { return }
+    let tag = d.tag(n)
+    let data = d.nodes[n.to_u64()].data
+    let inside = below
+    let go = true
+    if tag is "subform" | "exclGroup" | "field" {
+        let want = d.data_kind(n)
+        let how = d.bind_match(n)
+        let round = !refs || below
+        match how {
+            "none" => if round { d.ready(n) }
+            "global" => if round && d.name(n) != "" && data == NIL {
+                let g = globals.get(d.name(n)) ?? NIL
+                if g == NIL {
+                    g = d.add(.Data, want)
+                    d.nodes[g.to_u64()].name = d.name(n)
+                    d.append(d.record(), g)
+                    let _ = globals.insert(d.name(n), g)
+                    d.bind(n, g, false)
+                } else { d.bind(n, g, true) }
+                data = g
+            }
+            "dataRef" => {
+                go = refs
+                inside = true
+                if data == NIL && refs {
+                    let b = d.child(n, "bind") ?? NIL
+                    if d.make_path(scope, d.attr(b, "ref"), want) is .Some(x) {
+                        data = x.0
+                        d.bind(n, data, x.1)
+                    } else { d.ready(n) }
+                }
+            }
+            _ => if round {
+                if data == NIL {
+                    if d.name(n) != "" && !(tag == "subform" && d.attr(n, "scope") == "none") {
+                        data = d.add(.Data, want)
+                        d.nodes[data.to_u64()].name = d.name(n)
+                        d.append(scope, data)
+                        d.bind(n, data, false)
+                    } else { d.ready(n) }
+                } else if d.up(data) != scope && !d.holds(data, scope) { d.append(scope, data) }
+            }
+        }
+    }
+    if go && (tag is "subform" | "subformSet" | "area" | "pageArea" | "pageSet") {
+        for c in d.kids(n) { if d.is_container(c) { d.settle(c, if data != NIL { data } else { scope }, refs, inside, mut globals, depth + 1) } }
+    }
+}
+
+// Instances of repeating parts.
+
+/// The manager of a subform's instances, which stands before the first.
+pub fn Dom.manager_of(d: Dom, n: u32) -> Option<u32> {
+    let p = d.up(n)
+    if p == NIL || !(d.nodes[n.to_u64()].packet is .Form) || d.is(p, "area") { return .None }
+    let i = d.place(n)
+    while i > 0 {
+        i -= 1
+        let c = d.nodes[p.to_u64()].kids[i]
+        let x = d.nodes[c.to_u64()]
+        if x.tag is "subform" | "subformSet" && x.name != d.nodes[n.to_u64()].name { return .None }
+        if x.tag == "instanceManager" { return if x.name == "_${d.name(n)}" { .Some(c) } else { .None } }
+    }
+    .None
+}
+
+pub fn Dom.instances(d: Dom, m: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let p = d.up(m)
+    if p == NIL { return out }
+    let kids = d.nodes[p.to_u64()].kids
+    for i in d.place(m) + 1..kids.len() {
+        let x = d.nodes[kids[i].to_u64()]
+        if x.tag == "instanceManager" { break }
+        if !(x.tag is "subform" | "subformSet") { continue }
+        if "_${x.name}" != d.nodes[m.to_u64()].name { break }
+        out.push(kids[i])
+    }
+    out
+}
+
+/// Makes one more instance and puts it at a place.
+pub fn Dom.add_instance(mut d: Dom, m: u32, at: u64, merge: bool) -> Option<u32> {
+    let t = d.nodes[m.to_u64()].source
+    let p = d.up(m)
+    if t == NIL || p == NIL { return .None }
+    let now = d.instances(m)
+    let scope = NIL
+    let s = p
+    while s != NIL && scope == NIL {
+        scope = d.nodes[s.to_u64()].data
+        s = d.up(s)
+    }
+    if scope == NIL { scope = d.record() }
+    let globals: Map<str, u32> = Map.new()
+    let n = d.make(t, p, scope, true, merge, mut globals)
+    if n == NIL { return .None }
+    d.settle(n, scope, false, false, mut globals, 0)
+    d.settle(n, scope, true, false, mut globals, 0)
+    d.detach(n)
+    d.put_instance(m, n, now, at)
+    .Some(n)
+}
+
+fn Dom.put_instance(mut d: Dom, m: u32, n: u32, now: Vec<u32>, at: u64) {
+    let p = d.up(m)
+    let place = if now.len() == 0 { d.place(m) + 1 } else if at < now.len() { d.place(now[at]) } else { d.place(now[now.len() - 1]) + 1 }
+    d.insert_at(p, n, place)
+    // Its data goes to the same place among theirs.
+    let mine = d.nodes[n.to_u64()].data
+    if mine == NIL || now.len() == 0 || at >= now.len() { return }
+    let next = d.nodes[now[at].to_u64()].data
+    if next != NIL && d.up(next) != NIL && d.up(next) == d.up(mine) {
+        let q = d.up(next)
+        d.detach(mine)
+        d.insert_at(q, mine, d.place(next))
+    }
+}
+
+pub fn Dom.move_instance(mut d: Dom, m: u32, from: u64, to: u64) {
+    let now = d.instances(m)
+    if from >= now.len() || to >= now.len() || from == to { return }
+    let n = now[from]
+    d.detach(n)
+    let rest: Vec<u32> = []
+    for x in now { if x != n { rest.push(x) } }
+    d.put_instance(m, n, rest, to)
+    if to >= rest.len() {
+        let mine = d.nodes[n.to_u64()].data
+        let last = d.nodes[rest[rest.len() - 1].to_u64()].data
+        if mine != NIL && last != NIL && d.up(mine) != NIL && d.up(mine) == d.up(last) {
+            let q = d.up(last)
+            d.detach(mine)
+            d.insert_at(q, mine, d.place(last) + 1)
+        }
+    }
+}
+
+/// Takes an instance out, with the data that only it shows.
+pub fn Dom.remove_instance(mut d: Dom, n: u32) {
+    d.detach(n)
+    for c in d.all(n) {
+        let x = d.nodes[c.to_u64()].data
+        if x == NIL { continue }
+        let kept: Vec<u32> = []
+        for s in d.nodes[x.to_u64()].shown { if s != c { kept.push(s) } }
+        if kept.len() == 0 { d.detach(x) }
+        d.nodes[x.to_u64()].shown = kept
+        d.nodes[c.to_u64()].data = NIL
+    }
+}

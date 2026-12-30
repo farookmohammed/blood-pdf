@@ -1,0 +1,283 @@
+namespace bloodpdf.xfa
+
+/// An element or a run of text, in the order of the file.
+pub struct Markup {
+    /// The qualified name; empty for text.
+    pub name: str
+    pub attrs: Vec<(str, str)>
+    pub kids: Vec<Markup>
+    pub text: str
+}
+
+pub fn Markup.of_text(move s: str) -> Markup { Markup { name: "", attrs: [], kids: [], text: s } }
+
+/// The name without its prefix.
+pub fn local_name(s: str) -> str {
+    let at = std.text.find(s, ":") ?? return s.clone()
+    s[at + 1..].clone()
+}
+
+pub fn Markup.attr(m: Markup, key: str) -> Option<str> {
+    for a in m.attrs { if a.0 == key { return .Some(a.1.clone()) } }
+    .None
+}
+
+/// All the text inside.
+pub fn Markup.all_text(m: Markup) -> str {
+    if m.name == "" { return m.text.clone() }
+    let s: str = ""
+    for k in m.kids { s.push(k.all_text()) }
+    s
+}
+
+priv struct Reader { s: Vec<u8>, at: u64 }
+
+fn Reader.more(r: Reader) -> bool { r.at < r.s.len() }
+fn Reader.has(r: Reader, t: str) -> bool {
+    let b: [u8] = t
+    r.at + b.len() <= r.s.len() && r.s[r.at..r.at + b.len()] == b
+}
+
+/// The text up to a mark, which is passed too.
+fn Reader.until(mut r: Reader, t: str) -> str {
+    let b: [u8] = t
+    let from = r.at
+    while r.at < r.s.len() {
+        if r.has(t) {
+            let s = std.text.from_utf8_lossy(r.s[from..r.at])
+            r.at += b.len()
+            return s
+        }
+        r.at += 1
+    }
+    std.text.from_utf8_lossy(r.s[from..])
+}
+
+fn is_blank(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+fn Reader.blanks(mut r: Reader) { while r.at < r.s.len() && is_blank(r.s[r.at]) { r.at += 1 } }
+
+fn Reader.word(mut r: Reader) -> str {
+    let from = r.at
+    while r.at < r.s.len() && !is_blank(r.s[r.at]) && r.s[r.at] != 61 && r.s[r.at] != 62 && r.s[r.at] != 47 { r.at += 1 }
+    std.text.from_utf8_lossy(r.s[from..r.at])
+}
+
+fn hex_of(s: str, base: u32) -> u32 {
+    let n: u32 = 0
+    for c in s.chars() {
+        let v: u32 = c
+        let d: u32 = if v >= 48 && v <= 57 { v - 48 } else if v >= 97 && v <= 102 { v - 87 } else if v >= 65 && v <= 70 { v - 55 } else { 99 }
+        if d >= base || n > 0x10FFFF { return 0 }
+        n = n * base + d
+    }
+    n
+}
+
+fn unescape(s: str) -> str {
+    if !s.contains("&") { return s.replace("\r\n", "\n") }
+    let out: str = ""
+    let first = true
+    for part in s.replace("\r\n", "\n").split("&") {
+        if first {
+            out.push(part)
+            first = false
+            continue
+        }
+        let end = std.text.find(part, ";") ?? 99
+        if end > 10 {
+            out.push("&")
+            out.push(part)
+            continue
+        }
+        let n = part[..end]
+        match n {
+            "lt" => out.push("<")
+            "gt" => out.push(">")
+            "amp" => out.push("&")
+            "quot" => out.push("\"")
+            "apos" => out.push("'")
+            "nbsp" => out.push("\u{A0}")
+            _ => {
+                let v = if n.starts_with("#x") || n.starts_with("#X") { hex_of(n[2..], 16) } else if n.starts_with("#") { hex_of(n[1..], 10) } else { 0 }
+                if v == 0 {
+                    out.push("&")
+                    out.push(n)
+                    out.push(";")
+                } else { bloodpdf.push_cp(mut out, v) }
+            }
+        }
+        out.push(part[end + 1..])
+    }
+    out
+}
+
+/// Reads XML leniently: what doesn't close is closed, and what makes no sense is left out.
+/// The answer is a nameless element with everything in it.
+pub fn read_markup(data: [u8]) -> Markup {
+    let r = Reader { s: data.to_vec(), at: 0 }
+    let open: Vec<Markup> = [Markup { name: "", attrs: [], kids: [], text: "" }]
+    let text: str = ""
+    while r.more() {
+        if r.s[r.at] != 60 {
+            let from = r.at
+            while r.at < r.s.len() && r.s[r.at] != 60 { r.at += 1 }
+            text.push(unescape(std.text.from_utf8_lossy(r.s[from..r.at])))
+            continue
+        }
+        if r.has("<![CDATA[") {
+            r.at += 9
+            text.push(r.until("]]>"))
+            continue
+        }
+        if r.has("<!--") {
+            r.at += 4
+            let _ = r.until("-->")
+            continue
+        }
+        if text != "" {
+            let n = open.len() - 1
+            open[n].kids.push(Markup.of_text(text))
+            text = ""
+        }
+        if r.has("<?") {
+            let _ = r.until("?>")
+            continue
+        }
+        if r.has("<!") {
+            let depth: u64 = 0
+            while r.more() {
+                let c = r.s[r.at]
+                r.at += 1
+                if c == 91 { depth += 1 }
+                if c == 93 && depth > 0 { depth -= 1 }
+                if c == 62 && depth == 0 { break }
+            }
+            continue
+        }
+        if r.has("</") {
+            r.at += 2
+            let n = r.word()
+            let _ = r.until(">")
+            // Close up to the element of that name, if one is open.
+            let at: u64 = 0
+            for i in 1..open.len() { if open[i].name == n { at = i } }
+            if at > 0 { while open.len() > at { close_last(mut open) } }
+            continue
+        }
+        r.at += 1
+        let m = Markup { name: r.word(), attrs: [], kids: [], text: "" }
+        let ends = false
+        while r.more() {
+            r.blanks()
+            if !r.more() { break }
+            if r.s[r.at] == 62 {
+                r.at += 1
+                break
+            }
+            if r.s[r.at] == 47 {
+                ends = r.at + 1 < r.s.len() && r.s[r.at + 1] == 62
+                r.at += 1
+                continue
+            }
+            let k = r.word()
+            r.blanks()
+            let v: str = ""
+            if r.more() && r.s[r.at] == 61 {
+                r.at += 1
+                r.blanks()
+                if r.has("\"") {
+                    r.at += 1
+                    v = r.until("\"")
+                } else if r.has("'") {
+                    r.at += 1
+                    v = r.until("'")
+                } else { v = r.word() }
+            } else if k == "" { r.at += 1 }
+            if k != "" { m.attrs.push((k, unescape(v))) }
+        }
+        if m.name == "" { continue }
+        if open.len() > 500 { ends = true }
+        open.push(m)
+        if ends { close_last(mut open) }
+    }
+    if text != "" {
+        let n = open.len() - 1
+        open[n].kids.push(Markup.of_text(text))
+    }
+    while open.len() > 1 { close_last(mut open) }
+    open.remove(0) ?? Markup.of_text("")
+}
+
+fn close_last(mut open: Vec<Markup>) {
+    if (try open.pop()) is .Ok(m) {
+        let n = open.len() - 1
+        open[n].kids.push(m)
+    }
+}
+
+pub fn escape_text(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#xD;") }
+pub fn escape_attr(s: str) -> str { escape_text(s).replace("\"", "&quot;").replace("\n", "&#xA;") }
+
+pub fn write_markup(mut out: str, m: Markup) {
+    if m.name == "" {
+        if m.text != "" { out.push(escape_text(m.text)) }
+        for k in m.kids { write_markup(mut out, k) }
+        return
+    }
+    out.push("<${m.name}")
+    for a in m.attrs { out.push(" ${a.0}=\"${escape_attr(a.1)}\"") }
+    if m.kids.len() == 0 {
+        out.push("/>")
+        return
+    }
+    out.push(">")
+    for k in m.kids { write_markup(mut out, k) }
+    out.push("</${m.name}>")
+}
+
+pub fn trimmed(s: str) -> str {
+    let b: [u8] = s
+    std.text.from_utf8_lossy(std.bytes.trim_ascii(b))
+}
+
+/// Whether an element is rich text, by its namespace or name.
+pub fn Markup.is_rich(m: Markup) -> bool {
+    let xhtml = m.name.starts_with("xhtml:")
+    if m.attr("xmlns") is .Some(v) { return v.contains("www.w3.org/1999/xhtml") }
+    xhtml || local_name(m.name) is "body" | "html"
+}
+
+/// Rich text with its paragraphs and breaks as line ends.
+pub fn Markup.plain(m: Markup) -> str {
+    let s: str = ""
+    plain_into(m, mut s, false)
+    s
+}
+
+fn plain_into(m: Markup, mut out: str, spaces: bool) {
+    if m.name == "" {
+        if spaces { out.push(m.text) } else {
+            // Runs of blanks are one.
+            let gap = false
+            for c in m.text.chars() {
+                let v: u32 = c
+                if v == 32 || (v >= 9 && v <= 13) { gap = true } else {
+                    if gap && !out.ends_with("\n") && out != "" { out.push(" ") }
+                    gap = false
+                    out.push_char(c)
+                }
+            }
+            if gap && !out.ends_with("\n") && out != "" { out.push(" ") }
+        }
+        return
+    }
+    let n = local_name(m.name)
+    let keep = spaces
+    if m.attr("style") is .Some(st) { if st.contains("xfa-spacerun:yes") { keep = true } }
+    if n == "br" {
+        out.push("\n")
+        return
+    }
+    if n is "p" | "li" | "div" { if out != "" && !out.ends_with("\n") { out.push("\n") } }
+    for k in m.kids { plain_into(k, mut out, keep) }
+}

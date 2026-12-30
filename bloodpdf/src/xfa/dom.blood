@@ -1,0 +1,354 @@
+/// The tree of an XFA form: its packets, the template, the data and the form made of the two.
+namespace bloodpdf.xfa
+
+pub const NIL: u32 = 0xFFFF_FFFF
+
+pub enum Packet { Xdp, Template, Form, Data, Config, Locale, Other }
+
+pub struct Node {
+    /// The element's name in the schema, such as `field`, `dataGroup` or `#text`.
+    pub tag: str
+    pub kind: u32
+    pub packet: Packet
+    pub name: str
+    pub attrs: Vec<(str, str)>
+    /// The content of what holds text.
+    pub text: str
+    /// Rich text or XML as it was written, for content that isn't plain.
+    pub rich: Option<Markup>
+    pub kids: Vec<u32>
+    pub up: u32
+    /// The part of the template a node of the form was made from.
+    pub source: u32
+    /// The data a node of the form shows, and the nodes of the form that show data.
+    pub data: u32
+    pub shown: Vec<u32>
+    /// The qualified name and namespace in the file, for data and unknown packets.
+    pub qname: str
+    pub ns: str
+    /// An attribute of a data element.
+    pub meta: bool
+    pub nothing: bool
+}
+
+pub struct Dom {
+    pub schema: Schema
+    pub nodes: Vec<Node>
+    /// The nodes for `xfa`, `xfa.template` and so on; `NIL` when there's none.
+    pub root: u32
+    pub template: u32
+    pub form: u32
+    pub datasets: u32
+    pub data: u32
+    pub config: u32
+    pub locales: u32
+    /// `xfa.host`, `xfa.event` and so on, which are in no packet.
+    pub parts: Map<str, u32>
+    /// Where the packets came from: names and markup of what isn't understood.
+    pub head: Markup
+}
+
+pub fn Dom.kind(d: Dom, n: u32) -> view Kind { d.schema.kinds[d.nodes[n.to_u64()].kind.to_u64()] }
+
+pub fn Dom.tag(d: Dom, n: u32) -> str { d.nodes[n.to_u64()].tag.clone() }
+pub fn Dom.name(d: Dom, n: u32) -> str { d.nodes[n.to_u64()].name.clone() }
+pub fn Dom.kids(d: Dom, n: u32) -> Vec<u32> { d.nodes[n.to_u64()].kids.clone() }
+pub fn Dom.up(d: Dom, n: u32) -> u32 { d.nodes[n.to_u64()].up }
+pub fn Dom.is(d: Dom, n: u32, tag: str) -> bool { d.nodes[n.to_u64()].tag == tag }
+pub fn Dom.sort(d: Dom, n: u32) -> str { d.kind(n).sort.clone() }
+pub fn Dom.is_container(d: Dom, n: u32) -> bool { d.kind(n).sort == "ContainerNode" }
+
+pub fn Dom.add(mut d: Dom, packet: Packet, tag: str) -> u32 {
+    let k: u32 = 0
+    if d.schema.by_name.get_view(tag) is .Some(i) { k = i.to_owned() }
+    d.nodes.push(Node {
+        tag: tag.clone(), kind: k, packet: packet.clone(), name: "", attrs: [], text: "", rich: .None, kids: [], up: NIL, source: NIL, data: NIL, shown: [],
+        qname: "", ns: "", meta: false, nothing: false
+    })
+    d.nodes.len().to_u32() - 1
+}
+
+fn cp(p: Packet) -> Packet { p.clone() }
+
+pub fn Dom.append(mut d: Dom, p: u32, c: u32) { d.insert_at(p, c, d.nodes[p.to_u64()].kids.len()) }
+
+pub fn Dom.insert_at(mut d: Dom, p: u32, c: u32, at: u64) {
+    d.detach(c)
+    let n = std.num.min(at, d.nodes[p.to_u64()].kids.len())
+    let _ = try d.nodes[p.to_u64()].kids.insert(n, c)
+    d.nodes[c.to_u64()].up = p
+}
+
+pub fn Dom.place(d: Dom, c: u32) -> u64 {
+    let p = d.up(c)
+    if p == NIL { return 0 }
+    for i in 0..d.nodes[p.to_u64()].kids.len() { if d.nodes[p.to_u64()].kids[i] == c { return i } }
+    0
+}
+
+pub fn Dom.detach(mut d: Dom, c: u32) {
+    let p = d.up(c)
+    if p == NIL { return }
+    let i = d.place(c)
+    if i < d.nodes[p.to_u64()].kids.len() && d.nodes[p.to_u64()].kids[i] == c { let _ = try d.nodes[p.to_u64()].kids.remove(i) }
+    d.nodes[c.to_u64()].up = NIL
+}
+
+/// Whether `a` is `b` or above it.
+pub fn Dom.holds(d: Dom, a: u32, b: u32) -> bool {
+    let at = b
+    while at != NIL {
+        if at == a { return true }
+        at = d.up(at)
+    }
+    false
+}
+
+/// The value of an attribute that is written out.
+pub fn Dom.own_attr(d: Dom, n: u32, key: str) -> Option<str> {
+    let x = d.nodes[n.to_u64()]
+    if key == "name" { return if x.name != "" { .Some(x.name.clone()) } else { .None } }
+    for a in x.attrs { if a.0 == key { return .Some(a.1.clone()) } }
+    .None
+}
+
+/// The value of an attribute, or its default.
+pub fn Dom.attr(d: Dom, n: u32, key: str) -> str {
+    if d.own_attr(n, key) is .Some(v) { return v }
+    if d.kind(n).spec(key) is .Some(s) { s.value } else { "" }
+}
+
+pub fn Dom.set_attr(mut d: Dom, n: u32, key: str, v: str) {
+    let i = n.to_u64()
+    if key == "name" {
+        d.nodes[i].name = v.clone()
+        return
+    }
+    for k in 0..d.nodes[i].attrs.len() { if d.nodes[i].attrs[k].0 == key {
+        d.nodes[i].attrs[k].1 = v.clone()
+        return
+    } }
+    d.nodes[i].attrs.push((key.clone(), v.clone()))
+}
+
+pub fn Dom.drop_attr(mut d: Dom, n: u32, key: str) {
+    let kept: Vec<(str, str)> = []
+    for a in d.nodes[n.to_u64()].attrs { if a.0 != key { kept.push(a.clone()) } }
+    d.nodes[n.to_u64()].attrs = kept
+}
+
+/// The first child of a kind.
+pub fn Dom.child(d: Dom, n: u32, tag: str) -> Option<u32> {
+    if n == NIL { return .None }
+    for c in d.nodes[n.to_u64()].kids { if d.nodes[c.to_u64()].tag == tag { return .Some(c) } }
+    .None
+}
+
+pub fn Dom.children(d: Dom, n: u32, tag: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if n == NIL { return out }
+    for c in d.nodes[n.to_u64()].kids { if d.nodes[c.to_u64()].tag == tag { out.push(c) } }
+    out
+}
+
+/// Follows children by kind, as in `ui/textEdit/margin`.
+pub fn Dom.path(d: Dom, n: u32, path: str) -> Option<u32> {
+    let at = n
+    for w in path.split("/") { at = d.child(at, w)? }
+    .Some(at)
+}
+
+/// A property element, made when it's missing and allowed.
+pub fn Dom.want(mut d: Dom, n: u32, tag: str, index: u64) -> Option<u32> {
+    let p = d.kind(n).prop(tag)?
+    if index >= p.max { return .None }
+    let have = d.children(n, tag)
+    if index < have.len() { return .Some(have[index]) }
+    let made = NIL
+    for i in have.len()..index + 1 {
+        if p.one_of {
+            // It takes the place of the others.
+            let others: Vec<str> = []
+            for q in d.kind(n).props { if q.one_of { others.push(q.name.clone()) } }
+            for c in d.kids(n) { for o in others { if d.is(c, o) {
+                d.detach(c)
+                break
+            } } }
+        }
+        made = d.add(cp(d.nodes[n.to_u64()].packet), tag)
+        d.append(n, made)
+    }
+    .Some(made)
+}
+
+/// The one of several exclusive children that is there, such as what a `ui` or `value` holds.
+pub fn Dom.chosen(d: Dom, n: u32) -> Option<u32> {
+    if n == NIL { return .None }
+    for c in d.kids(n) { if d.kind(n).prop(d.nodes[c.to_u64()].tag) is .Some(p) { if p.one_of { return .Some(c) } } }
+    .None
+}
+
+/// Whether an element is a property of the one it's in, not one of its members.
+pub fn Dom.is_property(d: Dom, c: u32) -> bool {
+    let p = d.up(c)
+    if p == NIL { return false }
+    d.kind(p).prop(d.nodes[c.to_u64()].tag) is .Some(_)
+}
+
+/// Names below these can be used as if they were in the element above.
+pub fn Dom.is_clear(d: Dom, n: u32) -> bool {
+    let x = d.nodes[n.to_u64()]
+    x.tag is "subformSet" | "area" | "proto" || (x.name == "" && !(x.packet is .Data) && d.kind(n).sort == "ContainerNode")
+}
+
+/// The text of what holds text: a value's content, a data value, a script.
+pub fn Dom.content(d: Dom, n: u32) -> Option<str> {
+    let x = d.nodes[n.to_u64()]
+    match d.kind(n).sort {
+        "ContainerNode" => {
+            if x.tag == "exclGroup" { return d.own_attr(n, "value") }
+            let v = d.child(n, "value")?
+            if d.nodes[v.to_u64()].kids.len() == 0 { return .None }
+            d.content(d.nodes[v.to_u64()].kids[0])
+        }
+        "ContentNode" => {
+            for c in x.kids { if d.nodes[c.to_u64()].tag.starts_with("#") { return .Some(d.nodes[c.to_u64()].text.clone()) } }
+            .Some("")
+        }
+        "NodeC" | "NodeV" | "TextNode" => .Some(x.text.clone())
+        _ => if x.tag == "dataValue" { .Some(d.data_text(n)) } else { .None }
+    }
+}
+
+/// A data value with its inner elements' text in order.
+fn Dom.data_text(d: Dom, n: u32) -> str {
+    let s = d.nodes[n.to_u64()].text.clone()
+    for c in d.nodes[n.to_u64()].kids { if !d.nodes[c.to_u64()].meta { s.push(d.data_text(c)) } }
+    s
+}
+
+/// Puts text into what holds text, making the element for it.
+pub fn Dom.set_text(mut d: Dom, n: u32, s: str) {
+    let i = n.to_u64()
+    if d.kind(n).sort == "ContentNode" {
+        for c in d.kids(n) { if d.nodes[c.to_u64()].tag.starts_with("#") {
+            d.nodes[c.to_u64()].text = s.clone()
+            d.nodes[c.to_u64()].rich = .None
+            return
+        } }
+        let t = d.add(cp(d.nodes[i].packet), if d.attr(n, "contentType") == "text/xml" { "#xml" } else { "#text" })
+        d.nodes[t.to_u64()].text = s.clone()
+        d.append(n, t)
+        return
+    }
+    d.nodes[i].text = s.clone()
+    d.nodes[i].rich = .None
+    d.nodes[i].nothing = false
+    if d.nodes[i].tag == "dataValue" { for c in d.kids(n) { if !d.nodes[c.to_u64()].meta { d.detach(c) } } }
+}
+
+/// Copies an element with everything in it.
+pub fn Dom.double(mut d: Dom, n: u32, packet: Packet) -> u32 {
+    let x = d.nodes[n.to_u64()].clone()
+    let kids = std.mem.replace(mut x.kids, [])
+    x.up = NIL
+    x.packet = packet.clone()
+    x.shown = []
+    x.data = NIL
+    if packet is .Form { if d.nodes[n.to_u64()].packet is .Template { x.source = n } }
+    d.nodes.push(x)
+    let at = d.nodes.len().to_u32() - 1
+    for k in kids {
+        let c = d.double(k, packet)
+        d.append(at, c)
+    }
+    at
+}
+
+/// The element with an `id`.
+pub fn Dom.by_id(d: Dom, from: u32, id: str) -> Option<u32> {
+    let todo: Vec<u32> = [from]
+    while (try todo.pop()) is .Ok(n) {
+        if n == NIL { continue }
+        if d.own_attr(n, "id") is .Some(v) { if v == id { return .Some(n) } }
+        for c in d.nodes[n.to_u64()].kids { todo.push(c) }
+    }
+    .None
+}
+
+/// Everything below an element, in document order, with itself first.
+pub fn Dom.all(d: Dom, from: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let todo: Vec<u32> = [from]
+    while (try todo.pop()) is .Ok(n) {
+        out.push(n)
+        let k = d.nodes[n.to_u64()].kids
+        for i in 0..k.len() { todo.push(k[k.len() - 1 - i]) }
+    }
+    out
+}
+
+// Measures, in points.
+
+pub fn measure(s: str, plain: str) -> f64 {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && (b[i] == 32 || b[i] == 9) { i += 1 }
+    let (v, end) = number_at(b, i)
+    let u = trimmed(std.text.from_utf8_lossy(b[end..]))
+    v * unit_size(if u == "" { plain } else { u })
+}
+
+pub fn unit_size(u: str) -> f64 {
+    match u {
+        "in" => 72.0
+        "cm" => 72.0 / 2.54
+        "mm" => 72.0 / 25.4
+        "mp" => 0.001
+        "pc" => 12.0
+        "em" => 1.0
+        "%" => 1.0
+        _ => 1.0
+    }
+}
+
+/// A decimal number and where it ends.
+pub fn number_at(b: [u8], from: u64) -> (f64, u64) {
+    let i = from
+    let minus = false
+    if i < b.len() && (b[i] == 45 || b[i] == 43) {
+        minus = b[i] == 45
+        i += 1
+    }
+    let v: f64 = 0.0
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        v = v * 10.0 + (b[i] - 48).to_f64()
+        i += 1
+    }
+    if i < b.len() && b[i] == 46 {
+        i += 1
+        let p: f64 = 1.0
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+            p *= 10.0
+            v += (b[i] - 48).to_f64() / p
+            i += 1
+        }
+    }
+    (if minus { -v } else { v }, i)
+}
+
+pub fn Dom.size(d: Dom, n: u32, key: str) -> f64 { measure(d.attr(n, key), "in") }
+
+/// A measure that is written out.
+pub fn Dom.own_size(d: Dom, n: u32, key: str) -> Option<f64> {
+    let s = d.own_attr(n, key)?
+    if trimmed(s) == "" { return .None }
+    .Some(measure(s, "in"))
+}
+
+pub fn Dom.count(d: Dom, n: u32, key: str) -> i64 {
+    let s = d.attr(n, key)
+    let b: [u8] = s
+    let (v, _) = number_at(b, 0)
+    if v > 1000000.0 { 1000000 } else if v < -1000000.0 { -1000000 } else { v.to_i64() }
+}

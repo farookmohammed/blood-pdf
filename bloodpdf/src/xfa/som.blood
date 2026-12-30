@@ -1,0 +1,368 @@
+/// Scripting object model expressions: the paths that name parts of a form.
+namespace bloodpdf.xfa
+
+/// One step of a path: a name, an index in brackets, and a condition.
+pub struct Step {
+    pub name: str
+    /// `[...]`, or empty.
+    pub index: str
+    /// `.[...]` in FormCalc or `.(...)` in JavaScript, or empty.
+    pub cond: str
+    /// After `..`: anywhere below.
+    pub deep: bool
+}
+
+/// Parts an expression at its dots. `None` when its brackets don't match.
+pub fn parse_som(s: str) -> Option<Vec<Step>> {
+    let b: [u8] = s
+    let out: Vec<Step> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let st = Step { name: "", index: "", cond: "", deep: false }
+        while i < b.len() && b[i] == 46 {
+            if out.len() > 0 || i > 0 { st.deep = true }
+            i += 1
+        }
+        let name: Vec<u8> = []
+        while i < b.len() && b[i] != 46 && b[i] != 91 && b[i] != 40 {
+            if b[i] == 92 && i + 1 < b.len() && b[i + 1] == 46 { i += 1 }
+            name.push(b[i])
+            i += 1
+        }
+        st.name = trimmed(std.text.from_utf8_lossy(name))
+        while i < b.len() {
+            let dot = b[i] == 46 && i + 1 < b.len() && (b[i + 1] == 91 || b[i + 1] == 40)
+            if !dot && b[i] != 91 && b[i] != 40 { break }
+            let from = i
+            if dot { i += 1 }
+            let depth: i64 = 0
+            let quote: u8 = 0
+            while i < b.len() {
+                let c = b[i]
+                i += 1
+                if quote != 0 { if c == quote { quote = 0 } } else if c == 34 { quote = c } else if c == 91 || c == 40 { depth += 1 } else if c == 93 || c == 41 {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+            }
+            if depth != 0 { return .None }
+            let t = std.text.from_utf8_lossy(b[from..i])
+            if dot { st.cond = t } else { st.index = t }
+        }
+        while i < b.len() && (b[i] == 32 || b[i] == 9) { i += 1 }
+        if i < b.len() && b[i] == 46 {
+            i += 1
+            // The dot that parts two steps isn't one that means "anywhere below".
+            if i < b.len() && b[i] != 46 { out.push(st) } else {
+                out.push(st)
+                continue
+            }
+        } else { out.push(st) }
+    }
+    if out.len() == 0 { return .None }
+    .Some(out)
+}
+
+/// Where to look for a name.
+pub struct Reach { pub kids: bool, pub props: bool, pub attrs: bool, pub up: bool, pub beside: bool }
+
+pub const EVERYWHERE: Reach = Reach { kids: true, props: true, attrs: true, up: true, beside: true }
+pub const INSIDE: Reach = Reach { kids: true, props: true, attrs: true, up: false, beside: false }
+pub const ABOVE: Reach = Reach { kids: false, props: false, attrs: false, up: true, beside: true }
+
+/// What a step finds: nodes, or one attribute of a node.
+pub struct Hits {
+    pub nodes: Vec<u32>
+    pub attr: str
+    /// The place an unindexed name stands for among several of the same name.
+    pub place: u64
+    /// A lone name found beside its own node needs no choosing.
+    pub sure: bool
+}
+
+struct Look { by_kind: bool, all: bool, reach: Reach }
+
+/// The part of the form that `xfa.` or `$` before a name means.
+pub fn Dom.part(d: Dom, name: str) -> Option<u32> {
+    let n = match name {
+        "xfa" => d.root
+        "data" => d.data
+        "record" => d.record()
+        "datasets" => d.datasets
+        "template" => d.template
+        "form" => d.form
+        _ => NIL
+    }
+    if n != NIL { return .Some(n) }
+    if d.parts.get_view(name) is .Some(p) { return .Some(p.to_owned()) }
+    for c in d.kids(d.root) { if d.name(c) == name { return .Some(c) } }
+    .None
+}
+
+/// The data of the one record that is shown.
+pub fn Dom.record(d: Dom) -> u32 { d.child(d.data, "dataGroup") ?? NIL }
+
+/// Follows one step from a node. `level` counts the steps before it.
+pub fn Dom.step(mut d: Dom, cur: u32, st: Step, level: u64, reach: Reach, this: u32, from: u64) -> Hits {
+    let h = Hits { nodes: [], attr: "", place: from, sure: false }
+    let name = st.name
+    if st.deep {
+        if d.first_below(cur, name) is .Some(n) {
+            h.nodes = if st.index == "" { [n] } else { d.siblings(n, name.starts_with("#")) }
+            h.sure = st.index == ""
+        }
+        return h
+    }
+    if d.up(cur) == NIL && cur != d.root && d.parts.len() > 0 {
+        for p in d.parts.keys() { if (d.parts.get(p) ?? NIL) == cur {
+            if d.script_attr(cur, name) { h = Hits { nodes: [cur], attr: name.clone(), place: 0, sure: true } }
+            return h
+        } }
+    }
+    if name.starts_with("$") {
+        if name == "$" { h.nodes = [cur] } else if level == 0 { if d.part(name[1..]) is .Some(n) { h.nodes = [n] } }
+        return h
+    }
+    if name.starts_with("!") {
+        if level > 0 || d.datasets == NIL { return h }
+        let inner = Step { name: name[1..].clone(), index: st.index.clone(), cond: st.cond.clone(), deep: false }
+        return d.step(d.datasets, inner, 1, Reach { kids: true, props: false, attrs: false, up: false, beside: false }, this, 0)
+    }
+    if name.starts_with("#") {
+        let n: str = name[1..].clone()
+        if d.script_attr(cur, n) { return Hits { nodes: [cur], attr: n.clone(), place: 0, sure: true } }
+        let look = Look { by_kind: true, all: false, reach: reach.clone() }
+        look.reach.attrs = false
+        d.look(cur, n, look, level, mut h)
+        if st.index == "" { for x in h.nodes { if x == cur {
+            h.nodes = [cur]
+            h.sure = true
+            break
+        } } }
+        return h
+    }
+    if name == "*" {
+        h.nodes = d.kids(cur)
+        h.sure = true
+        return h
+    }
+    if name == "this" && level == 0 {
+        h.nodes = [this]
+        h.sure = true
+        return h
+    }
+    if cur == d.root {
+        if d.part(name) is .Some(n) { h.nodes = [n] } else if d.script_attr(cur, name) { h = Hits { nodes: [cur], attr: name.clone(), place: 0, sure: true } }
+        return h
+    }
+    d.look(cur, name, Look { by_kind: false, all: false, reach: reach.clone() }, level, mut h)
+    if h.nodes.len() == 0 && name == "xfa" { h.nodes = [d.root] }
+    h
+}
+
+pub fn Dom.script_attr(d: Dom, n: u32, name: str) -> bool { d.schema.script_name(d.nodes[n.to_u64()].kind, name) is .Some(_) }
+
+fn Dom.fits(d: Dom, n: u32, name: str, by_kind: bool) -> bool {
+    if by_kind { d.nodes[n.to_u64()].tag == name } else { d.nodes[n.to_u64()].name == name && name != "" }
+}
+
+fn Dom.first_below(d: Dom, from: u32, name: str) -> Option<u32> {
+    let by_kind = name.starts_with("#")
+    let n: str = if by_kind { name[1..].clone() } else { name.clone() }
+    // Nearest first.
+    let row = d.kids(from)
+    while row.len() > 0 {
+        let next: Vec<u32> = []
+        for c in row {
+            if d.fits(c, n, by_kind) { return .Some(c) }
+            next.append_copy(d.nodes[c.to_u64()].kids)
+        }
+        row = next
+    }
+    .None
+}
+
+/// The heart of it: children, then attributes and properties, then what is beside and above.
+fn Dom.look(mut d: Dom, cur: u32, name: str, k: Look, level: u64, mut h: Hits) {
+    if level > 32 { return }
+    let before = h.nodes.len()
+    let members: Vec<u32> = []
+    let props: Vec<u32> = []
+    let vars = NIL
+    let pages = NIL
+    for c in d.kids(cur) {
+        if d.is(c, "variables") { vars = c } else if d.is(c, "pageSet") { pages = c } else if d.is_property(c) { props.push(c) } else { members.push(c) }
+    }
+    if k.reach.props && vars != NIL {
+        if name == "variables" { h.nodes.push(vars) } else { d.look(vars, name, inner(k), level + 1, mut h) }
+        if h.nodes.len() > before { return }
+    }
+    if k.reach.kids {
+        if pages != NIL && k.reach.props { members.push(pages) }
+        for c in members {
+            if d.fits(c, name, k.by_kind) { h.nodes.push(c) }
+            if !d.is(c, "pageSet") && d.is_clear(c) { d.look(c, name, inner(k), level + 1, mut h) }
+        }
+        if h.nodes.len() > before {
+            if !k.all && d.is_clear(cur) { d.widen(mut h, k.by_kind) }
+            return
+        }
+    }
+    if k.reach.attrs && d.script_attr(cur, name) {
+        h.nodes = [cur]
+        h.attr = name.clone()
+        h.sure = true
+        return
+    }
+    if k.reach.props {
+        for c in props {
+            if d.name(c) == "" { if d.is(c, name) { h.nodes.push(c) } } else if d.name(c) == name && !d.is(c, "extras") && !d.is(c, "items") { h.nodes.push(c) }
+        }
+        if h.nodes.len() > before { return }
+        let made: Option<u32> = .None
+        if name == "occur" && d.is(cur, "subform") {
+            if d.manager_of(cur) is .Some(m) { made = d.want(m, "occur", 0) }
+        } else if name == "pageSet" { made = d.child(cur, name) } else if d.schema.by_name.contains(name) && !(d.nodes[cur.to_u64()].packet is .Data) { made = d.want(cur, name, 0) }
+        if made is .Some(n) {
+            h.nodes.push(n)
+            h.sure = true
+            return
+        }
+    }
+    let p = d.up(cur)
+    if p == NIL {
+        if d.is(cur, name) { h.nodes.push(cur) }
+        return
+    }
+    if k.reach.beside {
+        for c in d.kids(p) {
+            if d.fits(c, name, k.by_kind) {
+                h.nodes.push(c)
+                if c == cur && level == 0 && !k.by_kind {
+                    h.nodes = [cur]
+                    h.sure = true
+                    return
+                }
+            }
+            if c == cur { continue }
+            let open = if d.is_property(c) { d.is(c, "variables") || d.is(c, "pageSet") } else { d.is_clear(c) }
+            if open { d.look(c, name, Look { by_kind: k.by_kind, all: true, reach: Reach { kids: true, props: true, attrs: false, up: false, beside: false } }, level + 1, mut h) }
+        }
+        if h.nodes.len() > before {
+            if d.is_clear(p) { d.widen(mut h, k.by_kind) }
+            return
+        }
+    }
+    if k.reach.up {
+        // A name without an index means the one at the same place as what is around it.
+        h.place = d.index_of(p)
+        d.look(p, name, Look { by_kind: k.by_kind, all: k.all, reach: Reach { kids: false, props: true, attrs: false, up: true, beside: true } }, level + 1, mut h)
+    }
+}
+
+fn inner(k: Look) -> Look { Look { by_kind: k.by_kind, all: true, reach: Reach { kids: true, props: false, attrs: false, up: false, beside: false } } }
+
+/// Counts what has the same name outside an unnamed element too.
+fn Dom.widen(d: Dom, mut h: Hits, by_kind: bool) {
+    let all = d.siblings(h.nodes[0], by_kind)
+    if all.len() > h.nodes.len() {
+        let one = h.nodes[0]
+        h.nodes = all
+        h.nodes[0] = one
+    }
+}
+
+/// The nearest element above that isn't see-through.
+fn Dom.solid_up(d: Dom, n: u32) -> u32 {
+    let p = d.up(n)
+    while p != NIL && d.is_clear(p) && d.up(p) != NIL { p = d.up(p) }
+    p
+}
+
+/// All that share a node's name (or kind) where it stands.
+pub fn Dom.siblings(d: Dom, n: u32, by_kind: bool) -> Vec<u32> {
+    let p = d.up(n)
+    let out: Vec<u32> = []
+    if p == NIL { return out }
+    let name: str = if by_kind { d.tag(n) } else { d.name(n) }
+    if d.is_property(n) {
+        for c in d.kids(p) { if d.is_property(c) && (if by_kind { d.is(c, name) } else { d.name(c) == name }) { out.push(c) } }
+        return out
+    }
+    d.gather(d.solid_up(n), name, by_kind, mut out)
+    out
+}
+
+fn Dom.gather(d: Dom, p: u32, name: str, by_kind: bool, mut out: Vec<u32>) {
+    for c in d.kids(p) {
+        if d.is_property(c) || d.is(c, "variables") { continue }
+        if if by_kind { d.is(c, name) } else { d.name(c) == name } { out.push(c) }
+        if d.is_clear(c) && !d.is(c, "pageSet") { d.gather(c, name, by_kind, mut out) }
+    }
+}
+
+pub fn Dom.name_index(d: Dom, n: u32, by_kind: bool) -> u64 {
+    let s = d.siblings(n, by_kind)
+    for i in 0..s.len() { if s[i] == n { return i } }
+    0
+}
+
+fn Dom.index_of(d: Dom, n: u32) -> u64 { d.name_index(n, d.name(n) == "" || (d.is_property(n) && !d.is(n, "pageSet"))) }
+
+/// Picks what an index asks for: `[2]`, `[+1]`, `[*]`, or the usual one when there is none.
+pub fn pick(mut h: Hits, index: str) {
+    let n = h.nodes.len()
+    let inside = trimmed(if index.len() > 1 { index[1..index.len() - 1] } else { "" })
+    if inside == "*" || h.sure && index == "" { return }
+    if index == "" {
+        if n == 1 { return }
+        h.nodes = if h.place < n { [h.nodes[h.place]] } else { [] }
+        return
+    }
+    let b: [u8] = inside
+    let (v, _) = number_at(b, 0)
+    let at = std.num.clamp(v, -1000000000.0, 1000000000.0).to_i64()
+    if inside.starts_with("+") || inside.starts_with("-") { at += h.place.to_i64() }
+    h.nodes = if at >= 0 && at.to_u64() < n { [h.nodes[at.to_u64()]] } else { [] }
+}
+
+/// Follows a whole expression that has no conditions. An attribute ends it.
+pub fn Dom.resolve(mut d: Dom, from: u32, expr: str, reach: Reach) -> Hits {
+    let none = Hits { nodes: [], attr: "", place: 0, sure: false }
+    let .Some(steps) = parse_som(expr) else { return none }
+    let now: Vec<u32> = [from]
+    let last = none.clone()
+    for i in 0..steps.len() {
+        let next: Vec<u32> = []
+        for n in now {
+            let h = d.step(n, steps[i], i, if i == 0 { reach.clone() } else { Reach { kids: reach.kids || i > 0, props: true, attrs: true, up: false, beside: false } }, from, d.index_of(n))
+            if h.attr == "" { pick(mut h, steps[i].index) }
+            last = h.clone()
+            next.append_copy(h.nodes)
+        }
+        if next.len() == 0 { return none }
+        now = next
+        if last.attr != "" { return Hits { nodes: now, attr: if i + 1 == steps.len() { last.attr.clone() } else { "" }, place: 0, sure: true } }
+    }
+    Hits { nodes: now, attr: "", place: 0, sure: true }
+}
+
+/// The first node an expression finds.
+pub fn Dom.find(mut d: Dom, from: u32, expr: str) -> Option<u32> {
+    let h = d.resolve(from, expr, EVERYWHERE)
+    if h.nodes.len() == 0 || h.attr != "" { return .None }
+    .Some(h.nodes[0])
+}
+
+/// The full expression for a node, such as `xfa[0].form[0].form1[0]`.
+pub fn Dom.som_of(d: Dom, n: u32) -> str {
+    let s: str = ""
+    let at = n
+    while at != NIL {
+        let by_kind = d.name(at) == "" || (d.is_property(at) && !d.is(at, "pageSet"))
+        let one = if by_kind { "#${d.tag(at)}[${d.name_index(at, true)}]" } else { "${d.name(at).replace(".", "\\.")}[${d.name_index(at, false)}]" }
+        s = if s == "" { one } else { "$one.$s" }
+        at = d.up(at)
+    }
+    s
+}

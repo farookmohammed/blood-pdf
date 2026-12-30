@@ -1,0 +1,493 @@
+/// What fields hold: their kind, raw and formatted values, and lists of choices.
+namespace bloodpdf.xfa
+
+/// What a field or drawing is: `textEdit`, `numericEdit`, `checkButton`, `button`, `text`, `image`, `line` ...
+pub fn Dom.widget(d: Dom, n: u32) -> str {
+    if !(d.nodes[n.to_u64()].tag is "field" | "draw") { return d.tag(n) }
+    let v = d.child(n, "value") ?? NIL
+    let held: str = ""
+    if v != NIL && d.nodes[v.to_u64()].kids.len() > 0 { held = d.tag(d.nodes[v.to_u64()].kids[0]) }
+    let ui = d.chosen(d.child(n, "ui") ?? NIL) ?? NIL
+    let u: str = if ui == NIL { "" } else { d.tag(ui) }
+    if d.is(n, "draw") {
+        return match u {
+            "textEdit" => "text"
+            "imageEdit" => "image"
+            _ => match held {
+                "image" | "arc" | "line" | "rectangle" => held
+                _ => "text"
+            }
+        }
+    }
+    if u != "" && u != "defaultUi" { return if u == "barcode" { u } else { u } }
+    if u == "defaultUi" { return "textEdit" }
+    match held {
+        "boolean" => "checkButton"
+        "integer" | "decimal" | "float" => "numericEdit"
+        "date" | "time" | "dateTime" => "dateTimeEdit"
+        "image" => "imageEdit"
+        _ => "textEdit"
+    }
+}
+
+/// The element inside `ui` that says how a field is shown.
+pub fn Dom.ui_of(d: Dom, n: u32) -> u32 {
+    let u = d.child(n, "ui") ?? return NIL
+    d.chosen(u) ?? NIL
+}
+
+/// A list that lets several be chosen.
+pub fn Dom.is_multi(d: Dom, n: u32) -> bool {
+    if !d.is(n, "field") { return false }
+    let c = d.path(n, "ui/choiceList") ?? return false
+    d.attr(c, "open") == "multiSelect"
+}
+
+/// Makes the elements that scripts expect every field to have.
+fn Dom.ready(mut d: Dom, n: u32) {
+    if d.is(n, "exclGroup") { for c in d.kids(n) { if d.is(c, "field") { d.ready(c) } } }
+    if !(d.nodes[n.to_u64()].tag is "field" | "draw") { return }
+    let w = d.widget(n)
+    if d.want(n, "ui", 0) is .Some(u) { if d.chosen(u) is .None { let _ = d.want(u, match w {
+        "text" => "textEdit"
+        "image" => "imageEdit"
+        "arc" | "line" | "rectangle" => "defaultUi"
+        _ => w
+    }, 0) } }
+    let v = d.want(n, "value", 0) ?? return
+    if d.nodes[v.to_u64()].kids.len() > 0 { return }
+    let kind: str = match w {
+        "numericEdit" => "float"
+        "dateTimeEdit" => "date"
+        "imageEdit" | "image" => "image"
+        "checkButton" => {
+            let it = d.child(n, "items") ?? NIL
+            if it != NIL && d.nodes[it.to_u64()].kids.len() > 0 { d.tag(d.nodes[it.to_u64()].kids[0]) } else { "text" }
+        }
+        _ => if d.is_multi(n) { "exData" } else { "text" }
+    }
+    let _ = d.want(v, kind, 0)
+}
+
+/// How a value without a named pattern is read.
+pub fn Dom.sort_of_value(d: Dom, n: u32) -> Sort {
+    let v = d.child(n, "value") ?? return .Text
+    if d.nodes[v.to_u64()].kids.len() == 0 { return .Text }
+    match d.tag(d.nodes[v.to_u64()].kids[0]) {
+        "decimal" | "float" | "integer" | "boolean" => .Num
+        "date" => .Date
+        "time" => .Time
+        "dateTime" => .DateTime
+        "text" => .Text
+        "exData" => .Text
+        _ => .Unknown
+    }
+}
+
+/// The language a part of the form is in.
+pub fn Dom.locale_name(d: Dom, n: u32) -> str {
+    let at = n
+    while at != NIL {
+        if d.nodes[at.to_u64()].tag is "field" | "draw" | "subform" | "exclGroup" {
+            let v = d.own_attr(at, "locale") ?? ""
+            if v != "" && v != "ambient" { return v }
+        }
+        at = d.up(at)
+    }
+    for p in ["acrobat/common/locale", "present/common/locale"] { if d.path(d.config, p) is .Some(l) {
+        let s = trimmed(d.content(l) ?? "")
+        if s != "" { return s }
+    } }
+    "en_US"
+}
+
+pub fn Dom.speech(d: Dom, n: u32) -> Language { d.language(d.locale_name(n)) }
+
+fn Dom.pattern_at(d: Dom, n: u32, path: str) -> str {
+    let p = d.path(n, path) ?? return ""
+    d.content(p) ?? ""
+}
+
+/// The pattern a field is shown by; dates have one even when none is written.
+pub fn Dom.show_pattern(d: Dom, n: u32) -> str { d.usual_pattern(n, "format/picture", 2) }
+pub fn Dom.edit_pattern(d: Dom, n: u32) -> str { d.usual_pattern(n, "ui/picture", 3) }
+
+fn Dom.usual_pattern(d: Dom, n: u32, path: str, k: u64) -> str {
+    let s = d.pattern_at(n, path)
+    if s != "" { return s }
+    let l = d.speech(n)
+    match d.sort_of_value(n) {
+        .Date => l.dates[k].clone()
+        .Time => l.times[k].clone()
+        .DateTime => "${l.dates[k]}T${l.times[k]}"
+        _ => ""
+    }
+}
+
+/// A value as it is kept in the data.
+pub fn Dom.to_data(d: Dom, n: u32, v: str) -> str {
+    let p = d.pattern_at(n, "bind/picture")
+    if p == "" || v == "" { return v.clone() }
+    d.write_by(v, p, d.sort_of_value(n), d.speech(n)) ?? v.clone()
+}
+
+pub fn Dom.from_data(d: Dom, n: u32, v: str) -> str {
+    let p = d.pattern_at(n, "bind/picture")
+    if p == "" || v == "" { return v.clone() }
+    d.read_by(v, p, d.sort_of_value(n), d.speech(n)) ?? v.clone()
+}
+
+/// A number without needless zeros.
+pub fn Dom.neat_number(d: Dom, n: u32, v: str) -> str {
+    if v == "" { return "" }
+    let places = d.places(n, "fracDigits")
+    let s = v.clone()
+    while s.starts_with("0") { s = s[1..].clone() }
+    if s.contains(".") && places != -1 {
+        while s.ends_with("0") { s = s[..s.len() - 1].clone() }
+        if s.ends_with(".") { s = s[..s.len() - 1].clone() }
+    }
+    if s == "" || s.starts_with(".") { s = "0$s" }
+    s
+}
+
+/// `leadDigits` or `fracDigits` of a decimal value; -1 for no limit.
+fn Dom.places(d: Dom, n: u32, key: str) -> i64 {
+    let v = d.path(n, "value/decimal") ?? return -1
+    d.count(v, key)
+}
+
+fn Dom.limit_number(d: Dom, n: u32, v: str) -> str {
+    let lead = d.places(n, "leadDigits")
+    let part = d.places(n, "fracDigits")
+    if lead == -1 && part == -1 { return v.clone() }
+    let r = read_digits(v) ?? return v.clone()
+    if lead >= 0 && r.whole.len().to_i64() > lead { return "0" }
+    if part >= 0 && r.part.len().to_i64() > part {
+        r.round(part.to_u64())
+        return r.text()
+    }
+    v.clone()
+}
+
+/// The value without any pattern.
+pub fn Dom.raw(d: Dom, n: u32) -> str { d.content(n) ?? "" }
+
+/// The value as a person sees it.
+pub fn Dom.shown_value(d: Dom, n: u32) -> str {
+    let v = d.raw(n)
+    let w = d.widget(n)
+    if w == "choiceList" {
+        let labels = d.choices(n, false)
+        let picked: Vec<str> = []
+        for i in d.picked(n) { if i < labels.len() { picked.push(labels[i].clone()) } }
+        if picked.len() > 0 { return std.text.join(picked, "\n") }
+    }
+    let p = d.show_pattern(n)
+    if p == "" {
+        if w == "numericEdit" && v != "" {
+            // The language's own marks, with all the places there are.
+            let l = d.speech(n)
+            let r = read_digits(d.neat_number(n, v)) ?? return v
+            let wide: str = "z"
+            for _ in 0..r.whole.len() { wide.push("z") }
+            return d.write_by(d.neat_number(n, v), "num{z,zz9.88888888}", .Num, l) ?? v
+        }
+        return v
+    }
+    d.write_by(v, p, d.sort_of_value(n), d.speech(n)) ?? v
+}
+
+pub fn Dom.edit_value(d: Dom, n: u32) -> str {
+    let v = d.raw(n)
+    let p = d.edit_pattern(n)
+    if p == "" || v == "" { return v }
+    d.write_by(v, p, d.sort_of_value(n), d.speech(n)) ?? v
+}
+
+/// Takes what a person typed. False when it doesn't fit the field's pattern.
+pub fn Dom.enter(mut d: Dom, n: u32, typed: str) -> bool {
+    if typed == "" {
+        d.put(n, "")
+        return true
+    }
+    let w = d.widget(n)
+    let p = d.edit_pattern(n)
+    let v = typed.clone()
+    let ok = true
+    if p != "" { if d.read_by(typed, p, d.sort_of_value(n), d.speech(n)) is .Some(r) { v = if w == "numericEdit" { d.limit_number(n, r) } else { r } } else { ok = false } } else if w == "numericEdit" {
+        if read_digits(typed) is .None { return false }
+        v = if typed == "0" { "0" } else { d.limit_number(n, typed) }
+    }
+    if ok || w != "numericEdit" { d.put(n, v) }
+    ok
+}
+
+/// Sets a container's value, its data and all else that shows the data.
+pub fn Dom.put(mut d: Dom, n: u32, v: str) {
+    d.put_shown(n, v)
+    let x = d.nodes[n.to_u64()].data
+    if x == NIL { return }
+    if d.is_multi(n) { d.put_many(x, v) } else {
+        d.set_text(x, d.to_data(n, v))
+    }
+    for o in d.nodes[x.to_u64()].shown.clone() { if o != n { d.put_shown(o, v) } }
+}
+
+/// Sets only the element in the form.
+pub fn Dom.put_shown(mut d: Dom, n: u32, v: str) {
+    if d.is(n, "exclGroup") {
+        if v == "" { d.drop_attr(n, "value") } else { d.set_attr(n, "value", v) }
+        for c in d.kids(n) { if d.is(c, "field") {
+            let both = d.on_off(c)
+            d.put_text(c, if v != "" && both.0 == v { both.0 } else { both.1 })
+        } }
+        return
+    }
+    d.put_text(n, v)
+    // A button in a group speaks for the group.
+}
+
+fn Dom.put_text(mut d: Dom, n: u32, v: str) {
+    d.ready(n)
+    let w = d.child(n, "value") ?? return
+    if d.nodes[w.to_u64()].kids.len() == 0 { return }
+    let c = d.nodes[w.to_u64()].kids[0]
+    if d.is_multi(n) { d.set_attr(c, "contentType", "text/xml") } else if d.is(c, "exData") && d.attr(c, "contentType") == "text/html" { d.drop_attr(c, "contentType") }
+    d.set_text(c, v)
+}
+
+fn Dom.put_many(mut d: Dom, x: u32, v: str) {
+    let want: Vec<str> = []
+    if v != "" { for p in v.split("\n") { want.push(p.clone()) } }
+    let have = d.children(x, "dataValue")
+    for i in 0..std.num.max(want.len(), have.len()) {
+        if i >= want.len() { d.detach(have[i]) } else if i >= have.len() {
+            let c = d.add(.Data, "dataValue")
+            d.nodes[c.to_u64()].name = "value"
+            d.nodes[c.to_u64()].text = want[i].clone()
+            d.append(x, c)
+        } else { d.set_text(have[i], want[i]) }
+    }
+}
+
+/// The values of a check box when it's on and off.
+pub fn Dom.on_off(d: Dom, n: u32) -> (str, str) {
+    let it = d.child(n, "items") ?? return ("1", "0")
+    let k = d.kids(it)
+    (if k.len() > 0 { d.content(k[0]) ?? "" } else { "" }, if k.len() > 1 { d.content(k[1]) ?? "" } else { "" })
+}
+
+/// 0 on, 1 off, 2 neither.
+pub fn Dom.check_state(d: Dom, n: u32) -> u64 {
+    let v = d.raw(n)
+    if v == "" { return 1 }
+    let it = d.child(n, "items") ?? return 1
+    let k = d.kids(it)
+    for i in 0..k.len() { if (d.content(k[i]) ?? "") == v { return i } }
+    1
+}
+
+pub fn Dom.set_check(mut d: Dom, n: u32, state: u64) {
+    let g = d.up(n)
+    let on = d.on_off(n)
+    if g != NIL && d.is(g, "exclGroup") {
+        d.put(g, if state == 0 { on.0 } else { "" })
+        return
+    }
+    let it = d.child(n, "items") ?? return
+    let k = d.kids(it)
+    d.put(n, if state < k.len() { d.content(k[state]) ?? "" } else { "" })
+}
+
+/// The member of a group that is on.
+pub fn Dom.chosen_member(d: Dom, g: u32) -> Option<u32> {
+    if d.raw(g) == "" { return .None }
+    for c in d.kids(g) { if d.is(c, "field") && d.check_state(c) == 0 { return .Some(c) } }
+    .None
+}
+
+/// The lists of labels and of values, which may be one.
+fn Dom.item_lists(d: Dom, n: u32) -> (u32, u32) {
+    let l = d.children(n, "items")
+    if l.len() == 0 { return (NIL, NIL) }
+    if l.len() == 1 { return (l[0], l[0]) }
+    if d.attr(l[0], "save") == "1" { (l[1], l[0]) } else { (l[0], l[1]) }
+}
+
+pub fn Dom.choices(d: Dom, n: u32, saved: bool) -> Vec<str> {
+    let l = d.item_lists(n)
+    let out: Vec<str> = []
+    let at = if saved { l.1 } else { l.0 }
+    if at == NIL { return out }
+    for c in d.kids(at) { out.push(d.content(c) ?? "") }
+    out
+}
+
+pub fn Dom.picked_values(d: Dom, n: u32) -> Vec<str> {
+    let v = d.raw(n)
+    if !d.is_multi(n) { return [v] }
+    let out: Vec<str> = []
+    if v != "" { for p in v.split("\n") { out.push(p.clone()) } }
+    out
+}
+
+pub fn Dom.picked(d: Dom, n: u32) -> Vec<u64> {
+    let all = d.choices(n, true)
+    let out: Vec<u64> = []
+    for v in d.picked_values(n) { for i in 0..all.len() { if all[i] == v {
+        out.push(i)
+        break
+    } } }
+    out
+}
+
+pub fn Dom.pick_item(mut d: Dom, n: u32, i: u64, on: bool) {
+    let all = d.choices(n, true)
+    if i >= all.len() { return }
+    if !d.is_multi(n) {
+        let same = d.raw(n) == all[i]
+        if on && !same { d.put(n, all[i]) } else if !on && same { d.put(n, "") }
+        return
+    }
+    let now = d.picked_values(n)
+    if on == now.contains(all[i]) { return }
+    if on { now.push(all[i].clone()) } else {
+        let rest: Vec<str> = []
+        for v in now { if v != all[i] { rest.push(v.clone()) } }
+        now = rest
+    }
+    d.put(n, std.text.join(now, "\n"))
+}
+
+fn Dom.add_choice(mut d: Dom, list: u32, s: str) {
+    let c = d.add(.Form, "text")
+    d.set_text(c, s)
+    d.append(list, c)
+}
+
+pub fn Dom.add_item(mut d: Dom, n: u32, label: str, value: str) {
+    let v: str = if value == "" { label.clone() } else { value.clone() }
+    let l = d.children(n, "items")
+    if l.len() == 0 {
+        let a = d.add(.Form, "items")
+        d.append(n, a)
+        l.push(a)
+    }
+    if l.len() == 1 {
+        let b = d.double(l[0], .Form)
+        d.set_attr(l[0], "save", "0")
+        d.set_attr(l[0], "presence", "visible")
+        d.set_attr(b, "save", "1")
+        d.set_attr(b, "presence", "hidden")
+        d.append(n, b)
+        l.push(b)
+    }
+    let both = d.item_lists(n)
+    d.add_choice(both.0, label)
+    d.add_choice(both.1, v)
+}
+
+pub fn Dom.drop_item(mut d: Dom, n: u32, i: i64) -> bool {
+    let hit = false
+    for l in d.children(n, "items") {
+        let k = d.kids(l)
+        if i < 0 { for c in k { d.detach(c) } } else if i.to_u64() < k.len() { d.detach(k[i.to_u64()]) } else { continue }
+        hit = true
+    }
+    hit
+}
+
+/// The label for a value.
+pub fn Dom.label_of(d: Dom, n: u32, v: str) -> str {
+    if d.children(n, "items").len() <= 1 { return v.clone() }
+    let s = d.choices(n, true)
+    let l = d.choices(n, false)
+    for i in 0..s.len() { if s[i] == v { return if i < l.len() { l[i].clone() } else { "" } } }
+    ""
+}
+
+pub fn Dom.value_of(d: Dom, n: u32, label: str) -> str {
+    if d.children(n, "items").len() <= 1 { return label.clone() }
+    let s = d.choices(n, true)
+    let l = d.choices(n, false)
+    for i in 0..l.len() { if l[i] == label { return if i < s.len() { s[i].clone() } else { "" } } }
+    ""
+}
+
+/// Puts a field back to what the template says.
+pub fn Dom.reset(mut d: Dom, n: u32) {
+    let t = d.nodes[n.to_u64()].source
+    if d.is(n, "exclGroup") {
+        let v: str = ""
+        if t != NIL { for c in d.children(t, "field") {
+            let both = d.on_off(c)
+            if v == "" && (d.content(c) ?? "") == both.0 { v = both.0 }
+        } }
+        d.put(n, v)
+        return
+    }
+    if !d.is(n, "field") { return }
+    d.put(n, if t == NIL { "" } else { d.content(t) ?? "" })
+}
+
+/// Data to form, when the two are joined.
+fn Dom.show_data(mut d: Dom, n: u32) {
+    let x = d.nodes[n.to_u64()].data
+    if d.is_multi(n) {
+        let all: Vec<str> = []
+        for c in d.children(x, "dataValue") { all.push(d.content(c) ?? "") }
+        d.put_shown(n, std.text.join(all, "\n"))
+        return
+    }
+    let v = d.from_data(n, d.content(x) ?? "")
+    if d.is(n, "exclGroup") {
+        d.put_shown(n, v)
+        let hit = false
+        for c in d.kids(n) { if d.is(c, "field") && d.on_off(c).0 == v { hit = true } }
+        if !hit { d.drop_attr(n, "value") }
+        return
+    }
+    let w = d.widget(n)
+    if w == "numericEdit" && d.pattern_at(n, "bind/picture") == "" { v = d.neat_number(n, v) }
+    d.put_text(n, v)
+    if d.nodes[x.to_u64()].rich.clone() is .Some(r) { if d.path(n, "value/exData") is .Some(e) {
+        for k in r.kids { if k.name != "" {
+            d.set_attr(e, "contentType", "text/html")
+            for c in d.kids(e) { d.detach(c) }
+            let t = d.add(.Form, "#xHTML")
+            d.nodes[t.to_u64()].rich = .Some(k.clone())
+            d.nodes[t.to_u64()].text = v.clone()
+            d.append(e, t)
+            break
+        } }
+    } }
+    if w == "imageEdit" { if d.path(n, "value/image") is .Some(i) { for a in d.nodes[x.to_u64()].attrs.clone() { if local_name(a.0) == "contentType" { d.set_attr(i, "contentType", a.1) } } } }
+}
+
+/// Form to data, for data that was made for the form.
+fn Dom.start_data(mut d: Dom, n: u32) {
+    let x = d.nodes[n.to_u64()].data
+    if d.is(n, "exclGroup") {
+        for c in d.kids(n) { if d.is(c, "field") {
+            let v = d.raw(c)
+            if v != "" && d.on_off(c).0 == v {
+                d.set_text(x, v)
+                d.put_shown(n, v)
+                return
+            }
+        } }
+        return
+    }
+    let v = d.raw(n)
+    if v == "" { return }
+    if d.is_multi(n) {
+        d.put_many(x, v)
+        return
+    }
+    if d.widget(n) == "numericEdit" {
+        v = d.neat_number(n, v)
+        d.put_text(n, v)
+    }
+    d.set_text(x, d.to_data(n, v))
+}

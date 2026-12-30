@@ -1,0 +1,367 @@
+namespace bloodpdf.xfa
+
+const XFA_DATA: str = "http://www.xfa.org/schema/xfa-data/"
+
+/// Reads an XDP file, or a template by itself.
+pub fn load_xdp(file: Markup) -> Option<Dom> {
+    let head = Markup { name: "", attrs: [], kids: [], text: "" }
+    for k in file.kids { if k.name != "" {
+        head = k.clone()
+        break
+    } }
+    if head.name == "" { return .None }
+    if local_name(head.name) == "template" { head = Markup { name: "xdp:xdp", attrs: [("xmlns:xdp", "http://ns.adobe.com/xdp/")], kids: [head.clone()], text: "" } }
+    let d = Dom {
+        schema: Schema.load(), nodes: [], root: 0, template: NIL, form: NIL, datasets: NIL, data: NIL, config: NIL, locales: NIL, parts: Map.new(),
+        head: Markup { name: head.name.clone(), attrs: head.attrs.clone(), kids: [], text: "" }
+    }
+    d.root = d.add(.Xdp, "xfa")
+    d.set_attr(d.root, "name", "xfa")
+    for p in [("host", "hostPseudoModel"), ("event", "eventPseudoModel"), ("layout", "layoutPseudoModel"), ("log", "logPseudoModel"), ("signature", "signaturePseudoModel"), ("dataWindow", "dataWindow")] {
+        let n = d.add(.Other, p.1)
+        let _ = d.parts.insert(p.0.clone(), n)
+    }
+    for a in head.attrs { if a.0 is "uuid" | "timeStamp" { d.set_attr(d.root, a.0, a.1) } }
+    let later: Vec<Markup> = []
+    let old_form: Option<Markup> = .None
+    for m in head.kids {
+        if m.name == "" { continue }
+        match local_name(m.name) {
+            "template" => if d.template == NIL { d.template = d.load_packet(.Template, "template", m) }
+            "config" => if d.config == NIL { d.config = d.load_packet(.Config, "config", m) }
+            "localeSet" => if d.locales == NIL { d.locales = d.load_packet(.Locale, "localeSet", m) }
+            "connectionSet" => { let _ = d.load_packet(.Other, "connectionSet", m) }
+            "sourceSet" => { let _ = d.load_packet(.Other, "sourceSet", m) }
+            "datasets" => later.push(m.clone())
+            "form" => old_form = .Some(m.clone())
+            _ => {
+                let p = d.add(.Other, "packet")
+                d.set_attr(p, "name", local_name(m.name))
+                d.nodes[p.to_u64()].qname = m.name.clone()
+                d.nodes[p.to_u64()].ns = m.attr("xmlns") ?? ""
+                d.nodes[p.to_u64()].attrs = m.attrs.clone()
+                let own: str = ""
+                for k in m.kids { if k.name == "" { own.push(k.text) } }
+                d.nodes[p.to_u64()].text = own
+                d.nodes[p.to_u64()].rich = .Some(m.clone())
+                d.append(d.root, p)
+            }
+        }
+    }
+    if d.template == NIL { return .None }
+    if later.len() > 0 { d.load_datasets(later[0]) }
+    d.want_data()
+    d.form = d.add(.Form, "form")
+    d.set_attr(d.form, "name", "form")
+    if old_form is .Some(m) {
+        for a in m.attrs { if a.0 == "checksum" { d.set_attr(d.form, "checksum", a.1) } }
+        d.nodes[d.form.to_u64()].ns = m.attr("xmlns") ?? ""
+    }
+    d.append(d.root, d.form)
+    d.expand_uses()
+    .Some(d)
+}
+
+fn Dom.load_packet(mut d: Dom, packet: Packet, tag: str, m: Markup) -> u32 {
+    let n = d.add(packet, tag)
+    d.nodes[n.to_u64()].qname = m.name.clone()
+    d.nodes[n.to_u64()].ns = m.attr("xmlns") ?? ""
+    for a in m.attrs { if !a.0.starts_with("xmlns") { d.set_attr(n, local_name(a.0), a.1) } }
+    d.set_attr(n, "name", tag)
+    d.append(d.root, n)
+    d.load_kids(n, m, 0)
+    n
+}
+
+/// Elements that the schema knows, with the attributes it knows.
+fn Dom.load_kids(mut d: Dom, p: u32, m: Markup, depth: u64) {
+    if depth > 400 { return }
+    let packet = d.nodes[p.to_u64()].packet
+    let one = false
+    for k in m.kids {
+        if k.name == "" { continue }
+        let tag = local_name(k.name)
+        if !d.schema.by_name.contains(tag) { continue }
+        if d.kind(p).prop(tag) is .Some(q) { if q.one_of {
+            if one { continue }
+            one = true
+        } }
+        d.load_element(p, k, tag, packet, depth)
+    }
+}
+
+fn Dom.load_element(mut d: Dom, p: u32, k: Markup, tag: str, packet: Packet, depth: u64) {
+    let n = d.add(packet, tag)
+    if packet is .Config { d.set_attr(n, "name", tag) }
+    let empty = false
+    for a in k.attrs {
+        let key = local_name(a.0)
+        if key == "nil" && a.1 == "true" { empty = true }
+        if a.0.starts_with("xmlns") || !d.schema.words.contains(key) { continue }
+        // A value that isn't one of the list counts as not written.
+        d.set_attr(n, key, a.1)
+    }
+    d.append(p, n)
+    if (tag is "validate" | "locale") && !(packet is .Config) {
+        d.load_kids(n, k, depth + 1)
+        return
+    }
+    match d.kind(n).sort {
+        "ContentNode" | "TextNode" | "NodeC" | "NodeV" => if !empty { d.load_content(n, k) }
+        _ => d.load_kids(n, k, depth + 1)
+    }
+}
+
+fn Dom.load_content(mut d: Dom, n: u32, m: Markup) {
+    let tag: str = "#text"
+    let text: str = ""
+    let rich: Option<Markup> = .None
+    if d.is(n, "exData") {
+        let t = d.attr(n, "contentType")
+        if t == "text/html" { tag = "#xHTML" }
+        if t == "text/xml" { tag = "#xml" }
+    }
+    if tag == "#text" { text = m.all_text() } else {
+        for k in m.kids { if k.name != "" {
+            rich = .Some(k.clone())
+            text = if tag == "#xHTML" { k.plain() } else { list_text(k) }
+            break
+        } }
+    }
+    if d.kind(n).sort != "ContentNode" {
+        d.nodes[n.to_u64()].text = text
+        return
+    }
+    if text == "" && rich is .None { return }
+    let t = d.add(cp(d.nodes[n.to_u64()].packet), tag)
+    d.nodes[t.to_u64()].text = text
+    d.nodes[t.to_u64()].rich = rich
+    d.append(n, t)
+}
+
+/// The values of a list, a line each.
+fn list_text(m: Markup) -> str {
+    let lines: Vec<str> = []
+    for k in m.kids { if k.name != "" { lines.push(k.all_text()) } }
+    if lines.len() == 0 { return m.all_text() }
+    std.text.join(lines, "\n")
+}
+
+// Data.
+
+fn Dom.load_datasets(mut d: Dom, m: Markup) {
+    let n = d.add(.Data, "dataModel")
+    d.nodes[n.to_u64()].name = "datasets"
+    d.nodes[n.to_u64()].qname = m.name.clone()
+    d.nodes[n.to_u64()].attrs = []
+    d.nodes[n.to_u64()].ns = XFA_DATA
+    d.nodes[n.to_u64()].rich = .Some(Markup { name: m.name.clone(), attrs: m.attrs.clone(), kids: [], text: "" })
+    d.datasets = n
+    d.append(d.root, n)
+    d.load_group(n, m, 0)
+    for k in d.kids(n) { if d.name(k) == "data" && d.data == NIL { d.data = k } }
+}
+
+/// Makes sure that there is a place for data.
+pub fn Dom.want_data(mut d: Dom) {
+    if d.datasets == NIL {
+        let n = d.add(.Data, "dataModel")
+        d.nodes[n.to_u64()].name = "datasets"
+        d.nodes[n.to_u64()].qname = "xfa:datasets"
+        d.nodes[n.to_u64()].ns = XFA_DATA
+        d.nodes[n.to_u64()].rich = .Some(Markup { name: "xfa:datasets", attrs: [("xmlns:xfa", XFA_DATA)], kids: [], text: "" })
+        d.datasets = n
+        d.append(d.root, n)
+    }
+    if d.data == NIL {
+        let n = d.add(.Data, "dataGroup")
+        d.nodes[n.to_u64()].name = "data"
+        d.nodes[n.to_u64()].qname = "xfa:data"
+        d.nodes[n.to_u64()].ns = XFA_DATA
+        d.data = n
+        d.insert_at(d.datasets, n, 0)
+    }
+}
+
+/// Reads one more data element, such as an imported record.
+pub fn Dom.load_data(mut d: Dom, p: u32, m: Markup) { d.load_group(p, Markup { name: "", attrs: [], kids: [m.clone()], text: "" }, 0) }
+
+fn Dom.load_group(mut d: Dom, p: u32, m: Markup, depth: u64) {
+    if depth > 400 { return }
+    for k in m.kids {
+        if k.name == "" {
+            if trimmed(k.text) == "" { continue }
+            let t = d.add(.Data, "dataValue")
+            d.nodes[t.to_u64()].text = k.text.clone()
+            d.append(p, t)
+            continue
+        }
+        if k.name.starts_with("dd:") || k.name.starts_with("xdd:") { continue }
+        let group = false
+        let known = false
+        let empty = false
+        for a in k.attrs {
+            let key = local_name(a.0)
+            if a.0.contains(":") && key == "dataNode" {
+                known = true
+                group = a.1 == "dataGroup"
+            }
+            if !known && a.0.contains(":") && key == "contentType" && a.1 != "" { known = true }
+            if key == "nil" && a.1 == "true" { empty = true }
+        }
+        if !known { for c in k.kids { if c.name != "" && !c.is_rich() { group = true } } }
+        let n = d.add(.Data, if group { "dataGroup" } else { "dataValue" })
+        d.nodes[n.to_u64()].name = local_name(k.name)
+        d.nodes[n.to_u64()].qname = k.name.clone()
+        d.nodes[n.to_u64()].nothing = empty
+        for a in k.attrs {
+            let own = a.0.starts_with("xmlns") || a.0.starts_with("xfa:") || a.0.starts_with("xsi:") || a.0.starts_with("xml:")
+            if own {
+                if local_name(a.0) != "nil" { d.nodes[n.to_u64()].attrs.push((a.0.clone(), a.1.clone())) }
+                continue
+            }
+            let v = d.add(.Data, "dataValue")
+            d.nodes[v.to_u64()].name = local_name(a.0)
+            d.nodes[v.to_u64()].qname = a.0.clone()
+            d.nodes[v.to_u64()].text = a.1.clone()
+            d.nodes[v.to_u64()].meta = true
+            d.append(n, v)
+        }
+        d.append(p, n)
+        if group { d.load_group(n, k, depth + 1) } else if !empty { d.load_value(n, k, depth + 1) }
+    }
+}
+
+fn Dom.load_value(mut d: Dom, n: u32, m: Markup, depth: u64) {
+    if depth > 400 { return }
+    let mixed = false
+    let rich = false
+    for k in m.kids { if k.name != "" { if k.is_rich() { rich = true } else { mixed = true } } }
+    if !mixed {
+        let s: str = ""
+        for k in m.kids { if k.name == "" { s.push(k.text) } else { s.push(k.plain()) } }
+        if rich {
+            // Blanks around the markup aren't text.
+            s = trimmed(s)
+            d.nodes[n.to_u64()].rich = .Some(Markup { name: "", attrs: [], kids: m.kids.clone(), text: "" })
+        }
+        d.nodes[n.to_u64()].text = s
+        return
+    }
+    for k in m.kids {
+        let c = d.add(.Data, "dataValue")
+        if k.name == "" { d.nodes[c.to_u64()].text = k.text.clone() } else {
+            d.nodes[c.to_u64()].name = local_name(k.name)
+            d.nodes[c.to_u64()].qname = k.name.clone()
+            d.load_value(c, k, depth + 1)
+        }
+        d.append(n, c)
+    }
+}
+
+/// Data as it is written in a file.
+pub fn Dom.data_markup(d: Dom, n: u32) -> Markup {
+    let x = d.nodes[n.to_u64()]
+    if x.name == "" && x.qname == "" { return Markup.of_text(d.data_text(n)) }
+    let m = Markup { name: if x.qname != "" { x.qname.clone() } else { xml_name(x.name) }, attrs: x.attrs.clone(), kids: [], text: "" }
+    if n == d.datasets { if x.rich is .Some(r) { m = r.clone() } }
+    let members: u64 = 0
+    for c in x.kids {
+        let k = d.nodes[c.to_u64()]
+        if k.meta { m.attrs.push((if k.qname != "" { k.qname.clone() } else { xml_name(k.name) }, k.text.clone())) } else {
+            m.kids.push(d.data_markup(c))
+            members += 1
+        }
+    }
+    if x.tag == "dataValue" && members == 0 {
+        if x.rich is .Some(r) { m.kids = r.kids.clone() } else if x.text != "" { m.kids.push(Markup.of_text(x.text)) }
+        if x.nothing { m.attrs.push(("xsi:nil", "true")) }
+    }
+    if x.tag == "dataGroup" && members == 0 && n != d.data {
+        let told = false
+        for a in m.attrs { if a.0 == "xfa:dataNode" { told = true } }
+        if !told { m.attrs.push(("xfa:dataNode", "dataGroup")) }
+    }
+    m
+}
+
+/// A name that XML allows.
+fn xml_name(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let v: u32 = c
+        let letter = (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 95 || v >= 0xC0
+        let more = letter || (v >= 48 && v <= 57) || v == 45 || v == 46
+        if out == "" && !letter { out.push("_") }
+        if more { out.push_char(c) } else { out.push("_") }
+    }
+    if out == "" { "_" } else { out }
+}
+
+// Prototypes.
+
+/// Gives elements with `use` what they lack of the elements they name.
+fn Dom.expand_uses(mut d: Dom) {
+    let ids: Map<str, u32> = Map.new()
+    let users: Vec<u32> = []
+    for n in d.all(d.template) {
+        if d.own_attr(n, "id") is .Some(v) { if !ids.contains(v) { let _ = ids.insert(v, n) } }
+        if d.own_attr(n, "use") is .Some(_) || d.own_attr(n, "usehref") is .Some(_) { users.push(n) }
+    }
+    let state: Map<u32, bool> = Map.new()
+    for n in users { d.expand_use(n, ids, mut state, 0) }
+}
+
+fn Dom.expand_use(mut d: Dom, n: u32, ids: Map<str, u32>, mut state: Map<u32, bool>, depth: u64) {
+    if state.contains(n) || depth > 50 || d.nodes.len() > 2_000_000 { return }
+    let _ = state.insert(n, true)
+    let to = d.used_by(n, ids)
+    if to == NIL || to == n || d.holds(to, n) || d.tag(to) != d.tag(n) { return }
+    for c in d.all(to) { if d.own_attr(c, "use") is .Some(_) || d.own_attr(c, "usehref") is .Some(_) { d.expand_use(c, ids, mut state, depth + 1) } }
+    d.take_from(n, to, 0)
+}
+
+fn Dom.used_by(mut d: Dom, n: u32, ids: Map<str, u32>) -> u32 {
+    let s = d.own_attr(n, "use") ?? ""
+    if s == "" {
+        // Only references into this file can be followed.
+        let h = d.own_attr(n, "usehref") ?? ""
+        let at = std.text.find(h, "#") ?? return NIL
+        if at > 0 && h[..at] != "." { return NIL }
+        s = h[at..].clone()
+        if s.starts_with("#som(") && s.ends_with(")") { s = s[5..s.len() - 1].clone() }
+    }
+    if s.starts_with("#") {
+        if ids.get_view(s[1..]) is .Some(v) { return v.to_owned() }
+        return NIL
+    }
+    d.find(n, s) ?? NIL
+}
+
+/// Adds the attributes and children of another element that this one lacks.
+fn Dom.take_from(mut d: Dom, n: u32, from: u32, depth: u64) {
+    if depth > 100 { return }
+    let have = d.nodes[from.to_u64()].attrs.clone()
+    for a in have { if a.0 != "id" && a.0 != "use" && a.0 != "usehref" && d.own_attr(n, a.0) is .None { d.set_attr(n, a.0, a.1) } }
+    if d.name(n) == "" && d.name(from) != "" { d.set_attr(n, "name", d.name(from)) }
+    let place: u64 = 0
+    let used: Set<u32> = Set.new()
+    for c in d.kids(from) {
+        let tag = d.tag(c)
+        let twin = NIL
+        let prop = d.kind(n).prop(tag)
+        for k in d.kids(n) { if twin == NIL && d.is(k, tag) && !used.contains(k) && (prop is .Some(_) || d.name(k) == d.name(c) && d.name(c) != "" || tag.starts_with("#")) { twin = k } }
+        if twin == NIL {
+            if prop is .Some(p) { if p.one_of && d.chosen(n) is .Some(_) { continue } }
+            if tag.starts_with("#") && d.kids(n).len() > 0 { continue }
+            let k = d.double(c, cp(d.nodes[n.to_u64()].packet))
+            d.insert_at(n, k, place)
+            place += 1
+            let _ = used.insert(k)
+        } else {
+            let _ = used.insert(twin)
+            if !tag.starts_with("#") { d.take_from(twin, c, depth + 1) }
+            place = std.num.max(place, d.place(twin) + 1)
+        }
+    }
+}
