@@ -180,3 +180,25 @@ priv fn validate(data: [u8], name: str) needs { std.sys.Stdio } fails { std.sys.
     for p in r.problems { say("${p.rule}\t${p.place}\t${p.message}")? }
     say("${if r.conforms() { "conforms to" } else { "does not conform to" }} ${r.level.name()}")?
 }
+
+priv fn to_pdfa(mut d: bloodpdf.Doc, a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bloodpdf.Error, NotConforming } {
+    let o = bloodpdf.PdfaOptions {}
+    let from: u64 = 3
+    if a.len() > 3 {
+        if bloodpdf.PdfaLevel.from_name(a[3]) is .Some(l) {
+            o.level = l
+            from = 4
+        }
+    }
+    for i in from..a.len() { o.fallbacks.push(bloodpdf.Fallback { name: a[i].clone(), data: std.sys.Fs.read(a[i])? }) }
+    let level = o.level
+    let r = d.to_pdfa(o)?
+    std.sys.Fs.write(a[2], r.data)?
+    for c in r.changes { say("- $c")? }
+    for p in r.report.problems { say("${p.rule}\t${p.place}\t${p.message}")? }
+    if !r.report.conforms() {
+        say("${a[2]} was written, but it isn't ${level.name()} because of the problems above")?
+        fail NotConforming {}
+    }
+    say("${a[2]} conforms to ${level.name()}")?
+}

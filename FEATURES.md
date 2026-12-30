@@ -30,6 +30,7 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Signatures | Verify and create; RSA (PKCS#1 and PSS) and ECDSA P-256, P-384, P-521; PAdES and CMS; several per file; signing keys from PEM, DER and PKCS#12 files, with or without a password |
 | Signature trust | Certificate chains to the roots you choose (RFC 5280: expiry, intended use, constraints, policies), CRLs and OCSP answers, RFC 3161 time stamps on signatures and on documents, and validation data stored in the file, so that a signature stays valid after its certificate expires |
 | PDF/A validation | ISO 19005 parts 1 to 4, levels 1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e and 4f. Reports each broken rule with its place, under veraPDF's rule numbers |
+| PDF/A conversion | Existing files to any of those levels. Embeds fonts, sets colour profiles, removes transparency for part 1, and mends structure, annotations, metadata and damaged streams. Lists what it changed, and claims PDF/A only in a file that passes the validator |
 | Document | Bookmarks, destinations, actions, page labels, properties, XMP, attachments, layers, structure tree |
 
 ## Partial
@@ -43,7 +44,8 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Printing | A side with transparency, gradients or patterns goes into PostScript as one picture. No encrypted connections (`ipps`), printer sign-in, finding printers on the network, or drivers for printers that take only a maker's own format |
 | New text | One glyph per character: no ligatures, Arabic joining or Indic shaping |
 | Substitute fonts | The standard 14 are built in. Chinese, Japanese, Korean and other text without an embedded font needs a font passed in `RenderOptions.fallbacks` |
-| PDF/A | Validates, but doesn't convert files to PDF/A. What a machine can't judge, such as whether tags describe the content well, isn't checked |
+| PDF/A validation | What a machine can't judge, such as whether tags describe the content well, isn't checked |
+| PDF/A conversion | Text whose font isn't in the file needs a font passed in `PdfaOptions.fallbacks`, unless a built-in one has its characters. Levels 1a, 2a and 3a need a file that has tags already; tags aren't made up. 4f needs an attached file. A page that can't be kept otherwise, such as one with transparency in part 1, becomes a picture with its text behind it. Encryption goes, signatures lose their effect, and scripts and other actions that PDF/A forbids are removed |
 | Images | Samples of more than 8 bits are reduced to 8. An image made from a JBIG2 file shows its first page. Our JBIG2 files hold no approximated (lossy) shapes, by design |
 
 ## Missing
@@ -54,7 +56,7 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 
 ## How it was checked
 
-`blood test` runs 171 tests. Besides those, the command line tool was run against the public test
+`blood test` runs 196 tests. Besides those, the command line tool was run against the public test
 files of pdf.js (1,134) and PDFium, on 2026-12-25:
 
 | Check | Result |
@@ -112,3 +114,28 @@ Among the pdf.js files, most differences that were looked at are damaged fonts o
 two programs read differently, and Asian fonts whose characters veraPDF can't map to Unicode.
 Not all of them were looked at. Like veraPDF, the validator doesn't check what is drawn inside a
 soft mask.
+
+### Conversion to PDF/A
+
+Checked on 2026-12-30 with veraPDF 1.28.2 on the pdf.js test files under 3 MB. "Converted" means that
+this library's validator found no broken rule left.
+
+| Level | Files | Converted | veraPDF agrees |
+| --- | --- | --- | --- |
+| 2b | 1,128 | 1,070 | 1,064 |
+| 1b | 1,128 | 1,069 | 1,061 |
+| 3u, every second file | 564 | 532 | 526 |
+| 4, every second file | 564 | 534 | 532 |
+| 2a, files with tags | | 90 | 90 |
+| 1a, files with tags | | 87 | 87 |
+
+- At level 2b, 13 files can't be opened: 11 need a password, and two have no catalog or no pages.
+  One has a page of 0.004 units. The other 44 have text in a font that isn't in the file and that the built-in fonts can't replace.
+  With one Latin, one Japanese and one Chinese font as fallbacks, 24 of 41 such files converted, and veraPDF passed all 24.
+- The six that veraPDF rejects at 2b are `issue14881`, `issue7769`, `issue19532`, `issue7544`, `issue4630` and
+  `issue9252`. In the first two it can't read the kind of character table that the font has.
+- Of the veraPDF corpus files made to break a rule, 1,317 of 1,333 converted at their own level, and veraPDF passed 1,315.
+  The others mostly break a limit on length or nesting that can't be mended without changing what the file says.
+- First pages drawn by this library before and after conversion to 2b: 10 of 1,115 differ in over 0.2% of pixels.
+  The causes looked at were images that PDF/A doesn't let a reader smooth, icons that notes now have, form fields
+  drawn again from their value, transfer functions, and text without its font.

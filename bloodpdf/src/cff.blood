@@ -23,6 +23,8 @@ pub struct Cff {
     pub matrix: Matrix
     pub bbox: Rect
     priv type1: bool
+    /// A dictionary has a number without digits, which stricter readers refuse.
+    sloppy: bool = false
 }
 
 pub fn Cff.glyph_count(f: Cff) -> u64 { f.chars.len() }
@@ -61,6 +63,9 @@ priv fn read_index(d: [u8], at: u64) -> Index fails { Error } {
     Index { items, end: prev }
 }
 
+/// Stands in a DICT for a number that can't be read.
+const NO_NUMBER: u64 = 9999
+
 /// A DICT as (operator, operands); escaped operators are 1200 + second byte.
 priv fn read_dict(d: [u8]) -> Vec<(u64, Vec<f64>)> {
     let out: Vec<(u64, Vec<f64>)> = []
@@ -97,7 +102,9 @@ priv fn read_dict(d: [u8]) -> Vec<(u64, Vec<f64>)> {
                 }
                 i += 1
             }
-            ops.push(std.num.parse_f64(s) ?? 0.0)
+            let x = try std.num.parse_f64(s)
+            if !(x is .Ok(_)) { out.push((NO_NUMBER, [])) }
+            ops.push(x.ok() ?? 0.0)
         } else if b >= 32 && b <= 246 { ops.push(b.to_f64() - 139.0) }
         else if b >= 247 && b <= 250 && i < d.len() {
             ops.push((b.to_f64() - 247.0) * 256.0 + d[i].to_f64() + 108.0)
@@ -140,6 +147,7 @@ pub fn Cff.parse(move data: Vec<u8>) -> Cff fails { Error } {
         fd_select: [], names: [], cids: [], is_cid, encoding: Vec.filled(256, ""), matrix: Matrix.scale(0.001, 0.001)
         bbox: Rect.new(0.0, 0.0, 0.0, 0.0), type1: false
     }
+    for x in top { if x.0 == NO_NUMBER { f.sloppy = true } }
     let mt = dict_ops(top, 1207)
     if mt.len() == 6 { f.matrix = Matrix.from_nums(mt) }
     if Rect.from_nums(dict_ops(top, 5)) is .Some(r) { f.bbox = r }
@@ -184,6 +192,7 @@ priv fn read_private(d: [u8], m: Vec<(u64, Vec<f64>)>, mut f: Cff) {
         let at = p[1].to_u64()
         if at + len <= d.len() {
             let pd = read_dict(d[at..at + len])
+            for x in pd { if x.0 == NO_NUMBER { f.sloppy = true } }
             nom = dict_num(pd, 21, 0.0)
             def = dict_num(pd, 20, 0.0)
             let s = dict_num(pd, 19, 0.0).to_u64()

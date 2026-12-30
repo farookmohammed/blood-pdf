@@ -1,0 +1,232 @@
+/// Writes CFF font programs from outlines, for fonts that must be embedded but have no usable
+/// program of their own.
+namespace bloodpdf
+
+/// A glyph for a new font: its outline and advance in thousandths of an em.
+struct NewGlyph {
+    name: str
+    cid: u32
+    width: f64
+    path: Path
+}
+
+priv fn cff_index(mut out: Vec<u8>, items: [Vec<u8>]) {
+    out.push_u16_be(items.len().to_u16())
+    if items.len() == 0 { return }
+    out.push(4)
+    let at: u64 = 1
+    out.push_u32_be(1)
+    for x in items {
+        at += x.len()
+        out.push_u32_be(at.to_u32())
+    }
+    for x in items { out.push_bytes(x) }
+}
+
+/// A DICT integer that always takes five bytes, so that offsets don't move what follows.
+priv fn dict_int(mut out: Vec<u8>, n: u64) {
+    out.push(29)
+    out.push_u32_be(n.to_u32())
+}
+
+priv fn dict_op(mut out: Vec<u8>, op: u64) {
+    if op >= 1200 {
+        out.push(12)
+        out.push((op - 1200).to_u8())
+    } else { out.push(op.to_u8()) }
+}
+
+/// A number in a charstring, to 1/65536. Returns the value written.
+priv fn char_num(mut out: Vec<u8>, x: f64) -> f64 {
+    let near = std.f64.round(x)
+    if fabs(x - near) < 0.004 && fabs(near) <= 32000.0 {
+        let n = near.to_i64()
+        if n >= -107 && n <= 107 { out.push((n + 139).to_u8()) }
+        else if n >= 108 && n <= 1131 {
+            let v = (n - 108).to_u64()
+            out.push((247 + v / 256).to_u8())
+            out.push((v % 256).to_u8())
+        } else if n >= -1131 && n <= -108 {
+            let v = (-n - 108).to_u64()
+            out.push((251 + v / 256).to_u8())
+            out.push((v % 256).to_u8())
+        } else {
+            out.push(28)
+            out.push_u16_be((n & 0xFFFF).to_u16())
+        }
+        return near
+    }
+    let v = std.f64.round(fclamp(x, -32000.0, 32000.0) * 65536.0).to_i64()
+    out.push(255)
+    out.push_u32_be((v & 0xFFFF_FFFF).to_u32())
+    v.to_f64() / 65536.0
+}
+
+/// The outline as a Type 2 charstring, without hints. `nominal` widths are 0.
+priv fn charstring(g: NewGlyph) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = char_num(mut out, g.width)
+    // Where the numbers written so far have led, so that rounding doesn't add up.
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let open = false
+    // The operator whose operands are being collected, and how many there are.
+    let pending: u8 = 0
+    let count: u64 = 0
+    for s in g.path.segs {
+        let v: Vec<f64> = []
+        let op: u8 = 0
+        match s {
+            .Move(a, b) => {
+                op = 21
+                v = [a, b]
+                sx = a
+                sy = b
+                open = true
+            }
+            .Line(a, b) => {
+                op = 5
+                v = [a, b]
+            }
+            .Cubic(a, b, c, e, f, h) => {
+                op = 8
+                v = [a, b, c, e, f, h]
+            }
+            .Close => {
+                open = false
+                continue
+            }
+        }
+        if !v[0].is_finite() || !v[1].is_finite() { continue }
+        if op != 21 && !open {
+            // Drawing goes on from the start of a closed figure.
+            if pending != 0 { out.push(pending) }
+            pending = 0
+            count = 0
+            x += char_num(mut out, sx - x)
+            y += char_num(mut out, sy - y)
+            out.push(21)
+            open = true
+        }
+        if pending != 0 && (pending != op || op == 21 || count + v.len() > 46) {
+            out.push(pending)
+            pending = 0
+            count = 0
+        }
+        let i: u64 = 0
+        while i + 1 < v.len() {
+            x += char_num(mut out, v[i] - x)
+            y += char_num(mut out, v[i + 1] - y)
+            i += 2
+        }
+        count += v.len()
+        pending = op
+    }
+    if pending != 0 { out.push(pending) }
+    out.push(14)
+    out
+}
+
+/// A bare CFF program. The first glyph must be `.notdef`. With `cid`, the font is CID-keyed
+/// under Adobe-Identity-0 and `NewGlyph.cid` counts; otherwise the names do.
+fn write_cff(name: str, glyphs: [NewGlyph], cid: bool) -> Vec<u8> {
+    let std_names = table_names(CFF_STRINGS)
+    let known: Map<str, u64> = Map.new()
+    for i in 0..std_names.len() { if !known.contains(std_names[i]) { known.insert(std_names[i].clone(), i) } }
+    let strings: Vec<Vec<u8>> = []
+    if cid { for s in ["Adobe", "Identity"] { strings.push(std.bytes.of_str(s)) } }
+    let charset: Vec<u8> = [0]
+    let chars: Vec<Vec<u8>> = []
+    let box = Rect.new(0.0, 0.0, 0.0, 0.0)
+    for i in 0..glyphs.len() {
+        chars.push(charstring(glyphs[i]))
+        for s in glyphs[i].path.segs {
+            match s {
+                .Move(a, b) | .Line(a, b) => box = box.join(Rect.new(a, b, a, b))
+                .Cubic(a, b, c, e, f, h) => box = box.join(Rect.new(a, b, c, e)).join(Rect.new(f, h, f, h))
+                .Close => {}
+            }
+        }
+        if i == 0 { continue }
+        if cid {
+            charset.push_u16_be(glyphs[i].cid.to_u16())
+            continue
+        }
+        let sid = known.lookup(glyphs[i].name) ?? 0
+        if sid == 0 {
+            sid = 391 + strings.len()
+            strings.push(std.bytes.of_str(glyphs[i].name))
+        }
+        charset.push_u16_be(sid.to_u16())
+    }
+    let head: Vec<u8> = [1, 0, 4, 4]
+    cff_index(mut head, [std.bytes.of_str(name)])
+    let tail: Vec<u8> = []
+    cff_index(mut tail, strings)
+    cff_index(mut tail, [])
+    let charstrings: Vec<u8> = []
+    cff_index(mut charstrings, chars)
+    // defaultWidthX and nominalWidthX, both 0.
+    let private: Vec<u8> = [139, 20, 139, 21]
+    let select: Vec<u8> = [3]
+    select.push_u16_be(1)
+    select.push_u16_be(0)
+    select.push(0)
+    select.push_u16_be(glyphs.len().to_u16())
+    // Every pass has the same size; the second one has the right offsets.
+    let base: u64 = 0
+    let out: Vec<u8> = []
+    for _ in 0..2 {
+        let cs_at = base + charset.len()
+        let priv_at = cs_at + charstrings.len()
+        let sel_at = priv_at + private.len()
+        let arr_at = sel_at + select.len()
+        let top: Vec<u8> = []
+        if cid {
+            dict_int(mut top, 391)
+            dict_int(mut top, 392)
+            dict_int(mut top, 0)
+            dict_op(mut top, 1230)
+            dict_int(mut top, 65535)
+            dict_op(mut top, 1234)
+        }
+        for v in [std.f64.floor(box.x0), std.f64.floor(box.y0), std.f64.ceil(box.x1), std.f64.ceil(box.y1)] {
+            top.push(29)
+            top.push_u32_be((fclamp(v, -32000.0, 32000.0).to_i64() & 0xFFFF_FFFF).to_u32())
+        }
+        dict_op(mut top, 5)
+        dict_int(mut top, base)
+        dict_op(mut top, 15)
+        dict_int(mut top, cs_at)
+        dict_op(mut top, 17)
+        if cid {
+            dict_int(mut top, arr_at)
+            dict_op(mut top, 1236)
+            dict_int(mut top, sel_at)
+            dict_op(mut top, 1237)
+        } else {
+            dict_int(mut top, private.len())
+            dict_int(mut top, priv_at)
+            dict_op(mut top, 18)
+        }
+        out = head.clone()
+        cff_index(mut out, [top])
+        out.push_bytes(tail)
+        base = out.len()
+    }
+    out.push_bytes(charset)
+    out.push_bytes(charstrings)
+    let priv_at = out.len()
+    out.push_bytes(private)
+    if cid {
+        out.push_bytes(select)
+        let fd: Vec<u8> = []
+        dict_int(mut fd, private.len())
+        dict_int(mut fd, priv_at)
+        dict_op(mut fd, 18)
+        cff_index(mut out, [fd])
+    }
+    out
+}

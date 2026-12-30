@@ -1,0 +1,133 @@
+/// Conversion to PDF/A (ISO 19005 parts 1 to 4): the public side and the order of the work.
+///
+/// The document is mended step by step, with the validator pointing out what is left, and then
+/// saved and checked as a whole. The claim to be PDF/A only goes into a file that passes.
+namespace bloodpdf
+
+pub struct PdfaOptions {
+    /// Level A needs a document that is tagged already; tags aren't made up.
+    pub level: PdfaLevel = PdfaLevel.A2b
+    /// Fonts for text whose own font isn't embedded.
+    pub fallbacks: Vec<Fallback> = []
+    /// An ICC profile that says what the device colours mean; empty picks sRGB or a CMYK one.
+    pub profile: Vec<u8> = []
+    /// Lets a page that can't be kept otherwise become a picture, with its text behind it.
+    pub rasterize: bool = true
+    pub dpi: f64 = 200.0
+}
+
+pub struct PdfaConversion {
+    pub data: Vec<u8>
+    /// What the validator says about `data`. When it isn't conforming, `data` doesn't claim to be.
+    pub report: PdfaReport
+    /// What the reader of the file might miss or want to know, in plain words.
+    pub changes: Vec<str>
+}
+
+/// The state of one conversion.
+struct Kit {
+    level: PdfaLevel
+    part: u64
+    o: PdfaOptions
+    changes: Vec<str>
+    /// Layers that are off.
+    hidden: Set<u32>
+    /// Fonts that can't be mended, and how often the others were tried.
+    stuck: Set<u32>
+    /// Fonts whose map to Unicode was looked at.
+    spoken: Set<str>
+    tried: Map<u32, u64>
+    text_forms: Map<u32, u32>
+    /// Fonts to take single characters from.
+    spares: Vec<Program>
+    /// The first definition of each spot colour, and a digest of what it looks like.
+    spots: Map<str, Obj>
+    looks: Map<str, str>
+    /// With part 4: the output intent's profile, which other colour spaces may not repeat.
+    same: Vec<u8>
+}
+
+/// A copy of the dictionary at `id`, or an empty one.
+fn Doc.dict_copy(d: Doc, id: Id) -> Dict { if d.dict_at(id) is .Some(m) { m.to_owned() } else { Dict.new() } }
+
+/// A copy of the dictionary under a key, or an empty one.
+fn Dict.dict_or_empty(m: Dict, d: Doc, key: str) -> Dict { if d.get_dict(m, key) is .Some(x) { x.to_owned() } else { Dict.new() } }
+
+fn Kit.note(mut k: Kit, s: str) { if !k.changes.contains(s) { k.changes.push(s.clone()) } }
+
+/// Converts the document to PDF/A and changes it on the way. Encryption is removed, and
+/// signatures lose their effect, because the file they signed is no longer the same.
+///
+/// Check `report.conforms()` afterwards: some files can't be converted without help, such as
+/// ones whose text needs a font that isn't there.
+pub fn Doc.to_pdfa(mut d: Doc, move o: PdfaOptions) -> PdfaConversion fails { Error } {
+    let level = o.level
+    let k = Kit {
+        level, part: level.part(), o, changes: [], hidden: d.hidden_layers(), stuck: Set.new(), spoken: Set.new(), tried: Map.new()
+        text_forms: Map.new(), spares: [], spots: Map.new(), looks: Map.new(), same: []
+    }
+    let _ = d.catalog()?
+    for x in k.o.fallbacks { k.spares.push(load_program(x.data)) }
+    if k.o.profile.len() > 0 && !k.good_output(k.o.profile) { fail .Invalid("the ICC profile isn't one PDF/A-${k.part} allows for output") }
+    if d.crypt is .Some(_) { k.note("the encryption was removed") }
+    d.remove_encryption()
+    d.version = if k.part == 4 { (2, 0) } else if k.part == 1 { (1, 4) } else { (1, 7) }
+    k.fix_pages(mut d)?
+    k.fix_document(mut d)
+    k.fix_annotations(mut d)
+    let u = k.collect(mut d)
+    k.fix_chinese(mut d)
+    k.fix_profiles(mut d)
+    k.find_spots(d)
+    k.tidy_all(mut d)
+    k.fix_contents(mut d, u)
+    k.fix_resources(mut d, u)
+    if k.part == 1 { k.fix_transparency(mut d) }
+    k.fix_colors(mut d)
+    k.fix_fonts_all(mut d)
+    if k.o.rasterize {
+        // Whatever else is wrong with a page, a picture of it is fine.
+        let v = Pdfa.new(level)
+        v.limit = 1_000_000
+        v.check_pages(d)
+        let todo: Map<u64, Vec<u32>> = Map.new()
+        for x in v.out {
+            let (n, a) = place_of(x.place)
+            if n == 0 || is_font_rule(x.rule) || x.rule is "6.2.3.3-1" | "6.2.3.3-2" | "6.2.3.3-3" { continue }
+            let xs = todo.lookup(n) ?? []
+            if a != 0 && !xs.contains(a) { xs.push(a) }
+            todo.insert(n, xs)
+        }
+        let list = d.pages()
+        for i in 0..list.len() {
+            let .Some(xs) = todo.lookup(i + 1) else { continue }
+            if k.picture(mut d, list[i], xs) { k.note("page ${i + 1} became a picture with its text behind it, because it has content that PDF/A doesn't allow") }
+        }
+        if todo.len() > 0 {
+            k.fix_colors(mut d)
+            k.fix_fonts_all(mut d)
+        }
+    }
+    k.drop_transfer(mut d)
+    k.fix_metadata(mut d, true)
+    let data = d.save(SaveOptions {})?
+    let report = check_pdfa(data, .Some(level))?
+    if !report.conforms() {
+        // Keep the findings, but not the claim.
+        k.fix_metadata(mut d, false)
+        data = d.save(SaveOptions {})?
+        report.claimed = .None
+    }
+    PdfaConversion { data, report, changes: k.changes.clone() }
+}
+
+fn is_font_rule(r: str) -> bool { r.starts_with("6.2.11") || r.starts_with("6.3.") || r.starts_with("6.2.10.") }
+
+priv fn Kit.fix_fonts_all(mut k: Kit, mut d: Doc) {
+    for _ in 0..8 {
+        let v = Pdfa.new(k.level)
+        v.limit = 1_000_000
+        let w = v.walk_pages(d)
+        if !k.fix_fonts(mut d, v, w) { break }
+    }
+}

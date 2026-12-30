@@ -39,6 +39,10 @@ let updated = d.save_incremental()?                 // or d.save(bloodpdf.SaveOp
 let report = bloodpdf.check_pdfa(bytes, .Some(.A2b))?  // .None takes the level the file names
 if !report.conforms() { for p in report.problems { log(p.rule, p.place, p.message) } }
 
+// Convert to PDF/A
+let pdfa = d.to_pdfa(bloodpdf.PdfaOptions { level: .A2b })?
+if pdfa.report.conforms() { write(pdfa.data) }      // pdfa.changes says what is different
+
 // Create
 let n = bloodpdf.Doc.new()
 let p = n.add_page(595.0, 842.0)
@@ -114,6 +118,7 @@ blood build --release -o bpdf
 ./bpdf sign in.pdf out.pdf ann.p12 keypass=SECRET tsa=http://tsa.example/
 ./bpdf signatures out.pdf roots=roots.pem online=yes
 ./bpdf validate in.pdf 2b               # PDF/A; the level is optional
+./bpdf topdfa in.pdf out.pdf 2b         # fonts for text without one may follow
 ./bpdf print in.pdf out.ps nup=2x2 paper=a4
 ./bpdf print in.pdf ipp://printer.local/ipp/print pages=1-4 sides=long
 ./bpdf printer ipp://printer.local/ipp/print
@@ -159,6 +164,7 @@ release, and creates the release first if there is none.
 | `canvas` `annot` `annot_draw` `forms` `nav` `docinfo` `xml` | Drawing, annotations, forms, bookmarks, metadata |
 | `print` `postscript` `pwg` `ipp` | Printing |
 | `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |
+| `to_pdfa` `to_pdfa_doc` `to_pdfa_page` `to_pdfa_font` `to_pdfa_xmp` `cff_write` `icc_make` | PDF/A conversion |
 | `*_tests` | Tests |
 
 The `tools/gen_*.py` scripts rebuild the tables in `src/data`. Their sources
