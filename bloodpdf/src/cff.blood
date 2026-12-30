@@ -9,9 +9,9 @@ pub struct Cff {
     gsubrs: Vec<(u64, u64)>
     /// One per font dictionary.
     subrs: Vec<Vec<(u64, u64)>>
-    priv nominal: Vec<f64>
+    nominal: Vec<f64>
     priv default_w: Vec<f64>
-    priv fd_matrix: Vec<Matrix>
+    fd_matrix: Vec<Matrix>
     fd_select: Vec<u8>
     /// Glyph names, or empty for a CID-keyed font.
     pub names: Vec<str>

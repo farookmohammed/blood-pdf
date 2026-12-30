@@ -1,6 +1,16 @@
 /// Fonts for new text: the 14 standard fonts, and embedded TrueType and OpenType files.
 namespace bloodpdf
 
+/// What a CID draws: one glyph of the font, or several put together as one new glyph. That way each CID
+/// stands for whole letters, and every reader gets the right text back.
+struct Drawn {
+    /// Glyphs with their places in font units.
+    parts: Vec<(u32, i64, i64)>
+    text: str
+    /// In font units.
+    advance: i64
+}
+
 /// Which way a paragraph runs: by its first letter, or as told.
 pub enum Direction { Auto, LeftToRight, RightToLeft }
 
@@ -26,8 +36,8 @@ pub struct OutFont {
     /// How to shape each script met so far, by script and direction.
     plans: Vec<Plan>
     plan_keys: Map<str, u64>
-    /// CID to its glyph and the text it stands for, and the other way round.
-    priv used: Map<u32, (u32, str)>
+    /// CID to what it draws and the text it stands for, and the other way round.
+    priv used: Map<u32, Drawn>
     priv cid_keys: Map<str, u32>
     priv next_cid: u32
 }
@@ -194,24 +204,30 @@ pub fn OutFont.show(mut f: OutFont, s: str) -> Vec<Obj> {
     out
 }
 
-/// The CID for a glyph that stands for `text`, and whether readers will get that text from it. A glyph
-/// that stands for several texts has a CID for each.
-fn OutFont.cid(mut f: OutFont, gid: u32, text: str) -> (u32, bool) {
-    if gid == 0 {
-        if !f.used.contains(0) { f.used.insert(0, (0, "\u{FFFD}")) }
-        return (0, true)
+/// The CID for a piece of a line; none when all 65,535 are taken.
+fn OutFont.cid(mut f: OutFont, w: Drawn) -> Option<u32> {
+    let single = w.parts.len() == 1 && w.parts[0].1 == 0 && w.parts[0].2 == 0
+    let gid = w.parts[0].0
+    if single && gid == 0 {
+        if !f.used.contains(0) { f.used.insert(0, Drawn { parts: [(0, 0, 0)], text: "\u{FFFD}", advance: w.advance }) }
+        return .Some(0)
     }
-    let key = "$gid $text"
-    if f.cid_keys.lookup(key) is .Some(c) { return (c, true) }
+    let key = w.text.clone()
+    for p in w.parts { key = "$key ${p.0}" }
+    if !single {
+        for p in w.parts { key = "$key ${p.1},${p.2}" }
+        key = "$key ${w.advance}"
+    }
+    if f.cid_keys.lookup(key) is .Some(c) { return .Some(c) }
     let c = gid
-    if f.used.contains(gid) {
-        if f.next_cid > 0xFFFF { return (gid, false) }
+    if !single || f.used.contains(gid) {
+        if f.next_cid > 0xFFFF { return .None }
         c = f.next_cid
         f.next_cid += 1
     }
-    f.used.insert(c, (gid, text.clone()))
+    f.used.insert(c, w.clone())
     f.cid_keys.insert(key, c)
-    (c, true)
+    .Some(c)
 }
 
 /// Text as a string operand, without kerning.
@@ -226,23 +242,22 @@ pub fn OutFont.encode(mut f: OutFont, s: str) -> Vec<u8> {
 pub fn Doc.finish_font(mut d: Doc, f: OutFont) fails { Error } {
     let .Some(sf) = f.shaping else { return }
     let t = sf.ttf
-    let pairs: Vec<(u32, u32)> = [(0, 0)]
-    let gids: Vec<u32> = [0]
-    let straight = true
-    for c in f.used.keys() {
-        let g = (f.used.lookup(c) ?? (0, "")).0
-        if c == 0 { continue }
-        pairs.push((c, g))
-        gids.push(g)
-        if c != g { straight = false }
+    let glyphs: Vec<(u32, Drawn)> = [(0, Drawn { parts: [(0, 0, 0)], text: "", advance: t.advance(0).to_i64() })]
+    let cids: Vec<u32> = []
+    for c in f.used.keys() { if c != 0 { cids.push(c) } }
+    cids.sort()
+    for c in cids {
+        if f.used.get_view(c) is .Some(w) {
+            let own: Drawn = w.to_owned()
+            glyphs.push((c, own))
+        }
     }
-    pairs.sort()
     let i = t.info()
     let k = 1000.0 / t.units
     let cff = t.is_cff()
     // Six letters derived from the glyphs mark a subset.
     let h: u64 = 7
-    for p in pairs { h = (h * 1_000_003 + p.0.to_u64() * 7 + p.1.to_u64()) % 308_915_776 }
+    for p in glyphs { h = (h * 1_000_003 + p.0.to_u64() * 7 + p.1.parts[0].0.to_u64()) % 308_915_776 }
     let full: str = ""
     for _ in 0..6 {
         full.push_byte((h % 26).to_u8() + 'A')
@@ -254,9 +269,9 @@ pub fn Doc.finish_font(mut d: Doc, f: OutFont) fails { Error } {
     let body: Vec<u8> = []
     if cff {
         prog.set("Subtype", name("CIDFontType0C"))
-        body = Cff.parse(t.table_data("CFF ").to_vec())?.subset(full, pairs)?
+        body = Cff.parse(t.table_data("CFF ").to_vec())?.subset(full, glyphs)?
     } else {
-        body = t.subset(gids)
+        body = t.subset_with(glyphs)
         prog.set("Length1", .Int(body.len().to_i64()))
     }
     let prog_id = d.add(.Stream(Stream { dict: prog, data: body }))
@@ -277,11 +292,11 @@ pub fn Doc.finish_font(mut d: Doc, f: OutFont) fails { Error } {
     let fd_id = d.add(.Dict(move fd))
     let w: Vec<Obj> = []
     let at: u64 = 0
-    while at < pairs.len() {
+    while at < glyphs.len() {
         let run: Vec<Obj> = []
-        let first = pairs[at].0
-        while at < pairs.len() && pairs[at].0 == first + run.len().to_u32() {
-            run.push(.Real(f.written_width(pairs[at].1)))
+        let first = glyphs[at].0
+        while at < glyphs.len() && glyphs[at].0 == first + run.len().to_u32() {
+            run.push(.Real(f.written(glyphs[at].1.advance)))
             at += 1
         }
         w.push(.Int(first.to_i64()))
@@ -298,16 +313,9 @@ pub fn Doc.finish_font(mut d: Doc, f: OutFont) fails { Error } {
     df.set("FontDescriptor", fd_id.obj())
     df.set("DW", .Int(1000))
     df.set("W", .Arr(w))
-    if !cff {
-        if straight { df.set("CIDToGIDMap", name("Identity")) } else {
-            let map: Vec<u8> = Vec.filled((pairs[pairs.len() - 1].0.to_u64() + 1) * 2, 0)
-            for p in pairs { map.put_u16_be(p.0.to_u64() * 2, p.1.to_u16()) }
-            let id = d.add(.Stream(Stream { dict: Dict.new(), data: map }))
-            df.set("CIDToGIDMap", id.obj())
-        }
-    }
+    if !cff { df.set("CIDToGIDMap", name("Identity")) }
     let df_id = d.add(.Dict(move df))
-    let uni = d.add(.Stream(Stream { dict: Dict.new(), data: f.unicode_cmap(pairs) }))
+    let uni = d.add(.Stream(Stream { dict: Dict.new(), data: f.unicode_cmap(cids) }))
     let m = Dict.typed("Font")
     m.set("Subtype", name("Type0"))
     m.set("BaseFont", name(full))
@@ -317,8 +325,17 @@ pub fn Doc.finish_font(mut d: Doc, f: OutFont) fails { Error } {
     d.put(f.id, .Dict(move m))
 }
 
-/// A glyph's width as the font dictionary gives it.
-fn OutFont.written_width(f: OutFont, gid: u32) -> f64 { std.f64.round(f.code_width(gid) * 100.0) / 100.0 }
+/// The width a reader takes for a code; `other` for standard fonts.
+fn OutFont.drawn_width(f: OutFont, code: u32, other: f64) -> f64 {
+    if f.shaping is .None { return other }
+    match f.used.get_view(code) { .Some(w) => f.written(w.advance), .None => 0.0 }
+}
+
+/// A width in font units as the font dictionary gives it.
+fn OutFont.written(f: OutFont, w: i64) -> f64 {
+    let k: f64 = if f.shaping is .Some(s) { 1000.0 / s.ttf.units } else { 1.0 }
+    std.f64.round(w.to_f64() * k * 100.0) / 100.0
+}
 
 priv fn push_hex(mut out: Vec<u8>, b: [u8]) {
     for c in b {
@@ -327,12 +344,12 @@ priv fn push_hex(mut out: Vec<u8>, b: [u8]) {
     }
 }
 
-priv fn OutFont.unicode_cmap(f: OutFont, pairs: [(u32, u32)]) -> Vec<u8> {
+priv fn OutFont.unicode_cmap(f: OutFont, cids: [u32]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
     out.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
-    let todo: Vec<u32> = []
-    for p in pairs { if f.used.contains(p.0) { todo.push(p.0) } }
+    let todo: Vec<u32> = if f.used.contains(0) { [0] } else { [] }
+    for c in cids { todo.push(c) }
     let at: u64 = 0
     while at < todo.len() {
         let n = std.num.min(todo.len() - at, 100)
@@ -345,7 +362,7 @@ priv fn OutFont.unicode_cmap(f: OutFont, pairs: [(u32, u32)]) -> Vec<u8> {
             gb.push_u16_be(g.to_u16())
             push_hex(mut out, gb)
             out.push_str("> <")
-            let s = (f.used.lookup(g) ?? (0, "")).1
+            let s: str = match f.used.get_view(g) { .Some(w) => w.text.clone(), .None => "" }
             let u: Vec<u8> = []
             push_utf16(mut u, s)
             push_hex(mut out, u)

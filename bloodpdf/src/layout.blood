@@ -179,18 +179,51 @@ priv fn OutFont.lay_run(f: OutFont, sf: ShapeFont, p: Plan, text: [u32], r: Run,
     }
 }
 
-/// Whether the glyphs of a piece stand for one character each, in reading order.
-priv fn Piece.plain(p: Piece) -> bool {
+/// In right-to-left text most readers turn around the characters of a line one by one, so a letter and
+/// its marks are kept apart there: each on its own if they are one glyph each, or else the letter and all
+/// of its marks. Empty if the piece can't be cut like that.
+priv fn OutFont.marked(f: OutFont, p: Piece) -> Vec<Drawn> {
     let n = p.glyphs.len()
     let i: u64 = 0
+    let out: Vec<Drawn> = []
+    let same = true
+    let first: u32 = 0
+    let rest: str = ""
+    let cut = true
     for c in p.text.chars() {
         let v: u32 = c
-        if i >= n { return false }
-        let g: view Put = p.glyphs[if p.rtl { n - 1 - i } else { i }]
-        if g.cp != v { return false }
+        if i >= n || p.glyphs[n - 1 - std.num.min(i, n - 1)].cp != v { same = false }
+        if i == 0 { first = v } else {
+            push_cp(mut rest, v)
+            if f.shaping is .Some(s) { if !is_mark_category(s.uni.category(v)) { cut = false } }
+        }
         i += 1
     }
-    i == n
+    if same && i == n {
+        for g in p.glyphs {
+            out.push(Drawn { parts: [(g.gid, f.units(g.xo), f.units(g.yo))], text: joined_points([g.cp]), advance: f.units(g.xa) })
+        }
+        return out
+    }
+    if !cut || rest == "" { return out }
+    let letter = Drawn { parts: [], text: joined_points([first]), advance: 0 }
+    let marks = Drawn { parts: [], text: rest, advance: 0 }
+    let pen: i64 = 0
+    for g in p.glyphs {
+        let part = (g.gid, pen + f.units(g.xo), f.units(g.yo))
+        if g.cp == first { letter.parts.push(part) } else { marks.parts.push(part) }
+        pen += f.units(g.xa)
+    }
+    letter.advance = pen
+    if letter.parts.len() == 0 || marks.parts.len() == 0 { return out }
+    out.push(marks)
+    out.push(letter)
+    out
+}
+
+/// Thousandths of an em in font units.
+priv fn OutFont.units(f: OutFont, v: f64) -> i64 {
+    if f.shaping is .Some(s) { std.f64.round(v * s.ttf.units / 1000.0).to_i64() } else { 0 }
 }
 
 /// What writes a line. `extra` is added to each space.
@@ -204,33 +237,66 @@ fn OutFont.parts(mut f: OutFont, text: [u32], base: u8, extra: f64) -> Vec<Part>
     let rise: f64 = 0.0
     let wide = f.shaping is .Some(_)
     for p in f.lay(text, base) {
+        if p.glyphs.len() == 0 {
+            owed += p.advance
+            continue
+        }
         let codes: Vec<u32> = []
+        let puts: Vec<Put> = p.glyphs.clone()
         let spoken = false
         if !wide {
-            let cp = p.glyphs[0].cp
+            let cp = puts[0].cp
             if f.code(cp) is .None { let _ = f.missing.insert(cp) }
-            codes.push(p.glyphs[0].gid)
+            codes.push(puts[0].gid)
         } else {
-            for g in p.glyphs {
+            for g in puts {
                 if g.gid != 0 { continue }
                 for c in text[p.from..std.num.max(p.to, p.from)] { if f.code(c) is .None { let _ = f.missing.insert(c) } }
             }
-            let one = p.glyphs.len() == 1
-            let plain = one || p.plain()
-            if !plain { spoken = true }
-            for g in p.glyphs {
-                let (c, sure) = f.cid(g.gid, if one { p.text.clone() } else { joined_points([g.cp]) })
-                if !sure { spoken = true }
+            let each: Vec<Drawn> = if p.rtl && puts.len() > 1 { f.marked(p) } else { [] }
+            if each.len() > 0 {
+                let own: Vec<Put> = []
+                for w in each {
+                    if f.cid(w) is .Some(c) {
+                        codes.push(c)
+                        own.push(Put { gid: 0, cp: 0, xa: f.written(w.advance), xo: 0.0, yo: 0.0 })
+                    }
+                }
+                if codes.len() == each.len() { puts = own } else { codes = [] }
+            }
+            // A glyph that is only moved along the line stays itself; anything else becomes one new glyph.
+            let alone = puts.len() == 1 && puts[0].yo == 0.0
+            let w = Drawn { parts: [], text: p.text.clone(), advance: 0 }
+            // One glyph for a letter and its accent reads as the letter that has both.
+            if p.rtl && puts.len() == 1 && chars_count(p.text) == 2 {
+                let one = joined_points([puts[0].cp])
+                let two = code_points(p.text)
+                if f.shaping is .Some(sf) { if (sf.uni.compose(two[0], two[1]) ?? 0) == puts[0].cp { w.text = one } }
+            }
+            let pen: i64 = 0
+            for g in puts {
+                w.parts.push((g.gid, if alone { 0 } else { pen + f.units(g.xo) }, f.units(g.yo)))
+                pen += f.units(g.xa)
+            }
+            w.advance = if alone && f.shaping is .Some(sf) { sf.advance(puts[0].gid) } else { pen }
+            if codes.len() > 0 {} else if f.cid(w) is .Some(c) {
                 codes.push(c)
+                if !alone { puts = [Put { gid: 0, cp: 0, xa: f.written(w.advance), xo: 0.0, yo: 0.0 }] }
+            } else {
+                spoken = true
+                for g in puts {
+                    let _ = f.cid(Drawn { parts: [(g.gid, 0, 0)], text: joined_points([g.cp]), advance: f.units(f.code_width(g.gid)) })
+                    codes.push(g.gid)
+                }
             }
         }
-        if spoken && codes.len() > 0 {
+        if spoken {
             if run.len() > 0 { arr.push(.Str(std.mem.replace(mut run, []))) }
             if arr.len() > 0 { out.push(.Array(std.mem.replace(mut arr, []))) }
             out.push(.Open(p.text.clone()))
         }
         for i in 0..codes.len() {
-            let g: view Put = p.glyphs[i]
+            let g: view Put = puts[i]
             if fabs(g.yo - rise) > 0.001 {
                 if run.len() > 0 { arr.push(.Str(std.mem.replace(mut run, []))) }
                 if arr.len() > 0 { out.push(.Array(std.mem.replace(mut arr, []))) }
@@ -245,9 +311,9 @@ fn OutFont.parts(mut f: OutFont, text: [u32], base: u8, extra: f64) -> Vec<Part>
                 owed -= move_by
             }
             if wide { run.push_u16_be(codes[i].to_u16()) } else { run.push(codes[i].to_u8()) }
-            owed += g.xa - (if wide { f.written_width(g.gid) } else { g.xa })
+            owed += g.xa - f.drawn_width(codes[i], g.xa)
         }
-        if spoken && codes.len() > 0 {
+        if spoken {
             if run.len() > 0 { arr.push(.Str(std.mem.replace(mut run, []))) }
             if arr.len() > 0 { out.push(.Array(std.mem.replace(mut arr, []))) }
             out.push(.Close)

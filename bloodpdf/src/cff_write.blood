@@ -124,8 +124,8 @@ priv fn kept_subrs(d: [u8], subs: [(u64, u64)], used: Vec<bool>) -> Vec<Vec<u8>>
     out
 }
 
-/// A CID-keyed font with the given glyphs as `(CID, glyph)`, in order of CID and beginning with `(0, 0)`.
-fn Cff.subset(f: Cff, full: str, pairs: [(u32, u32)]) -> Vec<u8> fails { Error } {
+/// A CID-keyed font with the given glyphs, in order of CID and beginning with 0.
+fn Cff.subset(f: Cff, full: str, pairs: Vec<(u32, Drawn)>) -> Vec<u8> fails { Error } {
     let d = f.data.view_of()
     let tops = read_index(d, read_index(d, d[2].to_u64())?.end)?
     let top = read_dict(span(d, tops.items[0]))
@@ -141,7 +141,7 @@ fn Cff.subset(f: Cff, full: str, pairs: [(u32, u32)]) -> Vec<u8> fails { Error }
     let programs: Vec<Vec<u8>> = []
     let select: Vec<u64> = []
     for p in pairs {
-        let g = p.1.to_u64()
+        let g = p.1.parts[0].0.to_u64()
         let fd: u64 = if f.is_cid && g < f.fd_select.len() { f.fd_select[g].to_u64() } else { 0 }
         if g >= f.chars.len() || fd >= fds.len() { fail .Invalid("a glyph is missing from the font") }
         if renumbered[fd] == 999 {
@@ -151,6 +151,15 @@ fn Cff.subset(f: Cff, full: str, pairs: [(u32, u32)]) -> Vec<u8> fails { Error }
         select.push(renumbered[fd])
         let pen = Pen.new()
         f.run2(f.chars[g], fd, mut pen, 0)
+        if p.1.parts.len() > 1 || p.1.parts[0].1 != 0 || p.1.parts[0].2 != 0 {
+            // Font dictionaries can scale differently, so all is brought to the first one's units.
+            let whole = Path.new()
+            for q in p.1.parts { whole.append(f.outline(q.0).0, Matrix.translate(q.1.to_f64(), q.2.to_f64())) }
+            let own = if fd < f.fd_matrix.len() { f.fd_matrix[fd] } else { Matrix {} }
+            if !own.is_identity() { if own.invert() is .Some(back) { whole = whole.transform(back) } }
+            programs.push(path_charstring(whole, .Some(p.1.advance.to_f64() / (if own.a != 0.0 { own.a } else { 1.0 }) - f.nominal[fd])))
+            continue
+        }
         if pen.composite {
             programs.push(path_charstring(pen.path, pen.width))
             continue

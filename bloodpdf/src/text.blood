@@ -135,6 +135,18 @@ priv fn reading_order(cs: [TextChar], v: Vec<u64>, angle: f64) -> (Vec<u64>, Vec
                     best = k
                 }
             }
+            // A mark without width can share its place with the letter drawn right after it.
+            if cs[c].rides() {
+                let later = false
+                let found = false
+                for k in v {
+                    if later && !found && !(direction_of(cs[k].text) is .Mark) {
+                        found = true
+                        if fabs(along(cs[k], angle).0 - along(cs[c], angle).0) < cs[c].size * 0.02 && cs[k].text.trim() != "" { best = k }
+                    }
+                    if k == c { later = true }
+                }
+            }
             if best != c {
                 marks.push((best, c))
                 continue
@@ -224,6 +236,9 @@ priv fn visual_lines(cs: [TextChar], o: TextOptions) -> Vec<Line> {
 
 pub fn fcmp(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
 
+/// A mark that takes no room of its own.
+priv fn TextChar.rides(c: TextChar) -> bool { c.width < c.size * 0.01 && direction_of(c.text) is .Mark }
+
 /// Whether a gap before `c` separates words.
 priv fn word_gap(angle: f64, c: TextChar, prev: TextChar) -> bool {
     let a = along(c, angle).0
@@ -245,7 +260,8 @@ pub fn words_of(cs: [TextChar], o: TextOptions) -> Vec<TextWord> {
         for i in l.chars {
             let c: view TextChar = cs[i]
             let blank = c.text.trim() == ""
-            if any && (blank || word_gap(l.angle, c, cs[last])) {
+            let rides = c.rides()
+            if any && !rides && (blank || word_gap(l.angle, c, cs[last])) {
                 if cur != "" { out.push(TextWord { text: cur.clone(), rect: r }) }
                 cur = ""
             }
@@ -254,7 +270,7 @@ pub fn words_of(cs: [TextChar], o: TextOptions) -> Vec<TextWord> {
                 cur.push(l.text(cs, i))
             }
             any = true
-            last = i
+            if !rides { last = i }
         }
         if cur != "" { out.push(TextWord { text: cur, rect: r }) }
     }
@@ -278,10 +294,11 @@ pub fn text_of(cs: [TextChar], o: TextOptions) -> str {
         let any = false
         for i in l.chars {
             let c: view TextChar = cs[i]
-            if any && !out.ends_with(" ") && c.text != " " { if word_gap(l.angle, c, cs[last]) { out.push(" ") } }
+            let rides = c.rides()
+            if any && !rides && !out.ends_with(" ") && c.text != " " { if word_gap(l.angle, c, cs[last]) { out.push(" ") } }
             out.push(if c.text == "\u{A0}" { " " } else { l.text(cs, i) })
             any = true
-            last = i
+            if !rides { last = i }
         }
         while out.ends_with(" ") {
             let n = out.len() - 1
@@ -328,7 +345,7 @@ pub fn Doc.find_text(d: Doc, page: Id, needle: str, o: SearchOptions) -> Vec<Mat
         for i in l.chars {
             let c: view TextChar = cs[i]
             if last is .Some(k) {
-                if c.text != " " && hay[hay.len() - 1] != 32 && word_gap(l.angle, c, cs[k]) {
+                if !c.rides() && c.text != " " && hay[hay.len() - 1] != 32 && word_gap(l.angle, c, cs[k]) {
                     hay.push(32)
                     from.push(.None)
                 }
@@ -338,7 +355,7 @@ pub fn Doc.find_text(d: Doc, page: Id, needle: str, o: SearchOptions) -> Vec<Mat
                 hay.push(if v == 0xA0 { 32 } else { v })
                 from.push(.Some(i))
             }
-            last = .Some(i)
+            if !c.rides() { last = .Some(i) }
         }
     }
     let want: Vec<u32> = []
