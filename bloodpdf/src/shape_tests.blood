@@ -1,4 +1,5 @@
-/// Tests of character properties.
+/// Tests of new text in all scripts: shaping, order, line breaking, and what a reader gets back.
+/// data/text_fixtures.blood has the fonts and the expected results.
 namespace bloodpdf
 
 test "character properties are read from the packed tables" {
@@ -13,4 +14,176 @@ test "character properties are read from the packed tables" {
     assert (u.compose('e', 0x301) ?? 0) == 0xE9
     assert (u.compose(0x1112, 0x1161) ?? 0) == 0xD558
     assert (u.compose(0xD558, 0x11AB) ?? 0) == 0xD55C
+}
+
+/// One of the fonts in the fixtures.
+priv fn sample_font(name: str) -> Vec<u8> {
+    let d = unpack_data(SHAPE_FONTS)
+    let at: u64 = 0
+    for n in SHAPE_FONT_NAMES.split(" ") {
+        let size = (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64()
+        if n == name { return d[at + 4..at + 4 + size].to_vec() }
+        at += 4 + size
+    }
+    []
+}
+
+priv fn data_lines(data: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.from_utf8_lossy(unpack_data(data)).split("\n") { if l != "" { out.push(l.clone()) } }
+    out
+}
+
+priv fn fields_of(line: str, by: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in line.split(by) { out.push(x.clone()) }
+    out
+}
+
+test "shaping gives HarfBuzz's glyphs and positions in twelve scripts" {
+    let cases = data_lines(SHAPE_CASES)
+    assert cases.len() > 50
+    let wrong: Vec<str> = []
+    for line in cases {
+        let p = fields_of(line, "|")
+        let f = ShapeFont.of(Ttf.parse(sample_font(p[0]))?)
+        let features: Vec<Feature> = []
+        for x in p[3].split(",") { if x.len() > 5 { features.push(Feature { tag: x[..4].clone(), value: (std.num.parse_i64(x[5..]) ?? 0).to_u32() }) } }
+        let rtl = p[2] == "1"
+        let plan = f.plan(p[1], "", rtl, features)
+        let row = ""
+        for x in f.shape(plan, hex_words(std.bytes.of_str(p[4])), rtl, Around { before: [], after: [], first: true }) { row = "$row ${x.gid}=${x.cluster}@${x.xo},${x.yo}+${x.xa}" }
+        if row.trim() != p[5] { wrong.push("$line | got $row") }
+    }
+    assert wrong == []
+}
+
+test "text direction follows the Unicode bidirectional algorithm" {
+    let u = Unicode.load()
+    let wrong: Vec<str> = []
+    for line in data_lines(BIDI_CASES) {
+        let p = fields_of(line, ";")
+        let (levels, para) = u.levels(hex_words(std.bytes.of_str(p[0])), (std.num.parse_i64(p[1]) ?? 0).to_u8())
+        let want = fields_of(p[3], " ")
+        let good = "$para" == p[2] && levels.len() == want.len()
+        for i in 0..want.len() { if want[i] != "x" && "${levels[i]}" != want[i] { good = false } }
+        let order = ""
+        for i in visual_order(levels) { if want[i] != "x" { order = "$order $i" } }
+        if !good || order.trim() != p[4].trim() { wrong.push(line.clone()) }
+    }
+    assert wrong == []
+}
+
+test "lines break where Unicode allows" {
+    let u = Unicode.load()
+    let wrong: Vec<str> = []
+    for line in data_lines(BREAK_CASES) {
+        let text: Vec<u32> = []
+        let want = ""
+        for w in line.split(" ") {
+            if w == "/" { want.push("1") } else if w == "+" { want.push("0") } else { for v in hex_words(std.bytes.of_str(w)) { text.push(v) } }
+        }
+        let got = "0"
+        let b = u.line_breaks(text)
+        for i in 1..b.len() { got.push(if b[i] { "1" } else { "0" }) }
+        got.push("1")
+        if want != got { wrong.push(line.clone()) }
+    }
+    assert wrong == []
+}
+
+/// A page with the text in the named font, saved and opened again.
+priv fn written(font: str, s: str, align: Align, width: f64) -> Doc fails { Error } {
+    let d = Doc.new()
+    let p = d.add_page(400.0, 200.0)
+    let f = d.embed_font(sample_font(font))?
+    let c = Canvas.new()
+    let left = c.text_box(mut f, 20.0, Rect.new(20.0, 10.0, 20.0 + width, 190.0), s, align, 1.6)
+    if left != "" { fail .Invalid("left over: $left") }
+    d.draw(p, c, false)
+    d.finish_font(f)?
+    open(d.save(SaveOptions {})?)?
+}
+
+test "shaped text can be read back in every script" {
+    for (font, s) in [("NotoSans", "office affluent AVATAR"), ("NotoNaskhArabic", "السلام لا بسم الله"), ("NotoSansHebrew", "שָׁלוֹם"),
+        ("NotoSansDevanagari", "हिन्दी क्षत्रिय कर्मचारी श्री"), ("NotoSansBengali", "কো ক্ষ লেখা"), ("NotoSansTamil", "மொழி கொ ஸ்ரீ"),
+        ("NotoSansKhmer", "ខ្មែរ ស្ត្រី"), ("NotoSansMyanmar", "မြန်မာ ကြောင်း"), ("NotoSansThai", "น้ำ ที่ ปู่")] {
+        let e = written(font, s, .Left, 360.0)?
+        let q = e.page(0)?
+        assert e.page_text(q, TextOptions {}).trim() == s
+        let dark: u64 = 0
+        let r = e.render(q, RenderOptions {})?
+        for i in 0..r.w * r.h { if r.data[i * r.n] < 100 { dark += 1 } }
+        assert dark > 60
+    }
+}
+
+test "Arabic letters join, and right-to-left text starts at the right" {
+    let d = Doc.new()
+    let f = d.embed_font(sample_font("NotoNaskhArabic"))?
+    // Joined letters are narrower than the same letters kept apart by zero-width non-joiners.
+    assert f.width("بسم", 100.0) < f.width("ب\u{200C}س\u{200C}م", 100.0)
+    let e = written("NotoNaskhArabic", "السلام لا بسم الله السلام لا بسم الله السلام لا بسم الله", .Justify, 150.0)?
+    let q = e.page(0)?
+    let (left, right): (f64, f64) = (999.0, 0.0)
+    let start = ""
+    for ch in e.page_chars(q) {
+        if ch.text.trim() == "" { continue }
+        if ch.rect.x1 > right { start = ch.text.clone() }
+        left = fmin(left, ch.rect.x0)
+        right = fmax(right, ch.rect.x1)
+    }
+    assert start == "ا" && fabs(right - 170.0) < 2.0 && fabs(left - 20.0) < 2.0
+}
+
+test "features can be turned off, and unknown characters are reported" {
+    let d = Doc.new()
+    let f = d.embed_font(sample_font("NotoSans"))?
+    let kerned = f.width("AVATAR", 100.0)
+    f.set_features("-kern -liga")
+    assert f.width("AVATAR", 100.0) > kerned + 1.0
+    let _ = f.show("A漢")
+    assert f.missing.contains(0x6F22) && !f.missing.contains('A')
+}
+
+test "a Type 1 font can be embedded, with its kerning and ligatures" {
+    let d = Doc.new()
+    let p = d.add_page(200.0, 100.0)
+    let f = d.embed_type1(unpack_data(FX_PFB), unpack_data(FX_AFM))?
+    assert f.name == "TestType1" && f.cap_height == 700.0
+    assert f.covers("AVfi\u{416}\u{410}") == false && f.covers("AVfi\u{41}")
+    assert near(f.width("AA", 10.0), 14.0) && near(f.width("AV", 10.0), 12.8)
+    assert near(f.width("fi", 10.0), 5.2)
+    let c = Canvas.new()
+    c.text(mut f, 20.0, 10.0, 50.0, "AV fi Ж")
+    d.draw(p, c, false)
+    d.finish_font(f)?
+    let e = open(d.save(SaveOptions {})?)?
+    let q = e.page(0)?
+    assert e.page_text(q, TextOptions {}).trim() == "AV fi Ж"
+    let r = e.render(q, RenderOptions {})?
+    assert r.data[(43 * r.w + 17) * r.n] < 40 && r.data[(43 * r.w + 180) * r.n] == 255
+    // Without its metrics file the font still works, unkerned.
+    let g = d.embed_font(unpack_data(FX_PFB))?
+    assert near(g.width("AV", 10.0), 14.0)
+}
+
+/// How dark each box of 20 by 20 pixels is, along the line of text at the top of the first page.
+priv fn boxes(doc: Doc, n: u64) -> Vec<u64> fails { Error } {
+    let r = doc.render(doc.page(0)?, RenderOptions {})?
+    let out: Vec<u64> = []
+    for k in 0..n {
+        let sum: u64 = 0
+        for y in 10..34u64 { for x in 10 + k * 20..30 + k * 20 { sum += 255 - r.data[(y * r.w + x) * r.n].to_u64() } }
+        out.push(sum / 255)
+    }
+    out
+}
+
+test "Asian text without an embedded font is drawn with built-in outlines" {
+    let src = "%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 200 50]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>> endobj\n4 0 obj <</Length 62>> stream\nBT /F 20 Tf 10 20 Td <65E5672C304253E3> Tj ET                 \nendstream endobj\n5 0 obj <</Type/Font/Subtype/Type0/BaseFont/HeiseiKakuGo-W5/Encoding/UniJIS-UTF16-H/DescendantFonts[6 0 R]>> endobj\n6 0 obj <</Type/Font/Subtype/CIDFontType0/BaseFont/HeiseiKakuGo-W5/CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)/Supplement 2>>/DW 1000>> endobj\ntrailer <</Root 1 0 R>>\n%%EOF\n"
+    let b = boxes(open(src)?, 4)?
+    assert b[0] > 40 && b[1] > 40 && b[2] > 40 && b[3] > 40
+    assert b[0] != b[1]
 }
