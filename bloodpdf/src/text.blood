@@ -40,6 +40,7 @@ pub fn Doc.page_chars(d: Doc, page: Id) -> Vec<TextChar> {
 }
 
 priv fn chars_of(d: Doc, page: Id, mut it: Interp) -> Vec<TextChar> {
+    it.draws = false
     it.run_page(d, page, d.page_matrix(page))
     let out: Vec<TextChar> = []
     // Marked content with /ActualText replaces the characters inside it.

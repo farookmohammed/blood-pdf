@@ -587,7 +587,7 @@ priv fn Renderer.text(mut r: Renderer, d: Doc, mut it: Interp, run: TextRun, ctm
     let clip = r.clip(it, look.clip).bx
     if clip.empty() { return }
     for g in run.glyphs {
-        let key = (run.font << 40) | (g.char.gid.to_u64() << 16) | (g.char.code.to_u64() & 0xFFFF)
+        let key = (run.font << 48) | (g.char.gid.to_u64() << 16) | (g.char.code.to_u64() & 0xFFFF)
         if r.outlines.get_view(key) is .None { r.outlines.insert(key, it.out.fonts[run.font].outline(g.char)) }
         let .Some(p) = r.outlines.lookup(key) else { continue }
         if p.is_empty() { continue }

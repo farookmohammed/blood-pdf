@@ -1,0 +1,143 @@
+/// Built-in outlines for text whose font isn't embedded and that the standard fonts don't cover.
+/// `tools/gen_outlines.py` describes the format.
+namespace bloodpdf
+
+/// Glyph numbers from here on stand for characters of the built-in outlines.
+const BUILT_IN: u32 = 0x1000000
+
+priv const PARTS: u32 = 0x110000
+
+struct BuiltIn { path: Path, advance: f64 }
+
+/// Blocks opened so far, and what was read from them.
+struct Outlines {
+    serif: bool
+    /// Block number, with 1 << 24 for the letters of the serif or sans font, to its place.
+    index: Map<u32, (u64, u64)>
+    glyphs: Map<u32, BuiltIn>
+    opened: Set<u32>
+}
+
+priv fn add_index(mut o: Outlines, s: str, high: u32) {
+    let at: u64 = 0
+    let block: u32 = 0
+    let first = true
+    for w in s.split(" ") {
+        if first {
+            block = 0
+            for c in std.bytes.of_str(w) { block = block * 16 + hex_val(c).to_u32() }
+        } else {
+            let n = (std.num.parse_i64(w) ?? 0).to_u64()
+            o.index.insert(high | block, (at, n))
+            at += n
+        }
+        first = !first
+    }
+}
+
+fn Outlines.load(serif: bool) -> Outlines {
+    let o = Outlines { serif, index: Map.new(), glyphs: Map.new(), opened: Set.new() }
+    add_index(mut o, if serif { OUTLINES_SERIF_INDEX } else { OUTLINES_SANS_INDEX }, 1 << 24)
+    add_index(mut o, OUTLINES_REST_INDEX, 0)
+    o
+}
+
+priv fn read_zigzag(d: [u8], mut at: u64) -> i64 {
+    let v = read_varint(d, mut at).to_i64()
+    if v % 2 == 0 { v / 2 } else { -(v / 2) - 1 }
+}
+
+/// Reads one block. Characters that are there already stay.
+priv fn Outlines.open(mut o: Outlines, key: u32) {
+    if o.opened.contains(key) { return }
+    let _ = o.opened.insert(key)
+    let .Some(place) = o.index.lookup(key) else { return }
+    let all: str = if key >> 24 == 0 { OUTLINES_REST } else if o.serif { OUTLINES_SERIF } else { OUTLINES_SANS }
+    let d = unpack_data(all[place.0..place.0 + place.1])
+    if d.len() < 3 { return }
+    let units = (u16_at(d, 0) * 8).to_f64()
+    let n = d[2].to_u64() + 1
+    let at: u64 = 3
+    let chars: Vec<(u32, f64)> = []
+    for _ in 0..n {
+        let cp = (key & 0xFFFFFF) << 8 | d[at].to_u32()
+        at += 1
+        chars.push((cp, read_varint(d, mut at).to_f64() / units))
+    }
+    // The shapes: numbers of points, or of the characters a glyph is put together from.
+    let shapes: Vec<(bool, Vec<u32>)> = []
+    let points: u64 = 0
+    let steps: u64 = 0
+    for _ in 0..n {
+        let k = read_varint(d, mut at)
+        let list: Vec<u32> = []
+        for _ in 0..k / 2 {
+            let v = read_varint(d, mut at)
+            list.push(v)
+            if k % 2 == 0 { points += v.to_u64() }
+            steps += if k % 2 == 0 { v.to_u64() } else { 1 }
+        }
+        shapes.push((k % 2 == 1, list))
+    }
+    let bits = at
+    at += (points + 7) / 8
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    for _ in 0..steps { xs.push(read_zigzag(d, mut at)) }
+    for _ in 0..steps { ys.push(read_zigzag(d, mut at)) }
+    let p: u64 = 0
+    let s: u64 = 0
+    for i in 0..n {
+        let path = Path.new()
+        let (x, y): (i64, i64) = (0, 0)
+        for v in shapes[i].1 {
+            if shapes[i].0 {
+                let part = PARTS + v
+                o.open(part >> 8)
+                if o.glyphs.get_view(part) is .Some(g) { path.append(g.path, Matrix.translate(xs[s].to_f64() / units, ys[s].to_f64() / units)) }
+                s += 1
+                continue
+            }
+            let rx: Vec<f64> = []
+            let ry: Vec<f64> = []
+            let on: Vec<u8> = []
+            for _ in 0..v {
+                x += xs[s]
+                y += ys[s]
+                rx.push(x.to_f64())
+                ry.push(y.to_f64())
+                on.push((d[bits + p / 8].to_u32() >> (p % 8).to_u32() & 1).to_u8())
+                p += 1
+                s += 1
+            }
+            contour(mut path, rx, ry, on, Matrix.scale(1.0 / units, 1.0 / units))
+        }
+        if !o.glyphs.contains(chars[i].0) { o.glyphs.insert(chars[i].0, BuiltIn { path, advance: chars[i].1 }) }
+    }
+}
+
+/// Makes sure that a character is read, if there is an outline for it.
+fn Outlines.want(mut o: Outlines, cp: u32) {
+    if o.glyphs.contains(cp) || cp >= PARTS { return }
+    o.open(1 << 24 | cp >> 8)
+    if !o.glyphs.contains(cp) { o.open(cp >> 8) }
+}
+
+/// The forms that brackets and punctuation take in vertical lines.
+fn upright_form(cp: u32) -> u32 {
+    match cp {
+        0xFF0C => 0xFE10, 0x3001 => 0xFE11, 0x3002 => 0xFE12, 0xFF1A => 0xFE13, 0xFF1B => 0xFE14, 0x2025 => 0xFE30, 0x2026 => 0xFE19, 0x2014 => 0xFE31, 0x2013 => 0xFE32
+        0xFF3F => 0xFE33, 0xFF08 => 0xFE35, 0xFF09 => 0xFE36, 0xFF5B => 0xFE37, 0xFF5D => 0xFE38, 0x3014 => 0xFE39, 0x3015 => 0xFE3A
+        0x3010 => 0xFE3B, 0x3011 => 0xFE3C, 0x300A => 0xFE3D, 0x300B => 0xFE3E, 0x3008 => 0xFE3F, 0x3009 => 0xFE40, 0x300C => 0xFE41
+        0x300D => 0xFE42, 0x300E => 0xFE43, 0x300F => 0xFE44
+        _ => cp
+    }
+}
+
+/// Characters that lie on their side in vertical lines: the long vowel mark, dashes and the like.
+fn lies_down(cp: u32) -> bool {
+    match cp {
+        0x30FC | 0x301C | 0xFF5E | 0xFF0D | 0xFF1D | 0x2015 | 0x2212 | 0xFF3B | 0xFF3D | 0x3016 | 0x3017 => true
+        _ => false
+    }
+}

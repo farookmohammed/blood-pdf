@@ -39,6 +39,11 @@ pub struct Font {
     priv fake_italic: bool
     /// Widths of the substitute's own glyphs, to squeeze it into the PDF's widths.
     priv substitute: bool
+    /// The substitute is for Chinese, Japanese or Korean.
+    priv east: bool
+    serif: bool
+    /// Built-in outlines of the characters met so far that the substitute lacks.
+    extra: Map<u32, BuiltIn>
 }
 
 /// One decoded character.
@@ -74,7 +79,7 @@ pub fn Doc.load_font(d: Doc, m: Dict, names: GlyphNames, fallbacks: [Fallback]) 
         widths: Vec.filled(256, 0.0), cid_widths: Map.new(), default_width: 0.0, v_default: (880.0, -1000.0)
         v_metrics: Map.new(), cmap: CMap.new(), to_unicode: .None, cid_unicode: .None, cid_to_gid: []
         gid_unicode: Map.new(), gids: Vec.filled(256, 0), texts: Vec.filled(256, ""), fake_bold: false
-        fake_italic: false, substitute: false
+        fake_italic: false, substitute: false, east: false, serif: false, extra: Map.new()
     }
     if d.get(m, "ToUnicode") is .Stream(s) {
         let data = d.decode(s) catch { _ => [] }
@@ -211,7 +216,7 @@ priv fn Doc.load_simple(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallbac
                 .Err(_) => {}
             }
         }
-        f.substitute = true
+        f.stand_in()
     }
     if ws.len() == 0 && !(f.kind is .Type3) {
         if core_name is .Some(n) {
@@ -229,12 +234,24 @@ priv fn Doc.load_simple(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallbac
     }
     for c in 0..256 {
         f.gids[c] = if f.kind is .Type3 { 0 } else { simple_gid(f, c.to_u32(), names, named || diffs, symbolic) }
+        if f.gids[c] == 0 && f.substitute && f.encoding[c] != "" {
+            let cp = names.code_point(f.encoding[c])
+            if cp > 32 { f.gids[c] = BUILT_IN + cp }
+        }
         if !have[c] {
             f.widths[c] = f.default_width
             if ws.len() == 0 && f.default_width == 0.0 && !(f.kind is .Type3) { f.widths[c] = f.program_width(f.gids[c]) ?? 0.0 }
         }
         f.texts[c] = simple_text(f, c.to_u32(), names)
     }
+}
+
+/// Notes what a substitute should look like.
+priv fn Font.stand_in(mut f: Font) {
+    f.substitute = true
+    let n = guess_core(f)
+    f.serif = n.starts_with("Times")
+    f.fake_italic = n.contains("Italic") || n.contains("Oblique")
 }
 
 /// The best standard font for an unknown, unembedded one.
@@ -434,7 +451,8 @@ priv fn Doc.load_type0(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallback
                 .Err(_) => {}
             }
         }
-        f.substitute = true
+        f.stand_in()
+        f.east = ordering is "Japan1" | "GB1" | "CNS1" | "Korea1" | "KR"
         // The substitute is reached through Unicode.
         if f.program is .Cff(c) {
             for i in 0..c.names.len() {
@@ -497,8 +515,11 @@ priv fn Font.cid_gid(f: Font, cid: u32, text: str) -> u32 {
     if f.substitute {
         for c in text.chars() {
             let cp: u32 = c
-            if f.program is .TrueType(t) { return t.glyph_for(cp) }
-            return f.gid_unicode.lookup(cp) ?? 0
+            let g: u32 = 0
+            if f.program is .TrueType(t) { g = t.glyph_for(cp) }
+            else if !(f.east && cp >= 0x2000) { g = f.gid_unicode.lookup(cp) ?? 0 }
+            if g != 0 || cp <= 32 { return g }
+            return BUILT_IN + (if f.vertical { upright_form(cp) } else { cp })
         }
         return 0
     }
@@ -509,6 +530,7 @@ priv fn Font.cid_gid(f: Font, cid: u32, text: str) -> u32 {
 
 /// The program's own advance for a glyph, in 1/1000 em.
 pub fn Font.program_width(f: Font, gid: u32) -> Option<f64> {
+    if gid >= BUILT_IN { return match f.extra.get_view(gid - BUILT_IN) { .Some(g) => .Some(g.advance * 1000.0), .None => .Some(600.0) } }
     match f.program {
         .TrueType(t) => .Some(t.advance(gid) * 1000.0 / t.units)
         .Cff(c) => {
@@ -524,6 +546,7 @@ pub fn Font.program_width(f: Font, gid: u32) -> Option<f64> {
 
 /// The outline of a character on a 1-unit em. A substitute is squeezed to the PDF's width.
 pub fn Font.outline(f: Font, c: Char) -> Path {
+    if c.gid >= BUILT_IN { return f.built_in(c) }
     let p = match f.program {
         .TrueType(t) => t.outline(c.gid).transform(Matrix.scale(1.0 / t.units, 1.0 / t.units))
         .Cff(x) => {
@@ -541,6 +564,19 @@ pub fn Font.outline(f: Font, c: Char) -> Path {
         }
     }
     p
+}
+
+priv fn Font.built_in(f: Font, c: Char) -> Path {
+    let .Some(g) = f.extra.get_view(c.gid - BUILT_IN) else { return Path.new() }
+    // Upright on its side around the middle of the em box.
+    if f.vertical && lies_down(c.gid - BUILT_IN) { return g.path.transform(Matrix.new(0.0, -1.0, 1.0, 0.0, 0.12, 0.88)) }
+    let m = if f.fake_italic { Matrix.new(1.0, 0.0, 0.2, 1.0, 0.0, 0.0) } else { Matrix {} }
+    // Opening brackets stand at the end of a wide cell.
+    let cp = c.gid - BUILT_IN
+    let opens = cp is 0x2018 | 0x201C | 0x3008 | 0x300A | 0x300C | 0x300E | 0x3010 | 0x3014 | 0x3016 | 0xFF08 | 0xFF3B | 0xFF5B
+    if f.east && !f.vertical && opens && c.width > g.advance * 1000.0 { m = m.then(Matrix.translate(c.width / 1000.0 - g.advance, 0.0)) }
+    if !f.vertical && c.width > 0.0 && g.advance > 0.0 && c.width < g.advance * 980.0 { m = m.then(Matrix.scale(c.width / 1000.0 / g.advance, 1.0)) }
+    g.path.transform(m)
 }
 
 /// Encodes text for a simple font; a character it lacks is dropped.

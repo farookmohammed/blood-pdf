@@ -433,7 +433,7 @@ priv fn Ttf.add_outline(t: Ttf, gid: u64, m: Matrix, mut out: Path, depth: u64) 
 priv fn i8_of(b: u8) -> f64 { if b < 128 { b.to_f64() } else { b.to_f64() - 256.0 } }
 
 /// One quadratic contour, with implied on-curve points, as cubics.
-priv fn contour(mut out: Path, xs: [f64], ys: [f64], fl: [u8], m: Matrix) {
+fn contour(mut out: Path, xs: [f64], ys: [f64], fl: [u8], m: Matrix) {
     let n = xs.len()
     let start: (f64, f64) = (xs[0], ys[0])
     let from: u64 = 1
