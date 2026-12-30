@@ -318,22 +318,9 @@ priv fn Doc.signed(d: Doc, id: Id) -> bool {
 /// A key with its certificate first and any issuers after it.
 pub struct Signer { pub key: PrivateKey, pub certs: Vec<Certificate> }
 
-/// Reads a key and certificates from PEM text, in any order; the signer's certificate has to
-/// come before its issuers.
-pub fn Signer.from_pem(d: [u8]) -> Signer fails { Error } {
-    let key: Option<PrivateKey> = .None
-    let certs: Vec<Certificate> = []
-    for b in pem_blocks(d) {
-        if b.0 == "CERTIFICATE" { certs.push(Certificate.parse(b.1)?) }
-        if b.0 == "ENCRYPTED PRIVATE KEY" { fail .Unsupported("encrypted private keys") }
-        if b.0.ends_with("PRIVATE KEY") { key = .Some(PrivateKey.parse(b.1)?) }
-    }
-    if certs.len() == 0 { fail .Invalid("no certificate in the PEM file") }
-    match move key {
-        .Some(k) => Signer { key: k, certs }
-        .None => fail .Invalid("no private key in the PEM file")
-    }
-}
+/// Reads a key without a password, and certificates, from PEM text in any order. See
+/// `Signer.read` for other files.
+pub fn Signer.from_pem(d: [u8]) -> Signer fails { Error } { Signer.read([d.to_vec()], "")? }
 
 /// A detached CAdES (PKCS#7) signature with SHA-256.
 pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } {

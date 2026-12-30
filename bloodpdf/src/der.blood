@@ -251,7 +251,8 @@ fn rsa_sign(k: RsaKey, how: str, h: [u8]) -> Vec<u8> fails { Error } {
     let n = trimmed(k.n)
     let m = rsa_pad(digest_info(how, h), n.len())
     if m.len() != n.len() { fail .Invalid("the RSA key is too short") }
-    let out = big_bytes(mod_pow(big(m), k.d, big(n)), n.len())
+    let out = rsa_private(k, m)
+    if out.len() == 0 { fail .Invalid("the RSA key does not fit together") }
     if rsa_open(k, out) != m { fail .Invalid("the RSA key does not fit together") }
     out
 }
@@ -425,41 +426,6 @@ priv fn ecdsa_check(c: Curve, key: [u8], h: [u8], sig: [u8]) -> bool fails { Err
     rem_of(c.x_of(u).sub(r), c.n).is_zero()
 }
 
-/// Signs with a nonce derived from the key and hash (RFC 6979).
-fn ecdsa_sign(c: Curve, d: [u8], h: [u8]) -> Vec<u8> fails { Error } {
-    let x = big_bytes(big(d), c.size)
-    let z = big_bytes(rem_of(c.scalar(h), c.n), c.size)
-    let v: Vec<u8> = Vec.filled(32, 1)
-    let k: Vec<u8> = Vec.filled(32, 0)
-    for step in [0u8, 1] {
-        let m = v.clone()
-        m.push(step)
-        m.push_bytes(x)
-        m.push_bytes(z)
-        k = std.crypto.hmac_sha256(k, m).to_vec()
-        v = std.crypto.hmac_sha256(k, v).to_vec()
-    }
-    for _ in 0..100 {
-        let t: Vec<u8> = []
-        while t.len() < c.size {
-            v = std.crypto.hmac_sha256(k, v).to_vec()
-            t.push_bytes(v)
-        }
-        t.truncate(c.size)
-        let n = c.scalar(t)
-        if !n.is_zero() && n.sub(c.n).is_neg() {
-            let r = rem_of(c.x_of(c.times(n, c.g)), c.n)
-            let s = rem_of(inverse(n, c.n).mul(big(z).add(r.mul(big(x)))), c.n)
-            if !r.is_zero() && !s.is_zero() { return der_join(0x30, [der_uint(big_bytes(r, c.size)), der_uint(big_bytes(s, c.size))]) }
-        }
-        let m = v.clone()
-        m.push(0)
-        k = std.crypto.hmac_sha256(k, m).to_vec()
-        v = std.crypto.hmac_sha256(k, v).to_vec()
-    }
-    fail .Invalid("could not sign with this key")
-}
-
 // Certificates and keys.
 
 pub struct Certificate {
@@ -571,19 +537,7 @@ pub enum PrivateKey { Rsa(RsaKey), Ec(str, Vec<u8>), X25519(Vec<u8>) }
 /// The blocks of a PEM file as `(label, DER)`.
 pub fn pem_blocks(d: [u8]) -> Vec<(str, Vec<u8>)> {
     let out: Vec<(str, Vec<u8>)> = []
-    let label: str = ""
-    let body: str = ""
-    let at: u64 = 0
-    while at < d.len() {
-        let l = std.text.from_utf8_lossy(line_at(d, mut at)).trim()
-        if l.starts_with("-----BEGIN ") && l.ends_with("-----") {
-            label = l[11..l.len() - 5].clone()
-            body = ""
-        } else if l.starts_with("-----END ") {
-            if label != "" { out.push((label.clone(), std.enc.base64_decode_vec(body, .Standard) ?? [])) }
-            label = ""
-        } else if label != "" { body.push(l) }
-    }
+    for b in pem_parts(d) { out.push((b.label.clone(), b.data.clone())) }
     out
 }
 

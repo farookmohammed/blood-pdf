@@ -147,19 +147,33 @@ fn rsa_encrypt(k: RsaKey, m: [u8], oaep: bool, mut rng: Rng) -> Vec<u8> fails { 
     out
 }
 
+/// The message in PKCS#1 v1.5 encryption padding. It reads all of it whatever it finds, so that
+/// the time taken doesn't tell where the padding is wrong.
+priv fn pkcs1_message(em: [u8]) -> Option<Vec<u8>> {
+    if em.len() < 11 { return .None }
+    let bad = em[0].to_u64() | (em[1] ^ 2).to_u64()
+    let open: u64 = 0
+    let at: u64 = 0
+    for i in 2..em.len() {
+        let zero = std.crypto.ct_is_zero_u64(em[i].to_u64())
+        at = std.crypto.ct_select_u64(zero & (1 - open), i, at)
+        open = open | zero
+    }
+    bad = bad | (1 - open) | std.crypto.ct_is_zero_u64(at / 10)
+    if bad != 0 { return .None }
+    .Some(em[at + 1..].to_vec())
+}
+
 /// `alg` is the DER algorithm identifier that says how the padding was made.
 priv fn rsa_decrypt(k: RsaKey, alg: [u8], data: [u8]) -> Option<Vec<u8>> fails { Error } {
     let n = trimmed(k.n)
     if data.len() > n.len() + 1 || n.len() > 2048 || k.d.len() == 0 { return .None }
-    let em = big_bytes(mod_pow(big(data), k.d, big(n)), n.len())
+    let em = rsa_private(k, data)
+    if em.len() != n.len() { return .None }
     let a = der_kids(alg, der_at(alg, 0, alg.len())?)?
     let o = if a.len() > 0 { oid(alg, a[0]) } else { "" }
     if o == OID_RSA {
-        if em.len() < 11 || em[0] != 0 || em[1] != 2 { return .None }
-        let i: u64 = 2
-        while i < em.len() && em[i] != 0 { i += 1 }
-        if i < 10 || i >= em.len() { return .None }
-        return .Some(em.view_of()[i + 1..].to_vec())
+        return pkcs1_message(em)
     }
     if o != OID_OAEP { fail .Unsupported("key encryption algorithm $o") }
     let (how, mask): (str, str) = ("SHA-1", "SHA-1")
@@ -266,7 +280,7 @@ priv fn shared_secret(k: PrivateKey, peer: [u8]) -> Vec<u8> fails { Error } {
         .Ec(o, x) => {
             let .Some(c) = curve_named(o) else { fail .Unsupported("elliptic curve $o") }
             let .Some(q) = c.point(peer) else { fail .Invalid("the envelope's key is not on the recipient's curve") }
-            big_bytes(c.x_of(c.times(rem_of(big(x), c.n), q)), c.size)
+            c.secret_times(x, q).0
         }
         .X25519(x) => {
             if peer.len() != 32 || x.len() != 32 { fail .Invalid("bad X25519 key") }
@@ -396,10 +410,14 @@ fn make_envelope(content: [u8], c: Certificate, oaep: bool, mut rng: Rng) -> Vec
             kind = algorithm(OID_X25519, [])
         } else {
             let .Some(v) = curve_named(c.curve) else { fail .Unsupported("elliptic curve ${c.curve}") }
-            let one = std.bigint.BigInt.one()
-            let x = rem_of(big(rng.take(v.size + 16)), v.n.sub(one)).add(one)
-            point.push_bytes(v.point_bytes(v.times(x, v.g)))
-            own = .Ec(c.curve.clone(), big_bytes(x, v.size))
+            let .Some(q) = Modulus.new(big_bytes(v.n, v.size)) else { fail .Unsupported("elliptic curve ${c.curve}") }
+            // Sixteen bytes more than the order make every key about equally likely.
+            let x = q.leave(q.enter(rng.take(v.size + 16)))
+            let (px, py) = v.secret_times(x, v.g)
+            point.push(4)
+            point.push_bytes(px)
+            point.push_bytes(py)
+            own = .Ec(c.curve.clone(), x)
             kind = algorithm(OID_EC, der_oid(c.curve))
         }
         let ukm = rng.take(16)
