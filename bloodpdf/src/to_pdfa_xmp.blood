@@ -64,7 +64,7 @@ priv fn write_prop(mut out: str, mut p: Prefixes, n: XmpNode, depth: u64) {
 
 /// A packet with these properties.
 fn write_xmp(props: [XmpNode]) -> Vec<u8> {
-    let p = Prefixes { ns: [NS_RDF.clone()], prefix: ["rdf"] }
+    let p = Prefixes { ns: [NS_RDF.clone(), NS_PDFAID.clone()], prefix: ["rdf", "pdfaid"] }
     let body: str = ""
     for n in props {
         write_prop(mut body, mut p, n, 0)

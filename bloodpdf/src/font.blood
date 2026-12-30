@@ -466,7 +466,9 @@ priv fn Doc.load_type0(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallback
 }
 
 /// Fonts of Microsoft's whose glyphs 3 to 97 are the characters from space to `~`, in all versions.
-priv fn windows_order(n: str) -> bool {
+priv fn windows_order(fname: str) -> bool {
+    let n: str = ""
+    for p in fname.split("#20") { n.push(p) }
     for x in ["Arial", "TimesNewRoman", "CourierNew", "Verdana", "Georgia", "Tahoma", "TrebuchetMS", "ComicSansMS"] { if n.starts_with(x) { return !n.contains("Narrow") } }
     false
 }

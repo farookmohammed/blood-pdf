@@ -130,6 +130,9 @@ priv fn Doc.gather(mut d: Doc, mut u: Used, res: Id, outer: Id, depth: u64) {
                         if copy.has("Resources") {
                             r = d.own_dict(id, "Resources", "")
                             d.gather(mut u, r, outer, depth + 1)
+                        } else {
+                            // Glyphs may lean on the page's resources; not every checker looks there.
+                            d.set_at(id, "Resources", res.obj())
                         }
                         if d.get_dict(copy, "CharProcs") is .Some(ps) { for y in ps.to_owned().vals { if y.as_ref() is .Some(i) { if d.at(i) is .Stream(_) { d.gather_stream(mut u, i, r, outer, false, depth + 1) } } } }
                     }
@@ -280,6 +283,31 @@ priv fn Kit.fix_content(mut k: Kit, mut d: Doc, data: [u8], h: Holder, how: Pass
             hide.push(off)
         }
         let hidden = hide.contains(true)
+        // Longer strings than allowed go in pieces of whole two-byte codes.
+        let most: u64 = if k.part == 1 { 65534 } else { 32766 }
+        if o is "Tj" | "TJ" && args.len() == 1 && k.part != 4 {
+            let list: Vec<Obj> = if args[0] is .Arr(xs) { xs.clone() } else { [args[0].clone()] }
+            let long = false
+            for x in list { if x is .Str(s) { if s.len() > most { long = true } } }
+            if long {
+                let parts: Vec<Obj> = []
+                for x in list {
+                    let .Str(s) = x else {
+                        parts.push(x.clone())
+                        continue
+                    }
+                    let at: u64 = 0
+                    while at < s.len() {
+                        let end = std.num.min(at + most, s.len())
+                        parts.push(.Str(s.view_of()[at..end].to_vec()))
+                        at = end
+                    }
+                }
+                o = "TJ"
+                args = [.Arr(parts)]
+                changed = true
+            }
+        }
         if o == "EMC" && hide.len() > 0 { hide.truncate(hide.len() - 1) }
         match o {
             "q" => modes.push(mode)
@@ -397,12 +425,47 @@ priv fn Kit.text_form(mut k: Kit, mut d: Doc, id: Id, outer: Id) -> Option<Id> {
     let has = false
     for op in parse_content(fresh) { if op.name is "Tj" | "TJ" | "'" | "\"" | "Do" { has = true } }
     if !has { return .None }
+    k.hide_type3(mut d, res)
     for x in ["Filter", "DecodeParms", "Length", "Group", "OC", "Metadata"] { t.dict.remove(x) }
     t.dict.set("Resources", res.obj())
     t.data = fresh
     let n = d.add(.Stream(move t))
     k.text_forms.insert(id.num, n.num)
     .Some(n)
+}
+
+/// Type 3 fonts take no notice of the invisible text mode, so behind a picture they get glyphs
+/// that draw nothing.
+priv fn Kit.hide_type3(mut k: Kit, mut d: Doc, res: Id) {
+    let fonts = d.dict_copy(res).dict_or_empty(d, "Font")
+    let changed = false
+    for i in 0..fonts.len() {
+        let .Dict(f) = d.resolve(fonts.vals[i]) else { continue }
+        if d.get_name(f, "Subtype") != "Type3" { continue }
+        changed = true
+        let old: u32 = 0
+        if fonts.vals[i].as_ref() is .Some(x) { old = x.num }
+        if k.text_forms.lookup(old) is .Some(n) {
+            fonts.vals[i] = .Ref(n, 0)
+            continue
+        }
+        let m = f.clone()
+        let procs = m.dict_or_empty(d, "CharProcs")
+        for j in 0..procs.len() {
+            let data: Vec<u8> = []
+            if d.resolve(procs.vals[j]) is .Stream(s) { data = d.decode(s) catch { _ => [] } }
+            let w: f64 = 0.0
+            let ops = parse_content(data)
+            if ops.len() > 0 && ops[0].name is "d0" | "d1" && ops[0].args.len() > 0 { w = ops[0].args[0].as_f64() ?? 0.0 }
+            procs.vals[j] = d.add(.Stream(Stream { dict: Dict.new(), data: write_content([Op { name: "d0", args: [.Real(w), .Int(0)] }]) })).obj()
+        }
+        m.set("CharProcs", .Dict(move procs))
+        m.set("Resources", .Dict(Dict.new()))
+        let n = d.add(.Dict(move m))
+        if old != 0 { k.text_forms.insert(old, n.num) }
+        fonts.vals[i] = n.obj()
+    }
+    if changed { d.set_at(res, "Font", .Dict(move fonts)) }
 }
 
 /// Mends every content stream.
@@ -654,6 +717,7 @@ fn Kit.picture(mut k: Kit, mut d: Doc, page: Id, notes: [u32]) -> bool {
     let res = d.add(.Dict(d.page_resources(page)))
     let content = d.page_content(page)
     let words = k.fix_content(mut d, content, Holder { id: page, page: true, res, outer: res }, .TextOnly) ?? []
+    k.hide_type3(mut d, res)
     let keep = Dict.new()
     let all = d.dict_copy(res)
     let used: Set<str> = Set.new()

@@ -355,6 +355,10 @@ priv fn Pdfa.check_glyph(mut v: Pdfa, mut w: PdfaWalk, d: Doc, i: u64, code: u32
         } else { g = w.fonts[i].simple_glyph(w.names, code) }
     }
     let known = kind is .Type3 || !(w.fonts[i].program is .None)
+    if hidden && known && w.fonts[i].embedded {
+        let _ = w.fonts[i].used.insert(cid)
+        if g.present && g.name != "" { let _ = w.fonts[i].used_names.insert(g.name.clone()) }
+    }
     if !hidden && known {
         if !g.present && code != 0 { v.bad("6.3.5-1", "6.2.11.4.1-2", "6.2.10.4.1-2", "font $fname has no glyph for the code $code") }
         let _ = w.fonts[i].used.insert(cid)
@@ -408,7 +412,12 @@ priv fn Pdfa.check_font(mut v: Pdfa, d: Doc, names: GlyphNames, f: PdfaFont, hid
         v.check_font_dict(d, f, f.base)
         v.check_composite(d, f, hidden)
     }
-    if hidden || f.kind is .Type3 { return }
+    if f.kind is .Type3 { return }
+    if hidden {
+        // Invisible text needs no embedded font, but an embedded one is held to the rules.
+        if f.kind is .TrueType && f.embedded { v.check_truetype(d, names, f) }
+        return
+    }
     let fname: view str = f.name
     if !f.embedded { v.bad("6.3.4-1", "6.2.11.4.1-1", "6.2.10.4.1-1", "the font $fname isn't embedded") }
     else if f.program is .None { v.bad("6.3.4-1", "6.2.11.4.1-1", "6.2.10.4.1-1", "the program of the font $fname can't be read") }
@@ -559,7 +568,7 @@ priv fn Pdfa.check_truetype(mut v: Pdfa, d: Doc, names: GlyphNames, f: PdfaFont)
 fn Pdfa.finish_fonts(mut v: Pdfa, mut w: PdfaWalk, d: Doc) {
     if v.part == 4 { return }
     for i in 0..w.fonts.len() {
-        if !w.fonts[i].seen.0 || !is_subset(w.fonts[i].name) { continue }
+        if !(w.fonts[i].seen.0 || (w.fonts[i].seen.1 && w.fonts[i].embedded)) || !is_subset(w.fonts[i].name) { continue }
         v.place = w.fonts[i].place.clone()
         v.font = .Some(i)
         if w.fonts[i].subtype is "Type1" | "MMType1" { v.check_charset(d, w.fonts[i]) }

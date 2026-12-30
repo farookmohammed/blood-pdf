@@ -34,6 +34,8 @@ struct Kit {
     hidden: Set<u32>
     /// Fonts that can't be mended, and how often the others were tried.
     stuck: Set<u32>
+    /// Fonts whose map to Unicode was looked at.
+    spoken: Set<str>
     tried: Map<u32, u64>
     text_forms: Map<u32, u32>
     /// Fonts to take single characters from.
@@ -61,7 +63,7 @@ fn Kit.note(mut k: Kit, s: str) { if !k.changes.contains(s) { k.changes.push(s.c
 pub fn Doc.to_pdfa(mut d: Doc, move o: PdfaOptions) -> PdfaConversion fails { Error } {
     let level = o.level
     let k = Kit {
-        level, part: level.part(), o, changes: [], hidden: d.hidden_layers(), stuck: Set.new(), tried: Map.new()
+        level, part: level.part(), o, changes: [], hidden: d.hidden_layers(), stuck: Set.new(), spoken: Set.new(), tried: Map.new()
         text_forms: Map.new(), spares: [], spots: Map.new(), looks: Map.new(), same: []
     }
     let _ = d.catalog()?

@@ -25,6 +25,7 @@ fn Kit.fix_pages(k: Kit, mut d: Doc) fails { Error } {
             if key == "CropBox" { use = d.crop_box(p) }
             d.set_at(p, key, use.obj())
         }
+        k.fit_boxes(mut d, p)
     }
     let .Some(root) = d.root() else { return }
     let count: u64 = 0
@@ -47,6 +48,46 @@ fn Kit.fix_pages(k: Kit, mut d: Doc) fails { Error } {
     d.set_at(top, "Kids", .Arr(kids))
     d.set_at(root, "Pages", top.obj())
     let _ = k.part
+}
+
+/// Parts 2 and 3 want page boxes of 3 to 14,400 units on each side.
+priv fn Kit.fit_boxes(k: Kit, mut d: Doc, p: Id) {
+    if k.part is 1 | 4 { return }
+    let own = d.dict_copy(p)
+    for key in ["BleedBox", "TrimBox", "ArtBox"] {
+        if !own.has(key) { continue }
+        let b = d.page_box(p, key)
+        if fmin(b.width(), b.height()) < 3.0 || fmax(b.width(), b.height()) > 14400.0 { d.remove_at(p, key) }
+    }
+    let media = d.media_box(p)
+    let crop = d.crop_box(p)
+    let most = fmax(media.width(), media.height())
+    if most > 14400.0 && fmax(crop.width(), crop.height()) <= 14400.0 {
+        // What the crop box leaves out never shows.
+        d.set_at(p, "MediaBox", crop.obj())
+        media = crop.clone()
+    }
+    if d.page_attr(p, "CropBox") is .Arr(_) { d.set_at(p, "CropBox", crop.obj()) }
+    if fmin(crop.width(), crop.height()) < 3.0 {
+        let b = Rect.new(crop.x0, crop.y0, fmax(crop.x1, crop.x0 + 3.0), fmax(crop.y1, crop.y0 + 3.0))
+        if own.has("CropBox") || d.page_attr(p, "CropBox") is .Arr(_) { d.set_at(p, "CropBox", b.obj()) }
+        d.set_at(p, "MediaBox", Rect.new(fmin(media.x0, b.x0), fmin(media.y0, b.y0), fmax(media.x1, b.x1), fmax(media.y1, b.y1)).obj())
+    }
+    most = fmax(crop.width(), crop.height())
+    if most <= 14400.0 || (d.get_arr(own, "Annots") ?? []).len() > 0 { return }
+    // A smaller page in larger units is as large.
+    let s = 14400.0 / most
+    let out: Vec<u8> = []
+    out.push_str("q $s 0 0 $s 0 0 cm\n")
+    out.push_bytes(d.page_content(p))
+    out.push_str("\nQ\n")
+    d.set_page_content(p, out)
+    let small = Rect.new(crop.x0 * s, crop.y0 * s, crop.x1 * s, crop.y1 * s)
+    let unit = d.page_attr(p, "UserUnit").as_f64() ?? 1.0
+    for key in ["CropBox", "BleedBox", "TrimBox", "ArtBox"] { d.remove_at(p, key) }
+    d.set_at(p, "MediaBox", small.obj())
+    d.set_at(p, "CropBox", small.obj())
+    d.set_at(p, "UserUnit", .Real(unit / s))
 }
 
 /// Whether the page tree from `id` down is as the standard says.
@@ -123,6 +164,10 @@ fn Kit.fix_document(mut k: Kit, mut d: Doc) {
     for p in d.pages() {
         k.fix_additional(mut d, p)
         d.remove_at(p, "PresSteps")
+        if k.part == 4 && d.dict_copy(p).has("OutputIntents") {
+            d.remove_at(p, "OutputIntents")
+            k.note("output intents of single pages were removed; the document's own now speaks for all pages")
+        }
     }
     if d.get_dict(c, "Outlines") is .Some(o) {
         let todo: Vec<Obj> = [o.take_copy("First")]
@@ -680,6 +725,31 @@ priv fn Kit.tidy_dict(mut k: Kit, d: Doc, m: Dict, depth: u64) -> Option<Dict> {
         let e = m.clone()
         e.remove("CIDSet")
         e.remove("CharSet")
+        return .Some(k.tidy_dict(d, e, depth) ?? e)
+    }
+    if k.part == 4 && d.get(m, "ActualText") is .Str(t) {
+        if has_private(decode_text(t)) {
+            let e = m.clone()
+            e.remove("ActualText")
+            return .Some(k.tidy_dict(d, e, depth) ?? e)
+        }
+    }
+    if m.has("Lang") && m.len() < 12 {
+        if d.get(m, "Lang") is .Str(l) {
+            let v = Pdfa.new(k.level)
+            v.check_language(l)
+            if v.out.len() > 0 {
+                let e = m.clone()
+                e.remove("Lang")
+                return .Some(k.tidy_dict(d, e, depth) ?? e)
+            }
+        }
+    }
+    if k.part == 1 && d.get_dict(m, "Process") is .Some(_) {
+        // What PDF 1.6 added to DeviceN; its CMYK would need a meaning of its own.
+        let e = m.clone()
+        e.remove("Process")
+        if d.get_name(e, "Subtype") == "NChannel" { e.remove("Subtype") }
         return .Some(k.tidy_dict(d, e, depth) ?? e)
     }
     let out: Option<Dict> = .None

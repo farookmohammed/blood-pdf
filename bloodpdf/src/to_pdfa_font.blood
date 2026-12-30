@@ -474,6 +474,21 @@ fn Kit.fix_fonts(mut k: Kit, mut d: Doc, v: Pdfa, w: PdfaWalk) -> bool {
             let r = x[mark.len()..].clone()
             if r.starts_with("6.2.11") || r.starts_with("6.3") { rules.push(r) }
         } }
+        if rules.len() == 0 && k.wants_unicode() && w.fonts[i].key.starts_with("R") && !k.spoken.contains(w.fonts[i].key) {
+            // Not every checker knows the characters of standard encodings and CMaps, so say them all.
+            let _ = k.spoken.insert(w.fonts[i].key.clone())
+            let u: Option<CMap> = .None
+            if d.get(w.fonts[i].m, "ToUnicode") is .Stream(s) {
+                let data: Vec<u8> = d.decode(s) catch { _ => [] }
+                u = .Some(CMap.parse(data))
+            }
+            let full = false
+            if u is .Some(c) {
+                full = true
+                for x in w.fonts[i].codes { if !good_text(c.text(x.0, x.1) ?? "") { full = false } }
+            }
+            if !full && w.fonts[i].codes.len() > 0 { rules.push("6.2.11.7.2-1") }
+        }
         if rules.len() == 0 { continue }
         let key = w.fonts[i].key.clone()
         if !key.starts_with("R") { continue }
