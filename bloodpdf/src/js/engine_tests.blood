@@ -1,0 +1,51 @@
+/// The JavaScript engine: scripts print what they print in Node.js, and hostile ones end.
+namespace bloodpdf.js
+
+/// What a script prints.
+fn printed(code: str) -> str {
+    let j = Js.new(Host.none(), 1399672130000.0, 0.0, 42)
+    j.add_print()
+    if j.run_text(code) is .Some(m) { j.host.log.push(.Console("stopped: $m")) }
+    let out: str = ""
+    for e in j.host.log {
+        if out != "" { out.push("\n") }
+        out.push(e.show())
+    }
+    out
+}
+
+test "scripts print what they print in Node.js" {
+    let wrong: str = ""
+    let i: u64 = 0
+    while i < JS_CASES.len() {
+        let got = printed(JS_CASES[i])
+        if got != JS_CASES[i + 1] {
+            let a: Vec<str> = []
+            for l in got.split("\n") { a.push(l.clone()) }
+            let k: u64 = 0
+            for l in JS_CASES[i + 1].split("\n") {
+                if k >= a.len() || a[k] != l {
+                    wrong.push("${JS_CASES[i][..std.num.min(JS_CASES[i].len(), 40)]}: ${if k < a.len() { a[k].clone() } else { "nothing" }}, not $l; ")
+                    break
+                }
+                k += 1
+            }
+        }
+        i += 2
+    }
+    assert wrong == ""
+}
+
+test "scripts that never end or take too much are stopped" {
+    for code in ["for (;;) {}", "var s = 'x'; for (;;) s += s;", "var a = []; for (;;) a.push([]);", "Array.from({length: 4e9})", "for (;;) new Array(100000)", "(function f() { f() })()", "/(a*)*b/.exec('a'.repeat(5000))", "new Array(4e9).fill(0)", "'x'.repeat(2 ** 30).repeat(8)", "var o = {}; o.a = o; JSON.stringify(o)", "[].concat.apply([], new Array(1e8))"] {
+        let j = Js.new(Host.none(), 1399672130000.0, 0.0, 42)
+        // The usual limits hold as well, but take seconds to reach.
+        j.steps = 3_000_000
+        if j.run_text(code) is .None { assert code == "" }
+    }
+    assert printed("try { (function f() { f() })() } catch (e) { print(e.name) }") == "RangeError"
+}
+
+test "scripts can't reach outside the engine" {
+    assert printed("print([typeof require, typeof process, typeof fetch, typeof XMLHttpRequest, typeof setTimeout].join())") == "undefined,undefined,undefined,undefined,undefined"
+}

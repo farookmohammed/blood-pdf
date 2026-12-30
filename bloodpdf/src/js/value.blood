@@ -662,6 +662,7 @@ pub fn Js.set_on(mut j: Js, o: u32, k: u64, v: Val, this: Val) -> bool fails { S
                             }
                         } else if i == len.to_u64() && i == j.objs[n].elems.len() && j.objs[n].flags & (FIXED | SPARSE | LENGTH_FIXED) == 0 && i < 0xFFFF_FFFE {
                             j.objs[n].elems.push(v)
+                            j.made += 1
                             j.objs[n].kind = .Array(len + 1)
                             return true
                         }
@@ -771,6 +772,7 @@ pub fn Js.define(mut j: Js, o: u32, k: u64, s: Slot) -> bool fails { Stop } {
                         return true
                     }
                     if j.objs[n].flags & FIXED != 0 { return false }
+                    j.made += i + 1 - have
                     while j.objs[n].elems.len() < i { j.objs[n].elems.push(.Hole) }
                     j.objs[n].elems.push(s.v)
                 } else {
@@ -825,7 +827,10 @@ fn Js.resize(mut j: Js, n: u64, m: u32) -> bool {
         return stuck == m
     }
     if m.to_u64() > have {
-        if m <= 5_000_000 && m.to_u64() < have * 2 + 100_000 { while j.objs[n].elems.len() < m.to_u64() { j.objs[n].elems.push(.Hole) } } else { j.objs[n].flags |= SPARSE }
+        if m <= 5_000_000 && m.to_u64() < have * 2 + 100_000 {
+            j.made += m.to_u64() - have
+            while j.objs[n].elems.len() < m.to_u64() { j.objs[n].elems.push(.Hole) }
+        } else { j.objs[n].flags |= SPARSE }
     }
     j.objs[n].kind = .Array(m)
     true

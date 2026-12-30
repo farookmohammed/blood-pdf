@@ -240,11 +240,11 @@ pub fn trimmed(s: str) -> str {
     std.text.from_utf8_lossy(std.bytes.trim_ascii(b))
 }
 
-/// Whether an element is rich text, by its namespace or name.
+/// Whether an element is rich text, by its namespace.
 pub fn Markup.is_rich(m: Markup) -> bool {
-    let xhtml = m.name.starts_with("xhtml:")
     if m.attr("xmlns") is .Some(v) { return v.contains("www.w3.org/1999/xhtml") }
-    xhtml || local_name(m.name) is "body" | "html"
+    // Data may well have a `body` of its own.
+    m.name.starts_with("xhtml:")
 }
 
 /// Rich text with its paragraphs and breaks as line ends.

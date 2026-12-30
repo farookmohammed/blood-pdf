@@ -6,6 +6,7 @@ fn Js.place_key(mut j: Js, i: u64) -> u64 { if i < 0xFFFF_FFFF { key_index(i.to_
 fn Js.tick(mut j: Js) fails { Stop } {
     if j.steps == 0 { fail j.halt("the script ran too long") }
     j.steps -= 1
+    if j.made > 20_000_000 { fail j.halt("the script used too much memory") }
 }
 
 pub fn Js.length_of(mut j: Js, o: u32) -> u64 fails { Stop } {
@@ -1091,6 +1092,169 @@ fn set_values(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
 fn set_entries(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
     let _ = j.table_of(t, 1, "entries")?
     j.new_iter(ITER_SET_PAIRS, P_SetIterator, t)
+}
+
+/// Another collection that a set is compared with: anything with `size`, `has` and `keys`.
+struct Other { of: Val, size: f64, has: Val, keys: Val }
+
+fn Js.other_set(mut j: Js, a: Args) -> Other fails { Stop } {
+    let of = j.arg(a, 0)
+    if !(of is .Obj(_)) { fail j.type_error("${j.show(of)} is not an object") }
+    let v = j.get(of, K_size)?
+    let n = j.to_num(v)?
+    if n.is_nan() { fail j.type_error("The 'size' property must be a number") }
+    let size = n.trunc()
+    if size < 0.0 { fail j.range_error("'$size' is an invalid size") }
+    let has = j.get(of, K_has)?
+    if !j.callable(has) { fail j.type_error("The 'has' property must be a function") }
+    let keys = j.get(of, K_keys)?
+    if !j.callable(keys) { fail j.type_error("The 'keys' property must be a function") }
+    Other { of, size, has, keys }
+}
+
+fn Js.other_has(mut j: Js, o: Other, k: Val) -> bool fails { Stop } {
+    let r = j.call(o.has, o.of, [k])?
+    j.truthy(r)
+}
+
+fn Js.other_keys(mut j: Js, o: Other) -> (Val, Val) fails { Stop } {
+    let it = j.call(o.keys, o.of, [])?
+    if !(it is .Obj(_)) { fail j.type_error("${j.show(it)} is not an object") }
+    let next = j.get(it, K_next)?
+    (it, next)
+}
+
+fn Js.set_from(mut j: Js, keys: [Val]) -> Val {
+    let m = j.new_table()
+    for k in keys { j.table_put(m.to_u64(), k, .Undef) }
+    .Obj(j.make(.Set(m), j.protos[P_Set]))
+}
+
+/// The members of a set that are, or are not, in the other one. A script may change the set meanwhile.
+fn Js.set_sift(mut j: Js, m: u64, o: Other, want: bool) -> Vec<Val> fails { Stop } {
+    let out: Vec<Val> = []
+    let i: u64 = 0
+    while i < j.tables[m].keys.len() {
+        j.tick()?
+        let k = j.tables[m].keys[i]
+        i += 1
+        if k is .Hole { continue }
+        if j.other_has(o, k)? == want { out.push(k) }
+    }
+    out
+}
+
+fn Js.set_keys(j: Js, m: u64) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for k in j.tables[m].keys { if !(k is .Hole) { out.push(k) } }
+    out
+}
+
+// js Set.prototype.union/1
+fn set_union(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "union")?
+    let o = j.other_set(a)?
+    let (it, next) = j.other_keys(o)?
+    let all = j.set_keys(m)
+    while j.step(it, next)? is .Some(v) {
+        j.use_up(1)?
+        all.push(v)
+    }
+    j.set_from(all)
+}
+
+// js Set.prototype.intersection/1
+fn set_intersection(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "intersection")?
+    let o = j.other_set(a)?
+    if j.tables[m].live.to_f64() <= o.size { return j.set_from(j.set_sift(m, o, true)?) }
+    let both: Vec<Val> = []
+    let (it, next) = j.other_keys(o)?
+    while j.step(it, next)? is .Some(v) {
+        j.use_up(1)?
+        if j.table_find(m, v) != NO { both.push(v) }
+    }
+    j.set_from(both)
+}
+
+// js Set.prototype.difference/1
+fn set_difference(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "difference")?
+    let o = j.other_set(a)?
+    if j.tables[m].live.to_f64() <= o.size { return j.set_from(j.set_sift(m, o, false)?) }
+    let r = j.set_from(j.set_keys(m))
+    let left = j.table_of(r, 1, "difference")?
+    let (it, next) = j.other_keys(o)?
+    while j.step(it, next)? is .Some(v) {
+        j.use_up(1)?
+        let _ = j.table_drop(left, v)
+    }
+    j.set_from(j.set_keys(left))
+}
+
+// js Set.prototype.symmetricDifference/1
+fn set_symmetric_difference(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "symmetricDifference")?
+    let o = j.other_set(a)?
+    let r = j.set_from(j.set_keys(m))
+    let left = j.table_of(r, 1, "symmetricDifference")?
+    let (it, next) = j.other_keys(o)?
+    while j.step(it, next)? is .Some(v) {
+        j.use_up(1)?
+        if j.table_find(m, v) != NO { let _ = j.table_drop(left, v) } else { j.table_put(left, v, .Undef) }
+    }
+    j.set_from(j.set_keys(left))
+}
+
+// js Set.prototype.isSubsetOf/1
+fn set_is_subset_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "isSubsetOf")?
+    let o = j.other_set(a)?
+    if j.tables[m].live.to_f64() > o.size { return .Bool(false) }
+    let i: u64 = 0
+    while i < j.tables[m].keys.len() {
+        j.tick()?
+        let k = j.tables[m].keys[i]
+        i += 1
+        if !(k is .Hole) { if !j.other_has(o, k)? { return .Bool(false) } }
+    }
+    .Bool(true)
+}
+
+// js Set.prototype.isSupersetOf/1
+fn set_is_superset_of(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "isSupersetOf")?
+    let o = j.other_set(a)?
+    if j.tables[m].live.to_f64() < o.size { return .Bool(false) }
+    j.set_meets(m, o, false)?
+}
+
+// js Set.prototype.isDisjointFrom/1
+fn set_is_disjoint_from(mut j: Js, t: Val, a: Args) -> Val fails { Stop } {
+    let m = j.table_of(t, 1, "isDisjointFrom")?
+    let o = j.other_set(a)?
+    if j.tables[m].live.to_f64() > o.size { return j.set_meets(m, o, true)? }
+    let i: u64 = 0
+    while i < j.tables[m].keys.len() {
+        j.tick()?
+        let k = j.tables[m].keys[i]
+        i += 1
+        if !(k is .Hole) { if j.other_has(o, k)? { return .Bool(false) } }
+    }
+    .Bool(true)
+}
+
+/// Goes through the other set until one is in this set, or is not; false then.
+fn Js.set_meets(mut j: Js, m: u64, o: Other, stop: bool) -> Val fails { Stop } {
+    let (it, next) = j.other_keys(o)?
+    while j.step(it, next)? is .Some(v) {
+        j.tick()?
+        if (j.table_find(m, v) != NO) == stop {
+            j.close_iter(it)?
+            return .Bool(false)
+        }
+    }
+    .Bool(true)
 }
 
 fn Js.weak_key(mut j: Js, v: Val, what: str) fails { Stop } { if !(v is .Obj(_) | .Sym(_)) { fail j.type_error("Invalid value used $what") } }
