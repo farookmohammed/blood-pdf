@@ -244,3 +244,9 @@ pub fn signature_value(cms: [u8]) -> Vec<u8> fails { Error } { Cms.read(cms)?.si
 
 /// Puts a token from `timestamp_token` into a signature, as proof of when it existed.
 pub fn add_signature_timestamp(cms: [u8], token: [u8]) -> Vec<u8> fails { Error } { cms_with_attr(cms, OID_STAMP, token)? }
+
+fn one_signer(c: [u8]) -> bool fails { Error } {
+    let top = der_kids(c, der_at(c, 0, c.len())?)?
+    let sd = der_kids(c, der_at(c, top[1].body.0, top[1].body.1)?)?
+    der_kids(c, sd[sd.len() - 1])?.len() == 1
+}

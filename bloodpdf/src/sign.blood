@@ -178,7 +178,12 @@ pub struct SignInfo {
 }
 
 /// A file that is complete except for its signature value.
-pub struct Prepared { pub file: Vec<u8>, pub range: Vec<u64> }
+pub struct Prepared {
+    pub file: Vec<u8>
+    pub range: Vec<u64>
+    /// The key for the document's integrity code, which goes into the signature.
+    pub mac_key: Vec<u8> = []
+}
 
 /// The bytes that have to be signed.
 pub fn Prepared.data(p: Prepared) -> Vec<u8> {
@@ -189,6 +194,10 @@ pub fn Prepared.data(p: Prepared) -> Vec<u8> {
 
 /// Puts signature data (such as a PKCS#7 file made elsewhere) into its place.
 pub fn Prepared.finish(p: Prepared, value: [u8]) -> Vec<u8> fails { Error } {
+    if p.mac_key.len() > 0 {
+        let whole = cms_with_attr(value, OID_MAC_DATA, mac_token(p.mac_key, p.data(), .Some(signature_value(value)?)))?
+        return Prepared { file: p.file.clone(), range: p.range.clone() }.finish(whole)?
+    }
     let at = p.range[1] + 1
     let room = p.range[2] - p.range[1] - 2
     if value.len() * 2 > room { fail .Limit("a signature of ${value.len()} bytes; raise reserve") }
@@ -241,7 +250,7 @@ pub fn Doc.prepare_signature(mut d: Doc, field: str, o: SignInfo) -> Prepared fa
         }
     }
     if d.own_form() is .Some(a) { d.set_at(a, "SigFlags", .Int(3)) }
-    let file = if d.original.len() > 0 && !d.repaired { d.save_incremental()? } else { d.save(SaveOptions {})? }
+    let file = if d.original.len() > 0 && !d.repaired { d.save_update(.Some(id))? } else { d.save_as(SaveOptions {}, .Some(id))? }
     let r = find_bytes(file, 0, RANGE_MARK)
     let c = find_bytes(file, 0, "<EEEEEEEEEEEEEEEE")
     if r >= file.len() || c >= file.len() { fail .Invalid("the signature placeholder was lost") }
@@ -250,7 +259,8 @@ pub fn Doc.prepare_signature(mut d: Doc, field: str, o: SignInfo) -> Prepared fa
     let s = "[0 $c $end ${file.len() - end}"
     let b: [u8] = s
     for i in 0..RANGE_MARK.len() - 1 { file[r + i] = if i < b.len() { b[i] } else { ' ' } }
-    Prepared { file, range }
+    let mac_key: Vec<u8> = if d.crypt is .Some(k) { k.mac_key() } else { [] }
+    Prepared { file, range, mac_key }
 }
 
 priv fn Doc.signed(d: Doc, id: Id) -> bool {

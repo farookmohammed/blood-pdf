@@ -17,20 +17,27 @@ pub struct Permissions {
     pub print_high: bool = true
 }
 
+/// How one kind of data is encrypted: a crypt filter with its key.
+pub struct CryptFilter {
+    pub name: str = ""
+    pub cipher: Cipher = .None
+    pub key: Vec<u8> = []
+    /// No key for it was given. What it covers stays as it is in the file, encrypted.
+    pub locked: bool = false
+}
+
 /// Key material and settings of one encrypted document.
 pub struct Crypt {
     pub v: i64
     pub r: i64
     /// The file encryption key.
     pub key: Vec<u8>
-    pub strings: Cipher
-    pub streams: Cipher
+    pub strings: CryptFilter
+    pub streams: CryptFilter
     /// Embedded file streams, which can have a filter of their own.
-    pub files: Cipher
-    /// Only the embedded files are encrypted, and the password for them wasn't given.
-    pub files_locked: bool
+    pub files: CryptFilter
     /// Every named crypt filter, for streams that ask for one with a `/Crypt` filter.
-    pub named: Vec<(str, Cipher)>
+    pub named: Vec<CryptFilter>
     pub p: i32
     pub encrypt_metadata: bool
     /// The document was opened with the owner password.
@@ -48,6 +55,9 @@ pub struct EncryptOptions {
     pub key_len: u64 = 16
     pub permissions: Permissions = Permissions {}
     pub encrypt_metadata: bool = true
+    /// Add an integrity code (ISO/TS 32004), so that readers who know it notice when someone
+    /// without the password changes the file. Needs AES-256, and makes the file PDF 2.0.
+    pub mac: bool = false
     /// Unpredictable bytes from the caller. This library has no access to a random source,
     /// and the keys, salts and IVs are only as good as what you pass: give 32 random bytes.
     pub entropy: Vec<u8>
@@ -206,11 +216,34 @@ priv fn cf_named(d: Doc, enc: Dict, n: str) -> Cipher {
     .None
 }
 
+priv fn main_filter(d: Doc, enc: Dict, k: str) -> CryptFilter { CryptFilter { name: d.get_name(enc, k), cipher: cf_cipher(d, enc, k) } }
+
 fn Crypt.read_filters(mut c: Crypt, d: Doc, enc: Dict) {
-    c.strings = cf_cipher(d, enc, "StrF")
-    c.streams = cf_cipher(d, enc, "StmF")
-    if d.get(enc, "CF") is .Dict(m) { for k in m.keys { c.named.push((k.clone(), cf_named(d, enc, k))) } }
-    c.files = if enc.has("EFF") { cf_cipher(d, enc, "EFF") } else { c.streams }
+    c.strings = main_filter(d, enc, "StrF")
+    c.streams = main_filter(d, enc, "StmF")
+    c.named = []
+    if d.get(enc, "CF") is .Dict(m) { for k in m.keys { c.named.push(CryptFilter { name: k.clone(), cipher: cf_named(d, enc, k) }) } }
+    c.files = if enc.has("EFF") { main_filter(d, enc, "EFF") } else { c.streams.clone() }
+}
+
+/// One key for everything.
+fn Crypt.set_key(mut c: Crypt, key: [u8]) {
+    c.key = key.to_vec()
+    c.strings.key = key.to_vec()
+    c.streams.key = key.to_vec()
+    c.files.key = key.to_vec()
+    for i in 0..c.named.len() { c.named[i].key = key.to_vec() }
+}
+
+fn Crypt.lock(mut c: Crypt) {
+    if !(c.files.cipher is .None) { c.files.locked = true }
+    for i in 0..c.named.len() { if !(c.named[i].cipher is .None) { c.named[i].locked = true } }
+}
+
+/// Whether some of the document can't be read without another password or key.
+pub fn Crypt.has_locked(c: Crypt) -> bool {
+    for f in c.named { if f.locked { return true } }
+    c.files.locked
 }
 
 priv fn str_bytes(d: Doc, m: Dict, k: str) -> Vec<u8> {
@@ -223,6 +256,8 @@ priv fn same(a: [u8], b: [u8]) -> bool {
     true
 }
 
+fn rc4_filter() -> CryptFilter { CryptFilter { cipher: .Rc4 } }
+
 /// Works out the file key from the `/Encrypt` dictionary and a password.
 pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
     let filter = d.get_name(enc, "Filter")
@@ -234,13 +269,13 @@ pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
     let o = str_bytes(d, enc, "O")
     let u = str_bytes(d, enc, "U")
     let c = Crypt {
-        v, r, key: [], strings: .Rc4, streams: .Rc4, files: .Rc4, files_locked: false, named: [], p, encrypt_metadata: enc_meta, owner: false, dict: resolved_dict(d, enc, 0)
+        v, r, key: [], strings: rc4_filter(), streams: rc4_filter(), files: rc4_filter(), named: [], p, encrypt_metadata: enc_meta, owner: false, dict: resolved_dict(d, enc, 0)
     }
     if v >= 4 {
         c.read_filters(d, enc)
     }
     // With the page content in the clear, a missing password only closes the attachments.
-    let only_files = c.strings is .None && c.streams is .None
+    let only_files = c.strings.cipher is .None && c.streams.cipher is .None
     if v == 5 {
         if o.len() < 48 || u.len() < 48 { fail .Invalid("short /O or /U in the encryption dictionary") }
         let pw = std.bytes.of_str(password)
@@ -252,14 +287,14 @@ pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
         let ub = u.view_of()[0..48]
         if same(hash_v5(pw, o.view_of()[32..40], ub, r), o.view_of()[0..32]) {
             let k = hash_v5(pw, o.view_of()[40..48], ub, r)
-            c.key = aes_cbc_decrypt(k, zero, oe.view_of()[0..32])
+            c.set_key(aes_cbc_decrypt(k, zero, oe.view_of()[0..32]))
             c.owner = true
         } else if same(hash_v5(pw, u.view_of()[32..40], [], r), u.view_of()[0..32]) {
             let k = hash_v5(pw, u.view_of()[40..48], [], r)
-            c.key = aes_cbc_decrypt(k, zero, ue.view_of()[0..32])
+            c.set_key(aes_cbc_decrypt(k, zero, ue.view_of()[0..32]))
         } else {
             if !only_files { fail .WrongPassword }
-            c.files_locked = true
+            c.lock()
         }
         return c
     }
@@ -283,17 +318,17 @@ pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
     }
     let key = legacy_key(user, o, p, id0, r, n, enc_meta)
     if check_user(key, u, r, id0) {
-        c.key = move key
+        c.set_key(key)
         c.owner = true
         return c
     }
     let key2 = legacy_key(pw, o, p, id0, r, n, enc_meta)
     if !check_user(key2, u, r, id0) {
         if !only_files { fail .WrongPassword }
-        c.files_locked = true
+        c.lock()
         return c
     }
-    c.key = move key2
+    c.set_key(key2)
     c
 }
 
@@ -335,6 +370,10 @@ pub fn Rng.take(mut r: Rng, n: u64) -> Vec<u8> {
 pub fn make_crypt(o: EncryptOptions, id0: [u8], mut rng: Rng) -> Crypt fails { Error } {
     if o.entropy.len() < 16 { fail .Invalid("encryption needs at least 16 bytes of entropy") }
     let p = o.permissions.to_bits()
+    if o.mac {
+        if !(o.cipher is .Aes256) { fail .Invalid("an integrity code needs AES-256") }
+        p = need_mac(p)
+    }
     let m = Dict.new()
     m.set("Filter", name("Standard"))
     m.set("P", .Int(p.to_i64()))
@@ -367,9 +406,11 @@ pub fn make_crypt(o: EncryptOptions, id0: [u8], mut rng: Rng) -> Crypt fails { E
         m.set("O", .Str(move ov))
         m.set("OE", .Str(move oe))
         m.set("Perms", .Str(aes_cbc_encrypt(key, zero, perms)))
+        if o.mac { m.set("KDFSalt", .Str(rng.take(32))) }
         set_cf(mut m, "AESV3", 32, o.encrypt_metadata)
+        let f = CryptFilter { name: "StdCF", cipher: .Aes256, key: key.clone() }
         return Crypt {
-            v: 5, r: 6, key, strings: .Aes256, streams: .Aes256, files: .Aes256, files_locked: false, named: [], p, encrypt_metadata: o.encrypt_metadata, owner: true
+            v: 5, r: 6, key, strings: f.clone(), streams: f.clone(), files: f, named: [], p, encrypt_metadata: o.encrypt_metadata, owner: true
             dict: m
         }
     }
@@ -395,7 +436,8 @@ pub fn make_crypt(o: EncryptOptions, id0: [u8], mut rng: Rng) -> Crypt fails { E
     if aes { set_cf(mut m, "AESV2", 16, o.encrypt_metadata) }
     let c: Cipher = if aes { .Aes128 } else { .Rc4 }
     let v: i64 = if aes { 4 } else if n == 5 { 1 } else { 2 }
-    Crypt { v, r, key, strings: c, streams: c, files: c, files_locked: false, named: [], p, encrypt_metadata: o.encrypt_metadata || !aes, owner: true, dict: m }
+    let f = CryptFilter { name: if aes { "StdCF" } else { "" }, cipher: c, key: key.clone() }
+    Crypt { v, r, key, strings: f.clone(), streams: f.clone(), files: f, named: [], p, encrypt_metadata: o.encrypt_metadata || !aes, owner: true, dict: m }
 }
 
 priv fn set_cf(mut m: Dict, cfm: str, len: i64, meta: bool) {
@@ -411,40 +453,58 @@ priv fn set_cf(mut m: Dict, cfm: str, len: i64, meta: bool) {
     if !meta { m.set("EncryptMetadata", .Bool(false)) }
 }
 
-priv fn Crypt.object_key(c: Crypt, id: Id, how: Cipher) -> Vec<u8> {
-    if how is .Aes256 { return c.key.clone() }
-    let b = c.key.clone()
+priv fn CryptFilter.object_key(f: CryptFilter, id: Id) -> Vec<u8> {
+    if f.cipher is .Aes256 { return f.key.clone() }
+    let b = f.key.clone()
     b.push(id.num.to_u8())
     b.push((id.num >> 8).to_u8())
     b.push((id.num >> 16).to_u8())
     b.push(id.gen.to_u8())
     b.push((id.gen >> 8).to_u8())
-    if how is .Aes128 { b.push_str("sAlT") }
+    if f.cipher is .Aes128 { b.push_str("sAlT") }
     let h = md5v(b)
-    h.truncate(std.num.min(c.key.len() + 5, 16))
+    h.truncate(std.num.min(f.key.len() + 5, 16))
     h
 }
 
-pub fn Crypt.decrypt(c: Crypt, id: Id, how: Cipher, data: [u8]) -> Vec<u8> {
-    match how {
+pub fn CryptFilter.decrypt(f: CryptFilter, id: Id, data: [u8]) -> Vec<u8> {
+    if f.locked { return data.to_vec() }
+    match f.cipher {
         .None => data.to_vec()
-        .Rc4 => rc4(c.object_key(id, how), data)
-        _ => aes_pdf_decrypt(c.object_key(id, how), data)
+        .Rc4 => rc4(f.object_key(id), data)
+        _ => aes_pdf_decrypt(f.object_key(id), data)
     }
 }
 
-pub fn Crypt.encrypt(c: Crypt, id: Id, how: Cipher, data: [u8], mut rng: Rng) -> Vec<u8> {
-    match how {
+pub fn CryptFilter.encrypt(f: CryptFilter, id: Id, data: [u8], mut rng: Rng) -> Vec<u8> {
+    if f.locked { return data.to_vec() }
+    match f.cipher {
         .None => data.to_vec()
-        .Rc4 => rc4(c.object_key(id, how), data)
-        _ => aes_pdf_encrypt(c.object_key(id, how), rng.take(16), data)
+        .Rc4 => rc4(f.object_key(id), data)
+        _ => aes_pdf_encrypt(f.object_key(id), rng.take(16), data)
     }
+}
+
+/// The filter for a stream, and whether the stream names one that this encryption doesn't have.
+fn Crypt.filter_for(c: Crypt, m: Dict) -> (CryptFilter, bool) {
+    let t: view str = match m.get("Type") { .Some(x) => x.name_str(), .None => "" }
+    if t == "XRef" { return (CryptFilter {}, false) }
+    let lost = false
+    if crypt_filter(m) is .Some(n) {
+        // Version 4 introduced the filter, so before that there's no staying in the clear.
+        if n == "Identity" && c.v >= 4 { return (CryptFilter {}, false) }
+        for f in c.named { if f.name == n { return (f.clone(), false) } }
+        lost = true
+    }
+    if t == "EmbeddedFile" { return (c.files.clone(), lost) }
+    if t == "Metadata" && !c.encrypt_metadata { return (CryptFilter {}, lost) }
+    (c.streams.clone(), lost)
 }
 
 /// Encrypts or decrypts every string in `o`, and its stream data.
 pub fn Crypt.apply(c: Crypt, id: Id, move o: Obj, encrypt: bool, mut rng: Rng) -> Obj {
     match move o {
-        .Str(s) => .Str(if encrypt { c.encrypt(id, c.strings, s, mut rng) } else { c.decrypt(id, c.strings, s) })
+        .Str(s) => .Str(if encrypt { c.strings.encrypt(id, s, mut rng) } else { c.strings.decrypt(id, s) })
         .Arr(xs) => {
             let out: Vec<Obj> = []
             for x in move xs { out.push(c.apply(id, move x, encrypt, mut rng)) }
@@ -452,19 +512,11 @@ pub fn Crypt.apply(c: Crypt, id: Id, move o: Obj, encrypt: bool, mut rng: Rng) -
         }
         .Dict(m) => .Dict(c.apply_dict(id, move m, encrypt, mut rng))
         .Stream(s) => {
-            let how = c.streams
-            let t: view str = match s.dict.get("Type") { .Some(x) => x.name_str(), .None => "" }
-            if t == "EmbeddedFile" { how = if c.files_locked { .None } else { c.files } }
-            if t == "XRef" || (t == "Metadata" && !c.encrypt_metadata) { how = .None }
-            if t == "XRef" { return .Stream(s) }
+            if s.dict.get("Type") is .Some(t) { if t.is_name("XRef") { return .Stream(s) } }
+            let (f, lost) = c.filter_for(s.dict)
             let dict = s.dict.clone()
-            if c.files_locked {} else if crypt_filter(s.dict) is .Some(n) {
-                // `/Identity` stays in the clear. Other filters belong to the old encryption, and
-                // version 4 introduced the filter, so it goes when it can't be written.
-                if n != "Identity" || (encrypt && c.v < 4) { drop_crypt_filter(mut dict) } else { how = .None }
-                if n != "Identity" && !encrypt { for x in c.named { if x.0 == n { how = x.1.clone() } } }
-            }
-            let data = if encrypt { c.encrypt(id, how, s.data, mut rng) } else { c.decrypt(id, how, s.data) }
+            if lost { drop_crypt_filter(mut dict) }
+            let data = if encrypt { f.encrypt(id, s.data, mut rng) } else { f.decrypt(id, s.data) }
             .Stream(Stream { dict: c.apply_dict(id, move dict, encrypt, mut rng), data })
         }
         other => other
@@ -472,7 +524,7 @@ pub fn Crypt.apply(c: Crypt, id: Id, move o: Obj, encrypt: bool, mut rng: Rng) -
 }
 
 /// The crypt filter that a stream names with a leading `/Crypt` filter.
-priv fn crypt_filter(m: Dict) -> Option<str> {
+fn crypt_filter(m: Dict) -> Option<str> {
     let (first, parms): (Obj, Obj) = (m.take_copy("Filter"), m.take_copy("DecodeParms"))
     if first is .Arr(xs) { first = if xs.len() > 0 { xs[0].clone() } else { .Null } }
     if !first.is_name("Crypt") { return .None }
@@ -481,7 +533,7 @@ priv fn crypt_filter(m: Dict) -> Option<str> {
     .Some(if n == "" { "Identity" } else { n })
 }
 
-priv fn drop_crypt_filter(mut m: Dict) {
+fn drop_crypt_filter(mut m: Dict) {
     for k in ["Filter", "DecodeParms"] {
         if m.take_copy(k) is .Arr(xs) {
             let rest = xs.clone()

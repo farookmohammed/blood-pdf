@@ -409,6 +409,7 @@ priv fn error_text(e: Error) -> str {
         .Invalid(s) | .Unsupported(s) | .Limit(s) => s.clone()
         .WrongPassword => "wrong password"
         .NotRecipient(_) => "encrypted to other certificates"
+        .Tampered(s) => s.clone()
     }
 }
 
