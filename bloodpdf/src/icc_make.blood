@@ -1,0 +1,217 @@
+/// Makes the ICC profiles that PDF/A output intents and colour spaces need. They are version 2
+/// profiles, which every part of PDF/A allows.
+namespace bloodpdf
+
+priv fn icc_text(s: str) -> Vec<u8> {
+    let b: Vec<u8> = std.bytes.of_str("text")
+    b.push_u32_be(0)
+    b.push_str(s)
+    b.push(0)
+    b
+}
+
+priv fn icc_desc(s: str) -> Vec<u8> {
+    let b: Vec<u8> = std.bytes.of_str("desc")
+    b.push_u32_be(0)
+    b.push_u32_be(s.len().to_u32() + 1)
+    b.push_str(s)
+    b.push(0)
+    // No Unicode and no Macintosh description.
+    for _ in 0..78 { b.push(0) }
+    b
+}
+
+priv fn s15(mut b: Vec<u8>, x: f64) { b.push_u32_be((std.f64.round(x * 65536.0).to_i64() & 0xFFFF_FFFF).to_u32()) }
+
+priv fn icc_xyz(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let b: Vec<u8> = std.bytes.of_str("XYZ ")
+    b.push_u32_be(0)
+    s15(mut b, x)
+    s15(mut b, y)
+    s15(mut b, z)
+    b
+}
+
+priv fn icc_samples(c: [f64]) -> Vec<u8> {
+    let b: Vec<u8> = std.bytes.of_str("curv")
+    b.push_u32_be(0)
+    b.push_u32_be(c.len().to_u32())
+    for x in c { b.push_u16_be(std.f64.round(fclamp(x, 0.0, 1.0) * 65535.0).to_u16()) }
+    b
+}
+
+/// Puts a profile together. Tags with the same data share it.
+priv fn icc_file(class: str, space: str, pcs: str, tags: [(str, Vec<u8>)]) -> Vec<u8> {
+    let table: Vec<u8> = []
+    let body: Vec<u8> = []
+    let base = 128 + 4 + tags.len() * 12
+    let done: Vec<(u64, u64)> = []
+    table.push_u32_be(tags.len().to_u32())
+    for i in 0..tags.len() {
+        let at: (u64, u64) = (0, 0)
+        for j in 0..i { if at.1 == 0 && tags[j].1 == tags[i].1 { at = done[j] } }
+        if at.1 == 0 {
+            while body.len() % 4 != 0 { body.push(0) }
+            at = (base + body.len(), tags[i].1.len())
+            body.push_bytes(tags[i].1)
+        }
+        done.push(at)
+        table.push_str(tags[i].0)
+        table.push_u32_be(at.0.to_u32())
+        table.push_u32_be(at.1.to_u32())
+    }
+    while body.len() % 4 != 0 { body.push(0) }
+    let b: Vec<u8> = []
+    b.push_u32_be((base + body.len()).to_u32())
+    b.push_u32_be(0)
+    b.push_u32_be(0x0210_0000)
+    b.push_str(class)
+    b.push_str(space)
+    b.push_str(pcs)
+    for v in [2026u16, 1, 1, 0, 0, 0] { b.push_u16_be(v) }
+    b.push_str("acsp")
+    // Platform, flags, manufacturer, model, attributes, rendering intent.
+    for _ in 0..28 { b.push(0) }
+    s15(mut b, 0.9642)
+    s15(mut b, 1.0)
+    s15(mut b, 0.82491)
+    while b.len() < 128 { b.push(0) }
+    b.push_bytes(table)
+    b.push_bytes(body)
+    b
+}
+
+priv fn icc_head(what: str) -> Vec<(str, Vec<u8>)> {
+    [("desc", icc_desc(what)), ("cprt", icc_text("No copyright, use freely")), ("wtpt", icc_xyz(0.9642, 1.0, 0.82491))]
+}
+
+priv fn srgb_linear(x: f64) -> f64 { if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) } }
+
+priv fn srgb_curve() -> Vec<f64> {
+    let c: Vec<f64> = []
+    for i in 0..1024u64 { c.push(srgb_linear(i.to_f64() / 1023.0)) }
+    c
+}
+
+/// A monitor profile for sRGB (IEC 61966-2-1).
+pub fn srgb_profile() -> Vec<u8> {
+    let t = icc_head("sRGB IEC61966-2.1")
+    let c = icc_samples(srgb_curve())
+    t.push(("rXYZ", icc_xyz(0.43607, 0.22249, 0.01392)))
+    t.push(("gXYZ", icc_xyz(0.38515, 0.71687, 0.09708)))
+    t.push(("bXYZ", icc_xyz(0.14307, 0.06061, 0.7141)))
+    for k in ["rTRC", "gTRC", "bTRC"] { t.push((k.clone(), c.clone())) }
+    icc_file("mntr", "RGB ", "XYZ ", t)
+}
+
+/// A grey profile with the sRGB tone curve.
+pub fn gray_profile() -> Vec<u8> {
+    let t = icc_head("Grey, sRGB tone curve")
+    t.push(("kTRC", icc_samples(srgb_curve())))
+    icc_file("mntr", "GRAY", "XYZ ", t)
+}
+
+/// A version 2 profile that means the same as a grey or matrix profile of any version.
+fn plain_profile(d: [u8], n: u64) -> Option<Vec<u8>> {
+    let .Some(.Icc { curves, m, .. }) = parse_icc(d, n) else { return .None }
+    let t = icc_head("Converted from an embedded profile")
+    if n == 1 {
+        t.push(("kTRC", icc_samples(curves[0])))
+        return .Some(icc_file("mntr", "GRAY", "XYZ ", t))
+    }
+    if n != 3 || m.len() < 9 { return .None }
+    for i in 0..3u64 { t.push((["rXYZ", "gXYZ", "bXYZ"][i].clone(), icc_xyz(m[i * 3], m[i * 3 + 1], m[i * 3 + 2]))) }
+    for i in 0..3u64 { t.push((["rTRC", "gTRC", "bTRC"][i].clone(), icc_samples(curves[i]))) }
+    .Some(icc_file("mntr", "RGB ", "XYZ ", t))
+}
+
+priv fn lab_f(t: f64) -> f64 { if t > 216.0 / 24389.0 { std.f64.cbrt(t) } else { (24389.0 / 27.0 * t + 16.0) / 116.0 } }
+
+/// sRGB to CIE Lab under D50.
+priv fn rgb_to_lab(c: Rgb) -> (f64, f64, f64) {
+    let r = srgb_linear(c.r)
+    let g = srgb_linear(c.g)
+    let b = srgb_linear(c.b)
+    let x = lab_f((0.43607 * r + 0.38515 * g + 0.14307 * b) / 0.96429)
+    let y = lab_f(0.22249 * r + 0.71687 * g + 0.06061 * b)
+    let z = lab_f((0.01392 * r + 0.09708 * g + 0.7141 * b) / 0.8251)
+    (116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z))
+}
+
+priv fn lab_back(t: f64) -> f64 { if t * t * t > 216.0 / 24389.0 { t * t * t } else { (116.0 * t - 16.0) * 27.0 / 24389.0 } }
+
+/// CIE Lab under D50 to sRGB, cut off at its limits.
+priv fn lab_to_rgb(l: f64, a: f64, b: f64) -> Rgb {
+    let fy = (l + 16.0) / 116.0
+    let x = lab_back(fy + a / 500.0) * 0.96429
+    let y = lab_back(fy)
+    let z = lab_back(fy - b / 200.0) * 0.8251
+    Rgb {
+        r: srgb_gamma(3.1338561 * x - 1.6168667 * y - 0.4906146 * z)
+        g: srgb_gamma(-0.9787684 * x + 1.9161415 * y + 0.033454 * z)
+        b: srgb_gamma(0.0719453 * x - 0.2289914 * y + 1.4052427 * z)
+    }
+}
+
+/// The inks for a colour: black for the part all of them share, and the rest by successive
+/// approximation of `cmyk_to_rgb`.
+priv fn rgb_to_inks(t: Rgb) -> [f64; 4] {
+    let top = fmax(t.r, fmax(t.g, t.b))
+    let k = fclamp((0.75 - top) / 0.75, 0.0, 1.0)
+    let v: [f64; 3] = [1.0 - t.r, 1.0 - t.g, 1.0 - t.b]
+    for i in 0..3u64 { v[i] = fclamp((v[i] - k) / fmax(1.0 - k, 0.01), 0.0, 1.0) }
+    for _ in 0..24 {
+        let now = cmyk_to_rgb(v[0], v[1], v[2], k)
+        v[0] = fclamp(v[0] + 0.8 * (now.r - t.r), 0.0, 1.0)
+        v[1] = fclamp(v[1] + 0.8 * (now.g - t.g), 0.0, 1.0)
+        v[2] = fclamp(v[2] + 0.8 * (now.b - t.b), 0.0, 1.0)
+    }
+    [v[0], v[1], v[2], k]
+}
+
+/// A `mft2` table with straight input and output curves.
+priv fn icc_lut(nin: u64, nout: u64, grid: u64, cells: [f64]) -> Vec<u8> {
+    let b: Vec<u8> = std.bytes.of_str("mft2")
+    b.push_u32_be(0)
+    for v in [nin, nout, grid, 0] { b.push(v.to_u8()) }
+    for i in 0..9u64 { s15(mut b, if i % 4 == 0 { 1.0 } else { 0.0 }) }
+    b.push_u16_be(2)
+    b.push_u16_be(2)
+    for _ in 0..nin {
+        b.push_u16_be(0)
+        b.push_u16_be(65535)
+    }
+    for x in cells { b.push_u16_be(std.f64.round(fclamp(x, 0.0, 1.0) * 65535.0).to_u16()) }
+    for _ in 0..nout {
+        b.push_u16_be(0)
+        b.push_u16_be(65535)
+    }
+    b
+}
+
+/// A printer profile whose colours are the ones this library shows for DeviceCMYK, which
+/// follow a common press standard.
+pub fn cmyk_profile() -> Vec<u8> {
+    let g: u64 = 9
+    let to_lab: Vec<f64> = []
+    for c in 0..g { for m in 0..g { for y in 0..g { for k in 0..g {
+        let (l, a, b) = rgb_to_lab(cmyk_to_rgb(c.to_f64() / 8.0, m.to_f64() / 8.0, y.to_f64() / 8.0, k.to_f64() / 8.0))
+        // Version 2 encodes 100 and 127 as 0xFF00.
+        to_lab.push(l / 100.0 * 65280.0 / 65535.0)
+        to_lab.push((a + 128.0) * 256.0 / 65535.0)
+        to_lab.push((b + 128.0) * 256.0 / 65535.0)
+    } } } }
+    let from_lab: Vec<f64> = []
+    for i in 0..17u64 { for j in 0..17u64 { for k in 0..17u64 {
+        let l = fmin(i.to_f64() / 16.0 * 65535.0 / 65280.0 * 100.0, 100.0)
+        let v = rgb_to_inks(lab_to_rgb(l, j.to_f64() / 16.0 * 65535.0 / 256.0 - 128.0, k.to_f64() / 16.0 * 65535.0 / 256.0 - 128.0))
+        for x in v { from_lab.push(x) }
+    } } }
+    let t = icc_head("CMYK, common offset printing")
+    let there = icc_lut(4, 3, g, to_lab)
+    let back = icc_lut(3, 4, 17, from_lab)
+    for k in ["A2B0", "A2B1", "A2B2"] { t.push((k.clone(), there.clone())) }
+    for k in ["B2A0", "B2A1", "B2A2"] { t.push((k.clone(), back.clone())) }
+    t.push(("gamt", icc_lut(3, 1, 2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
+    icc_file("prtr", "CMYK", "Lab ", t)
+}

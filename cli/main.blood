@@ -37,11 +37,15 @@ to a certificate, key=FILE.pem with the private key and certificate, or key= twi
   xmp IN                       the XMP packet
   signatures IN                check digital signatures
   validate IN [LEVEL]          check PDF/A conformance: 1a 1b 2a 2b 2u 3a 3b 3u 4 4e 4f
+  topdfa IN OUT [LEVEL] [FONT...]   convert to PDF/A, 2b unless LEVEL says otherwise; the
+                               fonts stand in for ones that aren't embedded in the file
   sign IN OUT KEY.pem [FIELD] [REASON]   sign with an RSA or EC key and its certificate
   convert IN OUT               image to .png, .jpg, .ppm or .g4 (raw fax rows)
 "#
 
 priv struct Usage {}
+/// The result was written, but it isn't PDF/A.
+priv struct NotConforming {}
 
 /// What opens encrypted files: a password, or a PEM text with a private key and certificate.
 priv struct Access { pass: str, key: Vec<u8> }
@@ -57,7 +61,7 @@ priv fn write(path: str, d: bloodpdf.Doc, packed: bool) needs { std.sys.Fs } fai
 
 priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
 
-priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
+priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage, NotConforming } {
     let a: Vec<str> = []
     let pass = Access { pass: "", key: [] }
     for x in all {
@@ -111,6 +115,10 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
         return
     }
     let d = read(a[1], pass)?
+    if cmd == "topdfa" && n >= 3 {
+        to_pdfa(mut d, a)?
+        return
+    }
     if cmd == "info" {
         say("version ${d.version.0}.${d.version.1}")?
         say("pages ${d.page_count()}")?
@@ -207,6 +215,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Rand
             std.sys.Stdio.eprintln(USAGE)
             2
         }
+        NotConforming { .. } => 1
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("bloodpdf: $path: $kind")
             1

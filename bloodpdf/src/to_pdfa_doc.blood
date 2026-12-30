@@ -1,0 +1,626 @@
+/// Conversion to PDF/A: the catalog and what hangs off it, attached files, and faults that can
+/// sit in any object, such as filters, numbers and colour spaces.
+namespace bloodpdf
+
+fn Kit.fix_document(mut k: Kit, mut d: Doc) {
+    let .Some(root) = d.root() else { return }
+    let c = d.dict_copy(root)
+    for x in ["Version", "NeedsRendering", "Requirements"] { d.remove_at(root, x) }
+    if d.get(c, "Lang") is .Str(s) {
+        let v = Pdfa.new(k.level)
+        v.check_language(s)
+        if v.out.len() > 0 { d.remove_at(root, "Lang") }
+    }
+    if c.has("Perms") { d.remove_at(root, "Perms") }
+    // The form, before looks are made from it.
+    if d.has_form() {
+        let form = d.own_dict(root, "AcroForm", "")
+        let m = d.dict_copy(form)
+        if m.has("XFA") {
+            d.remove_at(form, "XFA")
+            k.note("the XFA form was removed; what the PDF itself shows of it stays")
+        }
+        if d.get_bool(m, "NeedAppearances", false) { d.refresh_form() }
+        d.remove_at(form, "NeedAppearances")
+        k.fix_fields(mut d, m)
+    }
+    k.fix_additional(mut d, root)
+    let open = d.dict_copy(root)
+    k.fix_action_at(mut d, root, "OpenAction")
+    if open.has("OpenAction") && !d.dict_copy(root).has("OpenAction") { k.note("the action on opening the file was removed") }
+    for p in d.pages() {
+        k.fix_additional(mut d, p)
+        d.remove_at(p, "PresSteps")
+    }
+    if d.get_dict(c, "Outlines") is .Some(o) {
+        let todo: Vec<Obj> = [o.take_copy("First")]
+        let seen: Set<u32> = Set.new()
+        while todo.len() > 0 {
+            let x = todo.pop() ?? .Null
+            let .Some(id) = x.as_ref() else { continue }
+            if !seen.insert(id.num) { continue }
+            k.fix_action_at(mut d, id, "A")
+            let m = d.dict_copy(id)
+            todo.push(m.take_copy("First"))
+            todo.push(m.take_copy("Next"))
+        }
+    }
+    k.fix_files(mut d, root)
+    if k.part == 1 {
+        if c.has("OCProperties") {
+            d.remove_at(root, "OCProperties")
+            k.note("the layers were merged, because PDF/A-1 has none; hidden ones no longer show")
+        }
+    } else { k.fix_layers(mut d, root) }
+    k.fix_structure(mut d, root)
+}
+
+priv fn Kit.fix_fields(mut k: Kit, mut d: Doc, form: Dict) {
+    let todo: Vec<Obj> = []
+    for x in d.get_arr(form, "Fields") ?? [] { todo.push(x.clone()) }
+    let seen: Set<u32> = Set.new()
+    while todo.len() > 0 {
+        let x = todo.pop() ?? .Null
+        let .Some(id) = x.as_ref() else { continue }
+        if !seen.insert(id.num) { continue }
+        let m = d.dict_copy(id)
+        if m.has("AA") {
+            d.remove_at(id, "AA")
+            k.note("scripts and other automatic actions were removed")
+        }
+        if m.has("A") && !m.has("Subtype") { d.remove_at(id, "A") }
+        if d.field_attr(m, "FT").is_name("Sig") && m.has("V") {
+            // The signed bytes are gone, so the signature could only be reported as broken.
+            d.remove_at(id, "V")
+            d.remove_at(id, "Lock")
+            k.note("digital signatures were removed, because converting changes what they signed; how they look stays")
+        }
+        for y in d.get_arr(m, "Kids") ?? [] { todo.push(y.clone()) }
+    }
+    if d.root() is .Some(root) {
+        let f = d.own_dict(root, "AcroForm", "")
+        d.remove_at(f, "SigFlags")
+    }
+}
+
+// Actions.
+
+/// The action without the parts that aren't allowed; nothing if it has to go.
+priv fn Kit.clean_action(k: Kit, d: Doc, o: Obj, depth: u64) -> Option<Obj> {
+    if depth > 16 { return .None }
+    let .Dict(m) = d.resolve(o) else { return if d.resolve(o) is .Null { .None } else { .Some(o.clone()) } }
+    let alone = m.clone()
+    alone.remove("Next")
+    let v = Pdfa.new(k.level)
+    v.check_action(d, .Dict(alone.clone()), 0)
+    if v.out.len() > 0 { return .None }
+    if !m.has("Next") { return .Some(o.clone()) }
+    let next: Vec<Obj> = []
+    let all = true
+    let list: Vec<Obj> = if d.get(m, "Next") is .Arr(xs) { xs.clone() } else { [m.take_copy("Next")] }
+    for x in list {
+        match k.clean_action(d, x, depth + 1) {
+            .Some(y) => next.push(y.clone())
+            .None => all = false
+        }
+    }
+    if all && depth == 0 {
+        let w = Pdfa.new(k.level)
+        w.check_action(d, o, 0)
+        if w.out.len() == 0 { return .Some(o.clone()) }
+    }
+    if next.len() > 0 { alone.set("Next", .Arr(next)) }
+    .Some(.Dict(move alone))
+}
+
+fn Kit.fix_action_at(mut k: Kit, mut d: Doc, id: Id, key: str) {
+    let m = d.dict_copy(id)
+    let .Some(a) = m.get(key) else { return }
+    if k.clean_action(d, a, 0) is .Some(x) { d.set_at(id, key, x.clone()) } else {
+        d.remove_at(id, key)
+        k.note("scripts and other automatic actions were removed")
+    }
+}
+
+/// `/AA` of a page, annotation or the catalog.
+fn Kit.fix_additional(mut k: Kit, mut d: Doc, id: Id) {
+    let m = d.dict_copy(id)
+    if !m.has("AA") { return }
+    let v = Pdfa.new(k.level)
+    v.check_additional(d, m, "it", ("6.6.2-3", "6.5.2-1"))
+    if v.out.len() == 0 && k.part == 4 { return }
+    d.remove_at(id, "AA")
+    k.note("scripts and other automatic actions were removed")
+}
+
+// Layers.
+
+priv fn Kit.fix_layers(mut k: Kit, mut d: Doc, root: Id) {
+    if !d.dict_copy(root).has("OCProperties") { return }
+    let oc = d.own_dict(root, "OCProperties", "")
+    let m = d.dict_copy(oc)
+    let groups: Vec<Obj> = []
+    for g in d.get_arr(m, "OCGs") ?? [] { if g is .Ref(_, _) { groups.push(g.clone()) } }
+    let configs: Vec<Obj> = [.Dict(m.dict_or_empty(d, "D"))]
+    for x in d.get_arr(m, "Configs") ?? [] { if d.resolve(x).dict() is .Some(y) { configs.push(.Dict(y.to_owned())) } }
+    let names: Vec<str> = []
+    for i in 0..configs.len() {
+        let .Dict(c) = configs[i].clone() else { continue }
+        let n = d.get_text(c, "Name") ?? ""
+        if n == "" { n = if i == 0 { "Default" } else { "Configuration ${i + 1}" } }
+        let base = n.clone()
+        let j: u64 = 2
+        while names.contains(n) {
+            n = "$base $j"
+            j += 1
+        }
+        names.push(n.clone())
+        c.set("Name", text(n))
+        c.remove("AS")
+        if c.has("Order") {
+            let order: Vec<Obj> = []
+            for x in d.get_arr(c, "Order") ?? [] { order.push(x.clone()) }
+            let listed: Set<u32> = Set.new()
+            order_ids(d, order, mut listed, 0)
+            for g in groups { if g is .Ref(r, _) { if !listed.contains(r) { order.push(g.clone()) } } }
+            c.set("Order", .Arr(order))
+        }
+        configs[i] = .Dict(move c)
+    }
+    d.set_at(oc, "D", configs[0].clone())
+    if configs.len() > 1 { d.set_at(oc, "Configs", .Arr(configs.view_of()[1..].to_vec())) } else { d.remove_at(oc, "Configs") }
+    let _ = k.part
+}
+
+// Structure, for level A.
+
+priv fn Kit.fix_structure(mut k: Kit, mut d: Doc, root: Id) {
+    let c = d.dict_copy(root)
+    if !c.has("StructTreeRoot") { return }
+    let tagged = k.level is .A1a | .A2a | .A3a
+    let v = Pdfa.new(k.level)
+    let tree = d.own_dict(root, "StructTreeRoot", "StructTreeRoot")
+    let roles = d.dict_copy(tree).dict_or_empty(d, "RoleMap")
+    if tagged {
+        let mi = d.own_dict(root, "MarkInfo", "")
+        d.set_at(mi, "Marked", .Bool(true))
+        // Standard types need no mapping.
+        let std_roles: Vec<str> = []
+        for x in roles.keys { if v.standard_tag(x) { std_roles.push(x.clone()) } }
+        for x in std_roles { roles.remove(x) }
+    }
+    // Names must be UTF-8 from part 2 on.
+    if k.part != 1 {
+        for i in 0..roles.len() {
+            roles.keys[i] = utf8_name(roles.keys[i])
+            let to = d.resolve(roles.vals[i]).name_str().to_owned()
+            roles.vals[i] = name(utf8_name(to))
+        }
+    }
+    let todo: Vec<Obj> = [d.dict_copy(tree).take_copy("K")]
+    let seen: Set<u32> = Set.new()
+    while todo.len() > 0 {
+        let o = todo.pop() ?? .Null
+        if d.resolve(o) is .Arr(xs) {
+            for x in xs { todo.push(x.clone()) }
+            continue
+        }
+        let .Some(id) = o.as_ref() else { continue }
+        if !seen.insert(id.num) { continue }
+        let m = d.dict_copy(id)
+        let s = d.get_name(m, "S")
+        if s == "" { continue }
+        if k.part != 1 && utf8_name(s) != s {
+            s = utf8_name(s)
+            d.set_at(id, "S", name(s))
+        }
+        if tagged {
+            if d.get(m, "Lang") is .Str(l) {
+                let t = Pdfa.new(k.level)
+                t.check_language(l)
+                if t.out.len() > 0 { d.remove_at(id, "Lang") }
+            }
+            let cur = s.clone()
+            let been: Vec<str> = []
+            while !v.standard_tag(cur) && !been.contains(cur) {
+                been.push(cur.clone())
+                cur = d.get_name(roles, cur)
+            }
+            if !v.standard_tag(cur) {
+                // NonStruct claims nothing about the element.
+                roles.set(s, name("NonStruct"))
+                k.note("the structure type $s isn't a standard one and was mapped to NonStruct")
+            }
+        }
+        todo.push(m.take_copy("K"))
+    }
+    if roles.len() > 0 { d.set_at(tree, "RoleMap", .Dict(move roles)) }
+}
+
+/// A name whose bytes are UTF-8; others are read as Windows-1252.
+fn utf8_name(n: str) -> str {
+    let b = name_bytes(n)
+    if (try std.text.from_utf8_slice(b)).ok() is .Some(_) { return n.clone() }
+    let s: [u8] = std.text.from_windows_1252(b)
+    name_from_bytes(s)
+}
+
+// Attached files.
+
+/// Moves file specifications with data to objects of their own.
+priv fn lift_specs(d: Doc, o: Obj, top: bool, base: u64, mut extra: Vec<Obj>, depth: u64) -> Option<Obj> {
+    if depth > 60 { return .None }
+    match o {
+        .Arr(xs) => {
+            let out: Option<Vec<Obj>> = .None
+            for i in 0..xs.len() {
+                if lift_specs(d, xs[i], false, base, mut extra, depth + 1) is .Some(y) {
+                    let ys = out ?? xs.clone()
+                    ys[i] = y.clone()
+                    out = .Some(ys)
+                }
+            }
+            if out is .Some(ys) { .Some(.Arr(ys.clone())) } else { .None }
+        }
+        .Dict(m) => {
+            let c: Option<Dict> = .None
+            for i in 0..m.len() {
+                if lift_specs(d, m.vals[i], false, base, mut extra, depth + 1) is .Some(y) {
+                    let e = c ?? m.clone()
+                    e.vals[i] = y.clone()
+                    c = .Some(e)
+                }
+            }
+            if !top && d.get_dict(m, "EF") is .Some(_) {
+                extra.push(.Dict(c ?? m.clone()))
+                return .Some(.Ref((base + extra.len() - 1).to_u32(), 0))
+            }
+            if c is .Some(e) { .Some(.Dict(e.clone())) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn mime_of(file: str) -> str {
+    let n = std.text.ascii_lower_str(file)
+    let rows: [(str, str); 14] = [
+        (".pdf", "application/pdf"), (".xml", "text/xml"), (".txt", "text/plain"), (".csv", "text/csv"), (".html", "text/html")
+        (".json", "application/json"), (".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".zip", "application/zip")
+        (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), (".doc", "application/msword"), (".xls", "application/vnd.ms-excel")
+    ]
+    for r in rows { if n.ends_with(r.0) { return r.1.clone() } }
+    "application/octet-stream"
+}
+
+priv fn Kit.fix_files(mut k: Kit, mut d: Doc, root: Id) {
+    let extra: Vec<Obj> = []
+    let base = d.objs.len()
+    for n in 1..base {
+        if lift_specs(d, d.objs[n], true, base, mut extra, 0) is .Some(x) { d.put(Id { num: n.to_u32(), gen: d.gens[n] }, x.clone()) }
+    }
+    for x in extra { let _ = d.add(x.clone()) }
+    let linked: Set<u32> = Set.new()
+    for o in d.objs { find_associated(d, o, mut linked, 0) }
+    let live = d.reachable()
+    let loose: Vec<Obj> = []
+    let kept: u64 = 0
+    for n in 1..d.objs.len() {
+        if n >= live.len() || !live[n] || !(d.objs[n] is .Dict(_)) { continue }
+        let id = Id { num: n.to_u32(), gen: d.gens[n] }
+        let m = d.dict_copy(id)
+        let ef = m.dict_or_empty(d, "EF")
+        if ef.len() == 0 {
+            if m.has("EF") { d.remove_at(id, "EF") }
+            continue
+        }
+        let file = d.get_text(m, "UF") ?? (d.get_text(m, "F") ?? "")
+        let ok = k.part >= 3 && !(k.level is .A4)
+        if k.part == 2 || k.level is .A4 {
+            ok = true
+            for x in ef.vals {
+                let .Stream(s) = d.resolve(x) else { continue }
+                let data: Vec<u8> = d.decode(s) catch { _ => [] }
+                let r = try check_pdfa(data, .None)
+                let fine = false
+                if move r is .Ok(rep) { if rep.claimed is .Some(l) { fine = rep.conforms() && (l.part() <= 2 || (k.part == 4 && l.part() == 4)) } }
+                if !fine { ok = false }
+            }
+        }
+        if !ok {
+            d.remove_at(id, "EF")
+            k.note(if k.part == 1 { "the attached file $file was removed, because PDF/A-1 allows none" }
+                else { "the attached file $file was removed, because PDF/A-${k.part}${std.text.ascii_lower_str(k.level.letter())} allows only PDF/A files; ${if k.part == 4 { "PDF/A-4f" } else { "PDF/A-3" }} keeps it" })
+            continue
+        }
+        kept += 1
+        if file == "" { file = "attachment$n" }
+        if !(d.get(m, "F") is .Str(_)) { d.set_at(id, "F", text(file)) }
+        if !(d.get(m, "UF") is .Str(_)) { d.set_at(id, "UF", text(file)) }
+        if !m.has("Type") { d.set_at(id, "Type", name("Filespec")) }
+        if k.part >= 3 {
+            if !(d.get(m, "AFRelationship") is .Name(_)) { d.set_at(id, "AFRelationship", name("Unspecified")) }
+            if !linked.contains(id.num) { loose.push(id.obj()) }
+            for x in ef.vals {
+                let .Some(sid) = x.as_ref() else { continue }
+                if !is_mime(std.text.from_utf8_lossy(name_bytes(d.get_name(d.dict_copy(sid), "Subtype")))) { d.set_at(sid, "Subtype", name(mime_of(file))) }
+            }
+        }
+    }
+    if loose.len() > 0 {
+        let af: Vec<Obj> = []
+        let c = d.dict_copy(root)
+        if c.get("AF") is .Some(x) { if d.resolve(x) is .Arr(xs) { af = xs.clone() } else { af.push(x.to_owned()) } }
+        for x in loose { af.push(x.clone()) }
+        d.set_at(root, "AF", .Arr(af))
+    }
+    let c = d.dict_copy(root)
+    if c.has("Names") {
+        let files = d.names("EmbeddedFiles")
+        let nid = d.own_dict(root, "Names", "")
+        let m = d.dict_copy(nid)
+        d.remove_at(nid, "AlternatePresentations")
+        if m.has("JavaScript") && k.part != 4 {
+            d.remove_at(nid, "JavaScript")
+            k.note("scripts and other automatic actions were removed")
+        }
+        if m.has("EmbeddedFiles") {
+            let stay: Vec<(Vec<u8>, Obj)> = []
+            for e in files { if d.resolve(e.1).dict() is .Some(x) { if x.has("EF") { stay.push(e.clone()) } } }
+            if stay.len() == 0 || k.part == 1 { d.remove_at(nid, "EmbeddedFiles") } else if stay.len() < files.len() { d.set_names("EmbeddedFiles", stay) }
+        }
+    }
+    if k.level is .A4f && kept > 0 && d.names("EmbeddedFiles").len() == 0 {
+        // A file on a page must be listed as well.
+        let list: Vec<(Vec<u8>, Obj)> = []
+        for n in 1..d.objs.len() {
+            let id = Id { num: n.to_u32(), gen: d.gens[n] }
+            let m = d.dict_copy(id)
+            if d.at(id) is .Dict(_) && m.has("EF") && n < live.len() && live[n] { list.push((encode_text("${d.get_text(m, "UF") ?? "file"} $n"), id.obj())) }
+        }
+        d.set_names("EmbeddedFiles", list)
+    }
+}
+
+// Any object.
+
+/// Replaces profiles that the level doesn't allow, in colour spaces.
+fn Kit.fix_profiles(mut k: Kit, mut d: Doc) {
+    let ids: Set<u32> = Set.new()
+    for o in d.objs { find_profiles(d, o, mut ids, 0) }
+    for n in ids.items() {
+        let id = Id { num: n, gen: d.gens[n.to_u64()] }
+        let .Stream(s) = d.at(id) else { continue }
+        let data: Vec<u8> = d.decode(s) catch { _ => [] }
+        let n = d.get_int(s.dict, "N", 0)
+        let ok = false
+        let need: i64 = 0
+        if icc_header(data) is .Some(h) {
+            ok = (h.0 is "prtr" | "mntr" | "scnr" | "spac") && (h.1 is "RGB " | "CMYK" | "GRAY" | "Lab ") && h.2 < (if k.part == 1 { 3u8 } else { 5 })
+            need = match h.1 { "GRAY" => 1, "CMYK" => 4, "RGB " | "Lab " => 3, _ => 0 }
+        }
+        if ok && need == n { continue }
+        if n != 1 && n != 3 && n != 4 { n = if need == 0 { 3 } else { need } }
+        let fresh: Vec<u8> = if n == 4 { cmyk_profile() } else if n == 1 { gray_profile() } else { srgb_profile() }
+        if need == n { if plain_profile(data, n.to_u64()) is .Some(p) { fresh = p.clone() } }
+        let m = Dict.new()
+        m.set("N", .Int(n))
+        d.put(id, .Stream(Stream { dict: m, data: fresh }))
+        k.note("ICC profiles of a kind that PDF/A-${k.part} doesn't allow were replaced")
+    }
+}
+
+priv fn find_profiles(d: Doc, o: Obj, mut out: Set<u32>, depth: u64) {
+    if depth > 60 { return }
+    if o is .Arr(xs) {
+        if xs.len() == 2 { if d.resolve(xs[0]).is_name("ICCBased") { if xs[1] is .Ref(n, _) { let _ = out.insert(n) } } }
+        for x in xs { find_profiles(d, x, mut out, depth + 1) }
+        return
+    }
+    if o.dict() is .Some(m) { for x in m.vals { find_profiles(d, x, mut out, depth + 1) } }
+}
+
+/// Learns what each spot colour looks like, from the first place that defines it.
+fn Kit.find_spots(mut k: Kit, d: Doc) {
+    if k.part == 1 { return }
+    for o in d.objs { k.spots_in(d, o, 0) }
+}
+
+priv fn Kit.spots_in(mut k: Kit, d: Doc, o: Obj, depth: u64) {
+    if depth > 60 { return }
+    if o is .Arr(xs) {
+        if is_spot(d, xs) {
+            let raw = d.resolve(xs[1]).name_str().to_owned()
+            let n = utf8_name(raw)
+            if !k.spots.contains(n) {
+                k.looks.insert(n.clone(), spot_look(d, xs))
+                k.spots.insert(n, .Arr(xs.clone()))
+            }
+        }
+        for x in xs { k.spots_in(d, x, depth + 1) }
+        return
+    }
+    if o.dict() is .Some(m) { for x in m.vals { k.spots_in(d, x, depth + 1) } }
+}
+
+priv fn is_spot(d: Doc, xs: [Obj]) -> bool { xs.len() >= 4 && d.resolve(xs[0]).is_name("Separation") && d.resolve(xs[1]) is .Name(_) }
+
+priv fn spot_look(d: Doc, xs: [Obj]) -> str {
+    let b: Vec<u8> = []
+    flat_value(d, xs[2], mut b, 0)
+    flat_value(d, xs[3], mut b, 0)
+    std.text.to_hex(hash_bytes("SHA-256", b))
+}
+
+/// Goes over every object.
+fn Kit.tidy_all(mut k: Kit, mut d: Doc) {
+    for n in 1..d.objs.len() {
+        if k.tidy(d, d.objs[n], 0) is .Some(x) { d.put(Id { num: n.to_u32(), gen: d.gens[n] }, x.clone()) }
+    }
+}
+
+/// The value with limits kept, filters allowed and spot colours consistent; nothing when it's
+/// fine as it is.
+fn Kit.tidy(mut k: Kit, d: Doc, o: Obj, depth: u64) -> Option<Obj> {
+    if depth > 100 { return .None }
+    match o {
+        .Int(n) => {
+            if k.part != 4 && (n > 2147483647 || n < -2147483648) { .Some(.Int(std.num.clamp(n, -2147483648, 2147483647))) } else { .None }
+        }
+        .Real(x) => {
+            if k.part == 4 { return .None }
+            let top = if k.part == 1 { 32767.0 } else { 1.0e9 }
+            if !x.is_finite() { return .Some(.Int(0)) }
+            // Whole numbers may be larger than fractions.
+            if fabs(x) > top { .Some(.Int(fclamp(std.f64.round(x), -2147483647.0, 2147483647.0).to_i64())) } else { .None }
+        }
+        .Arr(xs) => {
+            let out: Option<Vec<Obj>> = .None
+            for i in 0..xs.len() {
+                if k.tidy(d, xs[i], depth + 1) is .Some(y) {
+                    let ys = out ?? xs.clone()
+                    ys[i] = y.clone()
+                    out = .Some(ys)
+                }
+            }
+            let now = if out is .Some(ys) { ys.clone() } else { [] }
+            let from: Vec<Obj> = if now.len() > 0 { now.clone() } else { xs.clone() }
+            if k.part != 1 { if k.fix_spot(d, from) is .Some(ys) { return .Some(.Arr(ys.clone())) } }
+            if now.len() > 0 { .Some(.Arr(now)) } else { .None }
+        }
+        .Dict(m) => { if k.tidy_dict(d, m, depth) is .Some(e) { .Some(.Dict(e.clone())) } else { .None } }
+        .Stream(s) => {
+            let dict = k.tidy_dict(d, s.dict, depth)
+            let bad = false
+            for x in ["F", "FFilter", "FDecodeParms"] { if s.dict.has(x) { bad = true } }
+            for f in d.filters(s.dict) { if f is "LZWDecode" | "Crypt" { bad = true } }
+            if !bad { return if dict is .Some(e) { .Some(.Stream(Stream { dict: e.clone(), data: s.data.clone() })) } else { .None } }
+            let e = dict ?? s.dict.clone()
+            for x in ["F", "FFilter", "FDecodeParms"] { e.remove(x) }
+            let t = Stream { dict: e, data: s.data.clone() }
+            let r = try d.decode_bytes(t)
+            match move r {
+                .Ok(x) => {
+                    t.dict.remove("Filter")
+                    t.dict.remove("DecodeParms")
+                    if x.image_filter != "" {
+                        t.dict.set("Filter", name(x.image_filter))
+                        if x.parms.len() > 0 { t.dict.set("DecodeParms", .Dict(x.parms.clone())) }
+                        t.data = x.data.clone()
+                    } else {
+                        t.data = deflate(x.data)
+                        t.dict.set("Filter", name("FlateDecode"))
+                    }
+                }
+                .Err(_) => {}
+            }
+            .Some(.Stream(move t))
+        }
+        _ => .None
+    }
+}
+
+priv fn Kit.tidy_dict(mut k: Kit, d: Doc, m: Dict, depth: u64) -> Option<Dict> {
+    let out: Option<Dict> = .None
+    for i in 0..m.len() {
+        let key: view str = m.keys[i]
+        let fresh: Option<Obj> = .None
+        if k.part != 1 && key is "BaseFont" | "FontName" {
+            let n = d.resolve(m.vals[i]).name_str().to_owned()
+            if utf8_name(n) != n { fresh = .Some(name(utf8_name(n))) }
+        } else if k.part != 1 && key == "Colorants" { fresh = k.fix_colorants(d, m.vals[i]) }
+        else { fresh = k.tidy(d, m.vals[i], depth + 1) }
+        if fresh is .Some(y) {
+            let e = out ?? m.clone()
+            e.vals[i] = y.clone()
+            out = .Some(e)
+        }
+    }
+    out
+}
+
+/// In a Colorants dictionary, a spot colour must look as it does elsewhere.
+priv fn Kit.fix_colorants(mut k: Kit, d: Doc, o: Obj) -> Option<Obj> {
+    let .Dict(m) = d.resolve(o) else { return .None }
+    let out: Option<Dict> = .None
+    for i in 0..m.len() {
+        let .Arr(xs) = d.resolve(m.vals[i]) else { continue }
+        if !is_spot(d, xs) { continue }
+        let raw = d.resolve(xs[1]).name_str().to_owned()
+        let n = utf8_name(raw)
+        if (k.looks.lookup(n) ?? "") == spot_look(d, xs) { continue }
+        let .Some(first) = k.spots.lookup(n) else { continue }
+        let e = out ?? m.clone()
+        e.vals[i] = first.clone()
+        out = .Some(e)
+    }
+    if out is .Some(e) { .Some(.Dict(e.clone())) } else { .None }
+}
+
+/// Mends a Separation or DeviceN colour space.
+priv fn Kit.fix_spot(mut k: Kit, d: Doc, xs: [Obj]) -> Option<Vec<Obj>> {
+    if xs.len() < 4 { return .None }
+    let kind = d.resolve(xs[0]).name_str().to_owned()
+    if kind == "Separation" && is_spot(d, xs) {
+        let old = d.resolve(xs[1]).name_str().to_owned()
+        let n = utf8_name(old)
+        let look = spot_look(d, xs)
+        let base = n.clone()
+        let i: u64 = 2
+        while (k.looks.lookup(n) ?? look) != look {
+            n = "$base#20$i"
+            i += 1
+        }
+        if !k.looks.contains(n) {
+            k.looks.insert(n.clone(), look)
+            k.note("the spot colour $base was defined in different ways; the others got names of their own, such as $base 2")
+        }
+        if n == old { return .None }
+        let out = xs.to_vec()
+        out[1] = name(n)
+        return .Some(out)
+    }
+    if kind != "DeviceN" { return .None }
+    let .Arr(ns) = d.resolve(xs[1]) else { return .None }
+    let attrs = Dict.new()
+    if xs.len() > 4 { if d.resolve(xs[4]).dict() is .Some(a) { attrs = a.to_owned() } }
+    let colorants = attrs.dict_or_empty(d, "Colorants")
+    let process: Vec<str> = []
+    for x in d.get_arr(attrs.dict_or_empty(d, "Process"), "Components") ?? [] { process.push(d.resolve(x).name_str().to_owned()) }
+    let names: Vec<Obj> = []
+    let changed = false
+    for i in 0..ns.len() {
+        let old = d.resolve(ns[i]).name_str().to_owned()
+        let n = utf8_name(old)
+        if n != old { changed = true }
+        names.push(name(n))
+        if n is "None" | "Cyan" | "Magenta" | "Yellow" | "Black" || colorants.has(n) || process.contains(n) { continue }
+        changed = true
+        if k.spots.lookup(n) is .Some(s) {
+            colorants.set(n, s.clone())
+            continue
+        }
+        // The colorant on its own runs from no ink to the full one.
+        let f = d.function(xs[3]) catch { _ => Function.Identity }
+        let v: Vec<f64> = Vec.filled(ns.len(), 0.0)
+        let none = f.eval(v)
+        v[i] = 1.0
+        let full = f.eval(v)
+        let t = Dict.new()
+        t.set("FunctionType", .Int(2))
+        t.set("Domain", reals([0.0, 1.0]))
+        t.set("C0", reals(none))
+        t.set("C1", reals(full))
+        t.set("N", .Int(1))
+        let spot: Vec<Obj> = [name("Separation"), name(n), xs[2].clone(), .Dict(move t)]
+        k.looks.insert(n.clone(), spot_look(d, spot))
+        k.spots.insert(n.clone(), .Arr(spot.clone()))
+        colorants.set(n, .Arr(spot))
+    }
+    if !changed { return .None }
+    attrs.set("Colorants", .Dict(move colorants))
+    let out = xs[..4].to_vec()
+    out[1] = .Arr(names)
+    out.push(.Dict(move attrs))
+    .Some(out)
+}

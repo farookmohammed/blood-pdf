@@ -73,7 +73,7 @@ fn obj_key(o: Obj) -> str {
 }
 
 /// The value with every reference followed and streams decoded, to compare two objects.
-priv fn flat_value(d: Doc, o: Obj, mut out: Vec<u8>, depth: u64) {
+fn flat_value(d: Doc, o: Obj, mut out: Vec<u8>, depth: u64) {
     if depth > 30 { return }
     match d.resolve(o) {
         .Arr(xs) => {
@@ -103,17 +103,24 @@ priv fn flat_dict(d: Doc, m: Dict, mut out: Vec<u8>, depth: u64) {
     }
 }
 
-fn Pdfa.check_pages(mut v: Pdfa, d: Doc) {
+fn PdfaWalk.blank() -> PdfaWalk {
+    PdfaWalk {
+        st: fresh_state(), stack: [], fonts: [], font_keys: Map.new(), names: GlyphNames.load(), out: Output { hash: [] }
+        blend: Output { hash: [] }, clear: false, visited: Set.new(), checked: Set.new(), glyphs: Set.new(), tints: Map.new()
+        marks: [], spoken: Set.new(), page: 0, page_res: Dict.new()
+    }
+}
+
+fn Pdfa.check_pages(mut v: Pdfa, d: Doc) { let _ = v.walk_pages(d) }
+
+/// Checks the pages and returns what was learned on the way, about fonts above all.
+fn Pdfa.walk_pages(mut v: Pdfa, d: Doc) -> PdfaWalk {
     let c: Dict = if d.get(d.trailer, "Root") is .Dict(x) { x.clone() } else { Dict.new() }
     let before = v.out.len()
     let doc_out = v.check_intents(d, c)
     // Those were reported with the document.
     v.out.truncate(before)
-    let w = PdfaWalk {
-        st: fresh_state(), stack: [], fonts: [], font_keys: Map.new(), names: GlyphNames.load(), out: Output { hash: [] }
-        blend: Output { hash: [] }, clear: false, visited: Set.new(), checked: Set.new(), glyphs: Set.new(), tints: Map.new()
-        marks: [], spoken: Set.new(), page: 0, page_res: Dict.new()
-    }
+    let w = PdfaWalk.blank()
     if v.tagged() {
         if d.get_dict(c, "StructTreeRoot") is .Some(r) {
             let seen: Set<u32> = Set.new()
@@ -150,6 +157,7 @@ fn Pdfa.check_pages(mut v: Pdfa, d: Doc) {
     }
     v.finish_fonts(mut w, d)
     v.place = ""
+    w
 }
 
 /// Marked content whose structure element, or one above it, has ActualText.
@@ -728,7 +736,7 @@ priv fn Pdfa.check_inline_filters(mut v: Pdfa, d: Doc, s: Stream) {
 }
 
 /// The header boxes of a JPEG 2000 image. `alone`: no ColorSpace entry overrides its colours.
-priv fn Pdfa.check_jpx(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream, alone: bool) {
+fn Pdfa.check_jpx(mut v: Pdfa, mut w: PdfaWalk, d: Doc, s: Stream, alone: bool) {
     let data = s.data.view_of()
     if d.filters(s.dict).len() != 1 { return }
     let boxes: Vec<(u64, u64)> = [(0, data.len())]

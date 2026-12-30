@@ -1,0 +1,920 @@
+/// Conversion to PDF/A: what pages draw. Content streams, their resources, images, colours and
+/// annotations; and pages turned into pictures where nothing else helps.
+namespace bloodpdf
+
+/// A stream with content operators, and the resources it uses.
+struct Holder {
+    id: Id
+    page: bool
+    /// Numbers of its resource dictionary and of the page's.
+    res: Id
+    outer: Id
+}
+
+/// What the pages use. Every resource is an indirect object by the time it's listed here.
+struct Used {
+    holders: Vec<Holder>
+    seen: Set<u32>
+    res: Vec<Id>
+    states: Vec<Id>
+    images: Vec<(Id, Id)>
+}
+
+/// A page's own resource dictionary. Inherited ones are shared by reference.
+priv fn Doc.page_res(mut d: Doc, page: Id) -> Id {
+    let at = page
+    for _ in 0..64 {
+        let up: Option<Id> = .None
+        let here = false
+        if d.dict_at(at) is .Some(m) {
+            here = d.get_dict(m, "Resources") is .Some(_)
+            if m.get("Parent") is .Some(x) { up = x.as_ref() }
+        }
+        if here {
+            let r = d.own_dict(at, "Resources", "")
+            if at.num != page.num { d.set_at(page, "Resources", r.obj()) }
+            return r
+        }
+        let .Some(n) = up else { break }
+        at = n
+    }
+    d.set_at(page, "Resources", .Dict(Dict.new()))
+    d.own_dict(page, "Resources", "")
+}
+
+/// Lists what the document's pages and annotations draw with, and gives every content stream
+/// resources of its own.
+fn Kit.collect(mut k: Kit, mut d: Doc) -> Used {
+    let u = Used { holders: [], seen: Set.new(), res: [], states: [], images: [] }
+    for p in d.pages() {
+        let r = d.page_res(p)
+        u.holders.push(Holder { id: p, page: true, res: r, outer: r })
+        d.gather(mut u, r, r, 0)
+        let list: Vec<Obj> = []
+        if d.dict_at(p) is .Some(m) { if d.get_arr(m, "Annots") is .Some(xs) { list = xs.to_vec() } }
+        for a in list {
+            let looks: Vec<Id> = []
+            if d.resolve(a).dict() is .Some(m) { if d.get_dict(m, "AP") is .Some(ap) { for x in ap.vals {
+                match d.resolve(x) {
+                    .Stream(_) => { if x.as_ref() is .Some(i) { looks.push(i) } }
+                    .Dict(states) => { for y in states.vals { if d.resolve(y) is .Stream(_) { if y.as_ref() is .Some(i) { looks.push(i) } } } }
+                    _ => {}
+                }
+            } } }
+            for i in looks { d.gather_stream(mut u, i, r, r, true, 0) }
+        }
+    }
+    u
+}
+
+priv fn Doc.gather_stream(mut d: Doc, mut u: Used, id: Id, parent: Id, outer: Id, form: bool, depth: u64) {
+    if depth > 40 || !u.seen.insert(id.num) { return }
+    let own = false
+    if d.dict_at(id) is .Some(m) { own = d.get_dict(m, "Resources") is .Some(_) }
+    if own {
+        let r = d.own_dict(id, "Resources", "")
+        u.holders.push(Holder { id, page: false, res: r, outer })
+        d.gather(mut u, r, outer, depth + 1)
+        return
+    }
+    // A glyph of a Type 3 font uses the font's resources.
+    if form { d.set_at(id, "Resources", parent.obj()) }
+    u.holders.push(Holder { id, page: false, res: parent, outer })
+}
+
+priv fn Doc.gather(mut d: Doc, mut u: Used, res: Id, outer: Id, depth: u64) {
+    if depth > 40 || !u.seen.insert(res.num) { return }
+    u.res.push(res)
+    for cat in ["ExtGState", "Font", "Pattern", "XObject"] {
+        let m = Dict.new()
+        let place: Option<Id> = .None
+        if d.dict_at(res) is .Some(r) {
+            if d.get_dict(r, cat) is .Some(x) { m = x.to_owned() }
+            if r.get(cat) is .Some(x) { place = x.as_ref() }
+        }
+        let moved = false
+        for i in 0..m.len() {
+            if m.vals[i] is .Dict(_) {
+                m.vals[i] = d.add(m.vals[i].clone()).obj()
+                moved = true
+            }
+        }
+        if moved { if place is .Some(p) { d.put(p, .Dict(m.clone())) } else { d.set_at(res, cat, .Dict(m.clone())) } }
+        for x in m.vals {
+            let .Some(id) = x.as_ref() else { continue }
+            let kind: str = ""
+            let stream = false
+            let copy = Dict.new()
+            if d.dict_at(id) is .Some(y) {
+                kind = d.get_name(y, if cat == "Pattern" { "PatternType" } else { "Subtype" })
+                copy = y.to_owned()
+            }
+            if d.at(id) is .Stream(_) { stream = true }
+            match cat {
+                "XObject" => {
+                    if stream && kind == "Image" {
+                        if u.seen.insert(id.num) { u.images.push((id, res)) }
+                        for key in ["SMask", "Mask"] { if copy.get(key) is .Some(y) { if y.as_ref() is .Some(i) { if d.at(i) is .Stream(_) { if u.seen.insert(i.num) { u.images.push((i, res)) } } } } }
+                    } else if stream && kind != "PS" { d.gather_stream(mut u, id, res, outer, true, depth + 1) }
+                }
+                "Pattern" => {
+                    if stream && d.get_int(copy, "PatternType", 1) == 1 { d.gather_stream(mut u, id, res, outer, true, depth + 1) }
+                    else if copy.has("ExtGState") {
+                        let g = d.own_dict(id, "ExtGState", "")
+                        d.gather_state(mut u, g, res, outer, depth + 1)
+                    }
+                }
+                "Font" => {
+                    if kind == "Type3" && u.seen.insert(id.num) {
+                        let r = res
+                        if copy.has("Resources") {
+                            r = d.own_dict(id, "Resources", "")
+                            d.gather(mut u, r, outer, depth + 1)
+                        }
+                        if d.get_dict(copy, "CharProcs") is .Some(ps) { for y in ps.to_owned().vals { if y.as_ref() is .Some(i) { if d.at(i) is .Stream(_) { d.gather_stream(mut u, i, r, outer, false, depth + 1) } } } }
+                    }
+                }
+                _ => d.gather_state(mut u, id, res, outer, depth + 1)
+            }
+        }
+    }
+}
+
+priv fn Doc.gather_state(mut d: Doc, mut u: Used, id: Id, res: Id, outer: Id, depth: u64) {
+    if !u.seen.insert(id.num) { return }
+    u.states.push(id)
+    let g: Option<Id> = .None
+    if d.dict_at(id) is .Some(m) { if d.get_dict(m, "SMask") is .Some(s) { if s.get("G") is .Some(x) { g = x.as_ref() } } }
+    if g is .Some(i) { if d.at(i) is .Stream(_) { d.gather_stream(mut u, i, res, outer, true, depth + 1) } }
+}
+
+// Content streams.
+
+priv fn good_intent(n: str) -> bool { n is "RelativeColorimetric" | "AbsoluteColorimetric" | "Perceptual" | "Saturation" }
+
+/// An inline image or image dictionary without what PDF/A forbids. True when something changed.
+priv fn clean_image(d: Doc, mut m: Dict, part: u64) -> bool {
+    let any = false
+    for x in ["Alternates", "OPI"] {
+        if m.has(x) {
+            m.remove(x)
+            any = true
+        }
+    }
+    if d.get_bool(m, "Interpolate", false) {
+        m.remove("Interpolate")
+        any = true
+    }
+    if d.get(m, "Intent") is .Name(n) {
+        if !good_intent(n) {
+            m.remove("Intent")
+            any = true
+        }
+    }
+    let mask = d.get_bool(m, "ImageMask", false)
+    let bits = d.get_int(m, "BitsPerComponent", if mask { 1 } else { 8 })
+    if mask {
+        if bits != 1 {
+            m.set("BitsPerComponent", .Int(1))
+            any = true
+        }
+    } else if !(bits is 1 | 2 | 4 | 8 | 16) {
+        m.set("BitsPerComponent", .Int(8))
+        any = true
+    }
+    let _ = part
+    any
+}
+
+/// How `fix_content` treats a stream.
+priv enum Pass { Keep, TextOnly }
+
+/// The stream's content with everything PDF/A forbids taken out or replaced, or nothing if it's
+/// fine as it is. May add entries to the stream's resources.
+priv fn Kit.fix_content(mut k: Kit, mut d: Doc, data: [u8], h: Holder, how: Pass) -> Option<Vec<u8>> {
+    let v = Pdfa.new(k.level)
+    let p: u64 = 0
+    while p < data.len() { if v.scan_syntax(data, mut p) == "" { break } }
+    let only_text = how is .TextOnly
+    let changed = only_text || v.out.len() > 0
+    let res = d.dict_copy(h.res)
+    let outer = d.dict_copy(h.outer)
+    let grown = false
+    let out: Vec<Op> = []
+    if only_text { out.push(Op { name: "Tr", args: [.Int(3)] }) }
+    let hide: Vec<bool> = []
+    let mode: i64 = 0
+    let modes: Vec<i64> = []
+    for op in parse_content(data) {
+        let o: str = op.name.clone()
+        let args = op.args.clone()
+        if !PDFA_OPERATORS.contains(" $o ") {
+            changed = true
+            continue
+        }
+        // Resources by name.
+        let cat: str = match o {
+            "gs" => "ExtGState"
+            "cs" | "CS" => "ColorSpace"
+            "scn" | "SCN" => "Pattern"
+            "sh" => "Shading"
+            "Do" => "XObject"
+            "Tf" => "Font"
+            "BDC" | "DP" => "Properties"
+            _ => ""
+        }
+        let found: Obj = .Null
+        if cat != "" && args.len() > 0 {
+            let at = if o == "Tf" { 0u64 } else { args.len() - 1 }
+            let n = args[at].name_str().to_owned()
+            let device = cat == "ColorSpace" && n is "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "Pattern"
+            if n != "" && !device && !(cat == "Properties" && args.len() < 2) {
+                if d.get_dict(res, cat) is .Some(x) { found = x.take_copy(n) }
+                if found is .Null {
+                    let add: Obj = .Null
+                    if d.get_dict(outer, cat) is .Some(x) { add = x.take_copy(n) }
+                    if add is .Null && cat == "Font" && !only_text { add = .Dict(core_font_dict("Helvetica")) }
+                    if !(add is .Null) {
+                        let c = res.dict_or_empty(d, cat)
+                        c.set(n, add.clone())
+                        res.set(cat, .Dict(move c))
+                        found = move add
+                        grown = true
+                    } else if cat == "Properties" && o == "BDC" {
+                        out.push(Op { name: "BMC", args: [args[0].clone()] })
+                        hide.push(false)
+                        changed = true
+                        continue
+                    } else if cat is "ExtGState" | "Shading" | "XObject" | "Properties" {
+                        changed = true
+                        continue
+                    }
+                }
+            }
+        }
+        for i in 0..args.len() {
+            if k.tidy(d, args[i], 0) is .Some(x) {
+                args[i] = x.clone()
+                changed = true
+            }
+        }
+        // Layers that are off, in part 1, which has none.
+        if o is "BMC" | "BDC" {
+            let off = false
+            if k.part == 1 && o == "BDC" && args[0].is_name("OC") { off = !d.layer_visible(found, k.hidden) }
+            hide.push(off)
+        }
+        let hidden = hide.contains(true)
+        if o == "EMC" && hide.len() > 0 { hide.truncate(hide.len() - 1) }
+        match o {
+            "q" => modes.push(mode)
+            "Q" => { if modes.len() > 0 { mode = modes.pop() ?? 0 } }
+            "Tr" => { if args.len() > 0 { mode = args[0].as_int() ?? 0 } }
+            _ => {}
+        }
+        let draws = o is "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*"
+        let shows = o is "Tj" | "TJ" | "'" | "\""
+        if only_text {
+            if o == "Do" {
+                let .Some(x) = found.as_ref() else { continue }
+                let form = d.dict_copy(x)
+                if d.get_name(form, "Subtype") != "Form" || (form.has("OC") && !d.layer_visible(form.take_copy("OC"), k.hidden)) { continue }
+                let .Some(copy) = k.text_form(mut d, x, h.outer) else { continue }
+                let c = res.dict_or_empty(d, "XObject")
+                let n = "Txt${copy.num}"
+                c.set(n, copy.obj())
+                res.set("XObject", .Dict(move c))
+                grown = true
+                out.push(Op { name: "Do", args: [name(n)] })
+                continue
+            }
+            let stays = o is "q" | "Q" | "cm" | "BT" | "ET" | "Tf" | "Tc" | "Tw" | "Tz" | "TL" | "Ts" | "Td" | "TD" | "Tm" | "T*" | "BMC" | "BDC" | "EMC" | "MP" | "DP" || (shows && !hidden)
+            if stays { out.push(Op { name: o, args }) }
+            continue
+        }
+        if hidden && draws {
+            out.push(Op { name: "n", args: [] })
+            changed = true
+            continue
+        }
+        if hidden && (o is "Do" | "sh" | "BI") {
+            changed = true
+            continue
+        }
+        if hidden && shows {
+            // Later text may depend on where this ends, so it stays, unseen.
+            out.push(Op { name: "Tr", args: [.Int(3)] })
+            out.push(Op { name: o, args })
+            out.push(Op { name: "Tr", args: [.Int(mode)] })
+            changed = true
+            continue
+        }
+        if o == "Do" {
+            let kind: str = ""
+            let off = false
+            if d.resolve(found).dict() is .Some(x) {
+                kind = d.get_name(x, "Subtype")
+                if k.part == 1 && x.has("OC") { off = !d.layer_visible(x.take_copy("OC"), k.hidden) }
+            }
+            if kind == "PS" || off {
+                changed = true
+                continue
+            }
+        }
+        if o == "ri" && args.len() > 0 {
+            if !good_intent(args[args.len() - 1].name_str()) {
+                args = [name("RelativeColorimetric")]
+                changed = true
+            }
+        }
+        if o == "BI" && args.len() == 1 {
+            if args[0] is .Stream(s) {
+                let t = s.clone()
+                let touched = clean_image(d, mut t.dict, k.part)
+                let bad = false
+                for n in d.filters(t.dict) { if n is "LZWDecode" | "JPXDecode" | "JBIG2Decode" | "Crypt" { bad = true } }
+                if bad || (k.part != 1 && d.filters(t.dict).len() == 0 && t.data.len() == 0) {
+                    let raw: Vec<u8> = d.decode(t) catch { _ => [] }
+                    t.data = deflate(raw)
+                    t.dict.set("Filter", name("FlateDecode"))
+                    t.dict.remove("DecodeParms")
+                    touched = true
+                }
+                if t.dict.has("Length") {
+                    t.dict.remove("Length")
+                    touched = true
+                }
+                if t.dict.has("ColorSpace") {
+                    let n = t.dict.take_copy("ColorSpace").name_str().to_owned()
+                    let own = false
+                    if d.get_dict(res, "ColorSpace") is .Some(c) { own = c.has(n) }
+                    if n != "" && !own && !(n is "G" | "RGB" | "CMYK" | "DeviceGray" | "DeviceRGB" | "DeviceCMYK") {
+                        if d.get_dict(outer, "ColorSpace") is .Some(c) { if c.has(n) {
+                            let into = res.dict_or_empty(d, "ColorSpace")
+                            into.set(n, c.take_copy(n))
+                            res.set("ColorSpace", .Dict(move into))
+                            grown = true
+                        } }
+                    }
+                }
+                if touched {
+                    args = [.Stream(move t)]
+                    changed = true
+                }
+            }
+        }
+        out.push(Op { name: o, args })
+    }
+    if grown { d.put(h.res, .Dict(move res)) }
+    if changed { .Some(write_content(out)) } else { .None }
+}
+
+/// A copy of a form with only its text, invisible; nothing if it has no text.
+priv fn Kit.text_form(mut k: Kit, mut d: Doc, id: Id, outer: Id) -> Option<Id> {
+    if k.text_forms.lookup(id.num) is .Some(n) { return if n == 0 { .None } else { .Some(Id { num: n }) } }
+    // A form that draws itself ends here.
+    k.text_forms.insert(id.num, 0)
+    let .Stream(s) = d.at(id) else { return .None }
+    let t = s.clone()
+    let data: Vec<u8> = d.decode(t) catch { _ => [] }
+    let res = d.add(.Dict(t.dict.dict_or_empty(d, "Resources")))
+    let fresh = k.fix_content(mut d, data, Holder { id, page: false, res, outer }, .TextOnly) ?? []
+    let has = false
+    for op in parse_content(fresh) { if op.name is "Tj" | "TJ" | "'" | "\"" | "Do" { has = true } }
+    if !has { return .None }
+    for x in ["Filter", "DecodeParms", "Length", "Group", "OC", "Metadata"] { t.dict.remove(x) }
+    t.dict.set("Resources", res.obj())
+    t.data = fresh
+    let n = d.add(.Stream(move t))
+    k.text_forms.insert(id.num, n.num)
+    .Some(n)
+}
+
+/// Mends every content stream.
+fn Kit.fix_contents(mut k: Kit, mut d: Doc, u: Used) {
+    let done: Set<u32> = Set.new()
+    for h in u.holders {
+        if !done.insert(h.id.num) { continue }
+        let data: Vec<u8> = if h.page { d.page_content(h.id) } else { d.stream_data(h.id) catch { _ => [] } }
+        let fresh = k.fix_content(mut d, data, Holder { id: h.id, page: h.page, res: h.res, outer: h.outer }, .Keep)
+        let .Some(x) = move fresh else { continue }
+        if h.page { d.set_page_content(h.id, x) } else {
+            let m = d.dict_copy(h.id)
+            for key in ["Filter", "DecodeParms", "Length"] { m.remove(key) }
+            d.put(h.id, .Stream(Stream { dict: m, data: x }))
+        }
+    }
+}
+
+/// Forms, graphics states and images, apart from colours.
+fn Kit.fix_resources(mut k: Kit, mut d: Doc, u: Used) {
+    for h in u.holders {
+        if h.page { continue }
+        for x in ["OPI", "PS", "Ref"] { if d.dict_copy(h.id).has(x) { d.remove_at(h.id, x) } }
+        if d.get_name(d.dict_copy(h.id), "Subtype2") == "PS" { d.remove_at(h.id, "Subtype2") }
+        if k.part == 1 { d.remove_at(h.id, "OC") }
+    }
+    for g in u.states {
+        let m = d.dict_copy(g)
+        let before = m.len()
+        for x in ["TR", "HTP", "HTO", "HT"] { m.remove(x) }
+        if m.has("TR2") && !d.get(m, "TR2").is_name("Default") { m.remove("TR2") }
+        let changed = m.len() != before
+        if d.get(m, "RI") is .Name(n) {
+            if !good_intent(n) {
+                m.remove("RI")
+                changed = true
+            }
+        }
+        if m.has("BM") {
+            let pick: str = ""
+            let fine = true
+            match d.get(m, "BM") {
+                .Name(n) => {
+                    if blend_named(n) is .Some(_) { pick = n.clone() } else { fine = false }
+                }
+                .Arr(xs) => {
+                    fine = false
+                    for x in xs { if pick == "" { if blend_named(d.resolve(x).name_str()) is .Some(_) { pick = d.resolve(x).name_str().to_owned() } } }
+                }
+                _ => fine = false
+            }
+            if !fine {
+                m.set("BM", name(if pick == "" { "Normal" } else { pick }))
+                changed = true
+            }
+        }
+        if changed { d.put(g, .Dict(move m)) }
+    }
+    for i in u.images { k.fix_image(mut d, i.0, i.1) }
+}
+
+priv fn Kit.fix_image(mut k: Kit, mut d: Doc, id: Id, res: Id) {
+    let .Stream(s0) = d.at(id) else { return }
+    let s = s0.clone()
+    let changed = clean_image(d, mut s.dict, k.part)
+    if k.part == 1 && s.dict.has("OC") {
+        s.dict.remove("OC")
+        changed = true
+    }
+    let filters = d.filters(s.dict)
+    let jpx = filters.contains("JPXDecode")
+    let redo = false
+    if jpx {
+        if k.part == 1 { redo = true } else {
+            let v = Pdfa.new(k.level)
+            let w = PdfaWalk.blank()
+            v.check_jpx(mut w, d, s, !s.dict.has("ColorSpace"))
+            for x in v.out {
+                if x.rule is "6.2.4.3-3" { s.dict.set("ColorSpace", name("DeviceCMYK")) } else { redo = true }
+                changed = true
+            }
+            if !redo && filters.len() > 1 { redo = true }
+        }
+    }
+    if k.part == 1 && !jpx && d.get_int(s.dict, "BitsPerComponent", 8) == 16 {
+        // The high bytes hold all that 8 bits can.
+        let raw: Vec<u8> = d.decode(s) catch { _ => [] }
+        let out: Vec<u8> = []
+        for i in 0..raw.len() / 2 { out.push(raw[i * 2]) }
+        s.data = deflate(out)
+        s.dict.set("BitsPerComponent", .Int(8))
+        s.dict.set("Filter", name("FlateDecode"))
+        s.dict.remove("DecodeParms")
+        changed = true
+    }
+    if redo {
+        let r = try d.load_image(s, d.dict_copy(res))
+        if move r is .Ok(p) {
+            let n = p.w * p.h
+            let gray = !p.stencil
+            if gray { for i in 0..n { if p.rgb[i * 3] != p.rgb[i * 3 + 1] || p.rgb[i * 3] != p.rgb[i * 3 + 2] {
+                gray = false
+                break
+            } } }
+            let m = Dict.typed("XObject")
+            m.set("Subtype", name("Image"))
+            m.set("Width", .Int(p.w.to_i64()))
+            m.set("Height", .Int(p.h.to_i64()))
+            m.set("BitsPerComponent", .Int(8))
+            m.set("Filter", name("FlateDecode"))
+            for x in ["SMask", "Mask"] { if s.dict.has(x) { if d.get(s.dict, x) is .Stream(_) { m.set(x, s.dict.take_copy(x)) } } }
+            let data: Vec<u8> = []
+            if gray || p.stencil {
+                m.set("ColorSpace", name("DeviceGray"))
+                for i in 0..n { data.push(if p.stencil { 255 - p.alpha[i] } else { p.rgb[i * 3] }) }
+            } else {
+                m.set("ColorSpace", name("DeviceRGB"))
+                data = p.rgb.clone()
+            }
+            if p.alpha.len() == n && !p.stencil && !m.has("SMask") && !m.has("Mask") {
+                let a = Dict.typed("XObject")
+                a.set("Subtype", name("Image"))
+                a.set("Width", .Int(p.w.to_i64()))
+                a.set("Height", .Int(p.h.to_i64()))
+                a.set("BitsPerComponent", .Int(8))
+                a.set("ColorSpace", name("DeviceGray"))
+                a.set("Filter", name("FlateDecode"))
+                m.set("SMask", d.add(.Stream(Stream { dict: a, data: deflate(p.alpha) })).obj())
+            }
+            d.put(id, .Stream(Stream { dict: m, data: deflate(data) }))
+            k.note("JPEG 2000 images that PDF/A-${k.part} doesn't allow were stored in another form, without loss")
+            return
+        }
+    }
+    if k.part == 1 && s.dict.has("SMask") {
+        // A mask that hides nothing isn't transparency.
+        let solid = false
+        if d.get(s.dict, "SMask") is .Stream(a) {
+            let r = try d.load_image(a, Dict.new())
+            if move r is .Ok(p) {
+                solid = p.rgb.len() > 0
+                for x in p.rgb { if x != 255 {
+                    solid = false
+                    break
+                } }
+            }
+        } else { solid = true }
+        if solid {
+            s.dict.remove("SMask")
+            changed = true
+        }
+    }
+    if changed { d.put(id, .Stream(move s)) }
+}
+
+// Transparency, and pages as pictures.
+
+/// The number of the page a finding is about, counted from 1, and the object of its annotation.
+fn place_of(p: str) -> (u64, u32) {
+    if !p.starts_with("page ") { return (0, 0) }
+    let n: u64 = 0
+    for c in std.bytes.of_str(p[5..]) {
+        if !is_digit(c) { break }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    let a: u32 = 0
+    if (try p.find("object ")).ok() is .Some(i) { a = (std.num.parse_u64(p[i + 7..]) catch { _ => 0u64 }).to_u32() }
+    (n, a)
+}
+
+/// Part 1 allows no transparency. Pages that really have some become pictures; groups that
+/// change nothing are dropped.
+fn Kit.fix_transparency(mut k: Kit, mut d: Doc) {
+    let v = Pdfa.new(k.level)
+    v.limit = 1_000_000
+    v.check_pages(d)
+    let pages: Map<u64, bool> = Map.new()
+    let notes: Map<u64, Vec<u32>> = Map.new()
+    for x in v.out {
+        if !(x.rule is "6.4-1" | "6.4-2" | "6.4-4" | "6.4-5" | "6.4-6") { continue }
+        let (n, a) = place_of(x.place)
+        if n == 0 { continue }
+        if a == 0 { pages.insert(n, true) } else {
+            let xs = notes.lookup(n) ?? []
+            if !xs.contains(a) { xs.push(a) }
+            notes.insert(n, xs)
+            if !pages.contains(n) { pages.insert(n, false) }
+        }
+    }
+    let list = d.pages()
+    for i in 0..list.len() {
+        if !pages.contains(i + 1) { continue }
+        if !k.o.rasterize { continue }
+        if k.picture(mut d, list[i], notes.lookup(i + 1) ?? []) {
+            k.note("page ${i + 1} became a picture with its text behind it, because PDF/A-1 doesn't allow its transparency")
+        }
+    }
+    let u = k.collect(mut d)
+    if k.o.rasterize {
+        for h in u.holders {
+            if d.get_name(d.dict_copy(h.id).dict_or_empty(d, "Group"), "S") == "Transparency" { d.remove_at(h.id, "Group") }
+        }
+    }
+}
+
+/// Replaces a page's content with a picture of it, and keeps the text invisibly. The looks of
+/// the annotations in `notes` go into the picture too.
+fn Kit.picture(mut k: Kit, mut d: Doc, page: Id, notes: [u32]) -> bool {
+    let old = d.dict_copy(page)
+    let some: Vec<Obj> = []
+    for a in d.get_arr(old, "Annots") ?? [] { if a is .Ref(n, _) { for x in notes { if x == n { some.push(a.clone()) } } } }
+    d.set_at(page, "Annots", .Arr(some.clone()))
+    let (pw, ph) = d.page_size(page)
+    // Large sheets get fewer dots, so that a page stays under about 40 million.
+    let dpi = fmin(k.o.dpi, 72.0 * (4.0e7 / fmax(pw * ph, 1.0)).sqrt())
+    let r = try d.render(page, RenderOptions { dpi, fallbacks: k.o.fallbacks.clone() })
+    if old.has("Annots") { d.set_at(page, "Annots", old.take_copy("Annots")) } else { d.remove_at(page, "Annots") }
+    let .Ok(img) = move r else { return false }
+    let .Some(back) = d.page_matrix(page).invert() else { return false }
+    // Text first, while the old resources are there.
+    let res = d.add(.Dict(d.page_resources(page)))
+    let content = d.page_content(page)
+    let words = k.fix_content(mut d, content, Holder { id: page, page: true, res, outer: res }, .TextOnly) ?? []
+    let keep = Dict.new()
+    let all = d.dict_copy(res)
+    let used: Set<str> = Set.new()
+    for op in parse_content(words) { for a in op.args { if a is .Name(n) { let _ = used.insert(n.clone()) } } }
+    for cat in ["Font", "XObject", "Properties"] {
+        let m = all.dict_or_empty(d, cat)
+        let into = Dict.new()
+        for i in 0..m.len() { if used.contains(m.keys[i]) { into.set(m.keys[i], m.vals[i].clone()) } }
+        if into.len() > 0 { keep.set(cat, .Dict(move into)) }
+    }
+    let m = Dict.typed("XObject")
+    m.set("Subtype", name("Image"))
+    m.set("Width", .Int(img.w.to_i64()))
+    m.set("Height", .Int(img.h.to_i64()))
+    m.set("BitsPerComponent", .Int(8))
+    m.set("ColorSpace", name("DeviceRGB"))
+    let packed = deflate(img.data)
+    m.set("Filter", name("FlateDecode"))
+    // Photographs are far smaller as JPEG; drawings stay exact.
+    if packed.len() > 400_000 {
+        let j: Vec<u8> = encode_jpeg(img, 90) catch { _ => [] }
+        if j.len() > 0 && j.len() * 3 < packed.len() {
+            packed = j
+            m.set("Filter", name("DCTDecode"))
+        }
+    }
+    let pic = d.add(.Stream(Stream { dict: m, data: packed }))
+    let xo = keep.dict_or_empty(d, "XObject")
+    let n = "PagePicture"
+    xo.set(n, pic.obj())
+    keep.set("XObject", .Dict(move xo))
+    d.set_at(page, "Resources", d.add(.Dict(move keep)).obj())
+    let out: Vec<u8> = []
+    out.push_str("q\n")
+    for x in Matrix.scale(pw, ph).then(back).nums() {
+        write_num(mut out, x)
+        out.push(' ')
+    }
+    out.push_str("cm /$n Do\nQ\nq\n")
+    out.push_bytes(words)
+    // Unbalanced content must not leak out.
+    let depth: i64 = 0
+    for op in parse_content(words) { if op.name == "q" { depth += 1 } else if op.name == "Q" { depth -= 1 } }
+    for _ in 0..std.num.max(depth, 0) { out.push_str("Q\n") }
+    out.push_str("Q\n")
+    d.set_page_content(page, out)
+    d.remove_at(page, "Group")
+    for a in some {
+        let .Some(id) = a.as_ref() else { continue }
+        k.empty_look(mut d, id)
+    }
+    true
+}
+
+/// An appearance that shows nothing, in the shape the annotation's kind needs.
+priv fn Kit.empty_look(mut k: Kit, mut d: Doc, id: Id) {
+    let a = d.dict_copy(id)
+    let form = Dict.typed("XObject")
+    form.set("Subtype", name("Form"))
+    let r = Rect.from_nums(d.get_nums(a, "Rect")) ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+    form.set("BBox", reals([0.0, 0.0, r.width(), r.height()]))
+    form.set("Resources", .Dict(Dict.new()))
+    let f = d.add(.Stream(Stream { dict: form, data: [] }))
+    let ap = Dict.new()
+    if d.get_name(a, "Subtype") == "Widget" && d.field_attr(a, "FT").is_name("Btn") {
+        let s = d.get_name(a, "AS")
+        if s == "" {
+            s = "Off"
+            d.set_at(id, "AS", name("Off"))
+        }
+        let n = Dict.new()
+        if d.get_dict(a, "AP") is .Some(x) { let y = x.dict_or_empty(d, "N")
+            for key in y.keys { n.set(key, f.obj()) }
+        }
+        n.set(s, f.obj())
+        ap.set("N", .Dict(move n))
+    } else { ap.set("N", f.obj()) }
+    d.set_at(id, "AP", .Dict(move ap))
+    let _ = k.part
+}
+
+// Annotations.
+
+/// Kinds an annotation can have at each level.
+priv fn Kit.kind_allowed(k: Kit, kind: str) -> bool {
+    match kind {
+        "Text" | "Link" | "FreeText" | "Line" | "Square" | "Circle" | "Highlight" | "Underline" | "Squiggly" | "StrikeOut" | "Stamp" | "Ink" | "Popup" | "Widget" | "PrinterMark" | "TrapNet" => true
+        "Polygon" | "PolyLine" | "Caret" | "Watermark" | "Redact" => k.part != 1
+        "FileAttachment" => k.part == 2 || k.part == 3 || k.level is .A4f
+        "Projection" => k.part == 4
+        "3D" | "RichMedia" => k.level is .A4e
+        _ => false
+    }
+}
+
+fn Kit.fix_annotations(mut k: Kit, mut d: Doc) {
+    let i: u64 = 0
+    for p in d.pages() {
+        i += 1
+        let m = d.dict_copy(p)
+        if d.get_arr(m, "Annots") is .None {
+            if m.has("Annots") { d.remove_at(p, "Annots") }
+            continue
+        }
+        let list: Vec<Obj> = []
+        let bad: Vec<str> = []
+        for x in d.get_arr(m, "Annots") ?? [] {
+            let .Some(a) = d.resolve(x).dict() else { continue }
+            let kind = d.get_name(a, "Subtype")
+            if !k.kind_allowed(kind) && !bad.contains(kind) { bad.push(kind) }
+            list.push(x.clone())
+        }
+        for j in 0..list.len() { if list[j] is .Dict(_) { list[j] = d.add(list[j].clone()).obj() } }
+        d.set_at(p, "Annots", .Arr(list))
+        if bad.len() > 0 {
+            for b in bad { k.note("page $i: annotations of type ${if b == "" { "unknown" } else { b }} aren't allowed; what they show was drawn into the page") }
+            d.flatten_annotations(p, bad)
+        }
+        let left: Vec<Obj> = []
+        for x in d.get_arr(d.dict_copy(p), "Annots") ?? [] { left.push(x.clone()) }
+        for x in left { if x.as_ref() is .Some(id) { k.fix_annotation(mut d, id, i) } }
+    }
+}
+
+priv fn Kit.fix_annotation(mut k: Kit, mut d: Doc, id: Id, page: u64) {
+    let a = d.dict_copy(id)
+    let kind = d.get_name(a, "Subtype")
+    // Flags: Invisible 1, Hidden 2, Print 4, NoView 32, ToggleNoView 256.
+    let f = d.get_int(a, "F", 0)
+    let off = f & 34 != 0 && kind != "Popup"
+    if k.part == 1 && a.has("OC") {
+        if !d.layer_visible(a.take_copy("OC"), k.hidden) { off = true }
+        d.remove_at(id, "OC")
+    }
+    d.set_at(id, "F", .Int((f & ~(1i64 | 2 | 32 | 256)) | 4))
+    if k.part == 1 && a.has("CA") { d.remove_at(id, "CA") }
+    if k.part == 4 { if d.get(a, "BM") is .Name(n) { if blend_named(n) is .None { d.remove_at(id, "BM") } } }
+    let widget = kind == "Widget"
+    if widget {
+        if a.has("A") { k.note("page $page: actions of form fields were removed") }
+        d.remove_at(id, "A")
+        d.remove_at(id, "AA")
+    } else {
+        k.fix_additional(mut d, id)
+        k.fix_action_at(mut d, id, "A")
+        // PA holds the link's older address, an action too.
+        k.fix_action_at(mut d, id, "PA")
+    }
+    if off {
+        k.empty_look(mut d, id)
+        k.note("page $page: hidden annotations were kept, but show nothing")
+        return
+    }
+    let button = widget && d.field_attr(a, "FT").is_name("Btn")
+    let ap = a.dict_or_empty(d, "AP")
+    let n = d.get(ap, "N").to_owned()
+    let raw = ap.take_copy("N")
+    let next: Obj = .Null
+    if button {
+        if n is .Dict(states) {
+            let keep = Dict.new()
+            for i in 0..states.len() { if d.resolve(states.vals[i]) is .Stream(_) { keep.set(states.keys[i], states.vals[i].clone()) } }
+            if keep.len() > 0 { next = .Dict(move keep) }
+        } else if n is .Stream(_) {
+            // A button's look must be a set of states, even with just one.
+            let s = d.get_name(a, "AS")
+            if s == "" { s = "Normal" }
+            d.set_at(id, "AS", name(s))
+            let one = Dict.new()
+            one.set(s, raw)
+            next = .Dict(move one)
+        }
+        if next is .Null {
+            let one = Dict.new()
+            let now = d.get_name(a, "AS")
+            let states: Vec<str> = [if now == "" { "Off" } else { now.clone() }]
+            for s in states {
+                let look = d.widget_look(a, d.widget_value(a), s)
+                if move look is .Some(st) { one.set(s, d.add(.Stream(st)).obj()) }
+            }
+            if one.len() == 0 {
+                k.empty_look(mut d, id)
+                return
+            }
+            if now == "" { d.set_at(id, "AS", name("Off")) }
+            next = .Dict(move one)
+        }
+    } else {
+        if n is .Stream(_) { next = raw }
+        else if n is .Dict(states) {
+            let s = d.get_name(a, "AS")
+            if d.get(states, s) is .Stream(_) { next = states.take_copy(s) }
+            d.remove_at(id, "AS")
+        }
+        if next is .Null {
+            if kind == "Popup" || (kind == "Link" && !(k.part == 1 && ap.len() > 0)) {
+                if a.has("AP") { d.remove_at(id, "AP") }
+                return
+            }
+            let look: Option<Stream> = if widget { d.widget_look(a, d.widget_value(a), "") } else { d.default_appearance(a) }
+            let .Some(st) = move look else {
+                k.empty_look(mut d, id)
+                return
+            }
+            next = d.add(.Stream(st)).obj()
+        }
+    }
+    let fresh = Dict.new()
+    fresh.set("N", next)
+    d.set_at(id, "AP", .Dict(move fresh))
+}
+
+// Colours.
+
+/// Makes sure that device colours have a meaning: an output intent for one kind, and default
+/// colour spaces for the others.
+fn Kit.fix_colors(mut k: Kit, mut d: Doc) {
+    let .Some(root) = d.root() else { return }
+    let cat = d.dict_copy(root)
+    let v = Pdfa.new(k.level)
+    let has = v.check_intents(d, cat)
+    let keep = has.space != "" && v.out.len() == 0 && k.o.profile.len() == 0
+    // Another standard's output intent has a profile that serves as well.
+    let spare: Vec<u8> = []
+    if !keep {
+        for x in d.get_arr(cat, "OutputIntents") ?? [] {
+            let .Some(m) = d.resolve(x).dict() else { continue }
+            if d.get(m, "DestOutputProfile") is .Stream(s) {
+                let data: Vec<u8> = d.decode(s) catch { _ => [] }
+                if spare.len() == 0 && k.good_output(data) { spare = data }
+            }
+        }
+        if k.o.profile.len() > 0 { spare = k.o.profile.clone() }
+        d.remove_at(root, "OutputIntents")
+    }
+    let w = Pdfa.new(k.level)
+    w.limit = 1_000_000
+    // Which device colours lack a meaning without an output intent.
+    let bare = keep && has.space != ""
+    w.check_pages(d)
+    let rgb = false
+    let cmyk = false
+    let tint = false
+    for x in w.out {
+        let r: view str = x.rule
+        if r is "6.2.3.3-1" | "6.2.4.3-2" { rgb = true }
+        if r is "6.2.3.3-2" | "6.2.4.3-3" { cmyk = true }
+        if r == "6.5.3-3" { tint = true }
+    }
+    let space = has.space.clone()
+    if !bare {
+        let data: Vec<u8> = spare
+        let said = "Custom"
+        if data.len() > 0 {
+            space = (icc_header(data) ?? ("", "", 0u8)).1
+        } else if cmyk && !tint && !(k.part == 1 && rgb) {
+            data = cmyk_profile()
+            space = "CMYK"
+        } else {
+            data = srgb_profile()
+            space = "RGB "
+            said = "sRGB IEC61966-2.1"
+        }
+        if k.part == 1 && tint && space != "RGB " {
+            // Annotation colours need an RGB output intent there.
+            data = srgb_profile()
+            space = "RGB "
+            said = "sRGB IEC61966-2.1"
+        }
+        let p = k.profile_object(mut d, data, space)
+        let m = Dict.typed("OutputIntent")
+        m.set("S", name("GTS_PDFA1"))
+        m.set("OutputConditionIdentifier", text(said))
+        m.set("Info", text(if said == "Custom" { "Colours of the embedded ICC profile" } else { said }))
+        m.set("DestOutputProfile", p.obj())
+        d.set_at(root, "OutputIntents", .Arr([d.add(.Dict(move m)).obj()]))
+        k.note("an output intent for ${if space == "CMYK" { "CMYK" } else if space == "GRAY" { "grey" } else { "RGB" }} was added, which says what the device colours look like")
+    }
+    let add: Vec<(str, Vec<u8>, str)> = []
+    if rgb && space != "RGB " { add.push(("DefaultRGB", srgb_profile(), "RGB ")) }
+    if cmyk && space != "CMYK" { add.push(("DefaultCMYK", cmyk_profile(), "CMYK")) }
+    if add.len() == 0 { return }
+    let u = k.collect(mut d)
+    for a in add {
+        let p = k.profile_object(mut d, a.1, a.2)
+        let cs = d.add(.Arr([name("ICCBased"), p.obj()]))
+        for r in u.res {
+            let m = d.dict_copy(r)
+            let c = m.dict_or_empty(d, "ColorSpace")
+            if d.get(c, a.0) is .Arr(_) { continue }
+            c.set(a.0, cs.obj())
+            d.set_at(r, "ColorSpace", .Dict(move c))
+        }
+    }
+}
+
+fn Kit.good_output(k: Kit, data: [u8]) -> bool {
+    let .Some(h) = icc_header(data) else { return false }
+    (h.0 is "prtr" | "mntr") && (h.1 is "RGB " | "CMYK" | "GRAY") && h.2 < (if k.part == 1 { 3u8 } else { 5 })
+}
+
+fn Kit.profile_object(mut k: Kit, mut d: Doc, data: [u8], space: str) -> Id {
+    let m = Dict.new()
+    m.set("N", .Int(if space == "CMYK" { 4 } else if space == "GRAY" { 1 } else { 3 }))
+    let _ = k.part
+    d.add(.Stream(Stream { dict: m, data: data.to_vec() }))
+}

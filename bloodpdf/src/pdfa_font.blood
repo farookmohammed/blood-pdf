@@ -37,6 +37,8 @@ struct PdfaFont {
     /// CIDs shown visibly, and glyph names.
     used: Set<u32>
     used_names: Set<str>
+    /// The codes text uses, with their lengths in bytes.
+    codes: Vec<(u32, u64)>
 }
 
 /// The predefined CMaps of ISO 32000 (Table 118), each group led by its character collection
@@ -126,7 +128,7 @@ fn PdfaWalk.load(mut w: PdfaWalk, d: Doc, o: Obj) -> Option<u64> {
         kind, m: m.to_owned(), base, desc, subtype, name: d.get_name(m, "BaseFont"), key: key.clone(), program, embedded
         symbolic: false, given: Vec.filled(256, ""), has_enc: false, widths: [], first: 0, missing: 0.0
         cmap: CMap.identity(false), cid_widths: Map.new(), to_unicode: .None, cid_unicode: .None, gids: .None
-        seen: (false, false), place: "", used: Set.new(), used_names: Set.new()
+        seen: (false, false), place: "", used: Set.new(), used_names: Set.new(), codes: []
     }
     f.symbolic = (d.get_int(f.desc, "Flags", 0) & 4) != 0
     if d.get(m, "ToUnicode") is .Stream(s) {
@@ -290,6 +292,8 @@ fn Pdfa.show(mut v: Pdfa, mut w: PdfaWalk, d: Doc, xs: [Obj], res: PdfaRes, dept
     if mode is 1 | 2 | 5 | 6 { v.use_color(mut w, d, res, false, depth) }
     let .Some(i) = w.st.font else { return }
     let hidden = mode == 3
+    let outer = v.font
+    v.font = .Some(i)
     let done = if hidden { w.fonts[i].seen.1 } else { w.fonts[i].seen.0 }
     if !done {
         if hidden { w.fonts[i].seen.1 = true } else { w.fonts[i].seen.0 = true }
@@ -311,9 +315,11 @@ fn Pdfa.show(mut v: Pdfa, mut w: PdfaWalk, d: Doc, xs: [Obj], res: PdfaRes, dept
             at += n
             let k = (i << 40) | (n << 36) | ((if hidden { 1u64 } else { 0 }) << 35) | ((if speaks { 1u64 } else { 0 }) << 34) | code.to_u64()
             if !w.glyphs.insert(k) { continue }
+            if !w.fonts[i].codes.contains((code, n)) { w.fonts[i].codes.push((code, n)) }
             v.check_glyph(mut w, d, i, code, n, hidden, speaks, res, depth)
         }
     }
+    v.font = outer
 }
 
 priv fn Pdfa.check_glyph(mut v: Pdfa, mut w: PdfaWalk, d: Doc, i: u64, code: u32, n: u64, hidden: bool, speaks: bool, res: PdfaRes, depth: u64) {
@@ -552,9 +558,11 @@ fn Pdfa.finish_fonts(mut v: Pdfa, mut w: PdfaWalk, d: Doc) {
     for i in 0..w.fonts.len() {
         if !w.fonts[i].seen.0 || !is_subset(w.fonts[i].name) { continue }
         v.place = w.fonts[i].place.clone()
+        v.font = .Some(i)
         if w.fonts[i].subtype is "Type1" | "MMType1" { v.check_charset(d, w.fonts[i]) }
         if w.fonts[i].kind is .Type0 { v.check_cidset(d, w.fonts[i]) }
     }
+    v.font = .None
 }
 
 priv fn Pdfa.check_charset(mut v: Pdfa, d: Doc, f: PdfaFont) {

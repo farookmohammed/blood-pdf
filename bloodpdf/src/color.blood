@@ -157,7 +157,7 @@ priv fn white_of(d: Doc, m: Dict) -> Vec<f64> {
 }
 
 /// Reads a gray or matrix/TRC profile; nothing for other kinds.
-priv fn parse_icc(d: [u8], n: u64) -> Option<ColorSpace> {
+fn parse_icc(d: [u8], n: u64) -> Option<ColorSpace> {
     if d.len() < 132 || n == 4 || n == 2 { return .None }
     let tags = u32_at(d, 128)
     if tags > 200 { return .None }

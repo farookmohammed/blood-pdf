@@ -1,0 +1,292 @@
+/// Conversion to PDF/A: metadata. What the packet and the information dictionary say is kept,
+/// in the form the standard asks for.
+namespace bloodpdf
+
+priv fn simple(ns: str, prefix: str, key: str, value: str) -> XmpNode {
+    XmpNode { ns: ns.clone(), name: key.clone(), prefix: prefix.clone(), value: value.clone(), kids: [], quals: [] }
+}
+
+priv fn listed(ns: str, prefix: str, key: str, form: XmpForm, value: str) -> XmpNode {
+    let li = simple(NS_RDF, "rdf", "li", value)
+    if form is .Alt { li.lang = .Some("x-default") }
+    let n = simple(ns, prefix, key, "")
+    n.form = form
+    n.kids = [li]
+    n
+}
+
+/// Text that XML and a PDF string can both hold: no control characters, no space around it.
+priv fn clean_text(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        let u: u32 = ch
+        push_cp(mut out, if u < 32 || u == 0x7F || u == 0xFFFE || u == 0xFFFF { 32 } else { u })
+    }
+    out.trim().clone()
+}
+
+/// Prefixes for writing: each namespace has one, and none is used twice.
+priv struct Prefixes { ns: Vec<str>, prefix: Vec<str> }
+
+priv fn Prefixes.of(mut p: Prefixes, n: XmpNode) -> str {
+    for i in 0..p.ns.len() { if p.ns[i] == n.ns { return p.prefix[i].clone() } }
+    let want = n.prefix.clone()
+    if n.ns == NS_PDFAID { want = "pdfaid" }
+    let i: u64 = 1
+    while want == "" || want == "xml" || p.prefix.contains(want) {
+        want = "ns$i"
+        i += 1
+    }
+    p.ns.push(n.ns.clone())
+    p.prefix.push(want.clone())
+    want
+}
+
+priv fn write_prop(mut out: str, mut p: Prefixes, n: XmpNode, depth: u64) {
+    if depth > 100 { return }
+    let tag = "${p.of(n)}:${n.name}"
+    let lang: str = if n.lang is .Some(l) { " xml:lang=\"${xml_escape(l)}\"" } else { "" }
+    match n.form {
+        .Simple => out.push("<$tag$lang>${xml_escape(n.value)}</$tag>")
+        .Struct => {
+            out.push("<$tag$lang rdf:parseType=\"Resource\">")
+            for c in n.kids { write_prop(mut out, mut p, c, depth + 1) }
+            out.push("</$tag>")
+        }
+        _ => {
+            let kind = match n.form { .Bag => "Bag", .Seq => "Seq", _ => "Alt" }
+            out.push("<$tag$lang><rdf:$kind>")
+            for c in n.kids { write_prop(mut out, mut p, c, depth + 1) }
+            out.push("</rdf:$kind></$tag>")
+        }
+    }
+}
+
+/// A packet with these properties.
+fn write_xmp(props: [XmpNode]) -> Vec<u8> {
+    let p = Prefixes { ns: [NS_RDF.clone()], prefix: ["rdf"] }
+    let body: str = ""
+    for n in props {
+        write_prop(mut body, mut p, n, 0)
+        body.push("\n")
+    }
+    let s: str = "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n<rdf:RDF xmlns:rdf=\"$NS_RDF\">\n<rdf:Description rdf:about=\"\""
+    for i in 1..p.ns.len() { s.push(" xmlns:${p.prefix[i]}=\"${xml_escape(p.ns[i])}\"") }
+    s.push(">\n$body</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>")
+    std.bytes.of_str(s)
+}
+
+priv fn put_prop(mut xs: Vec<XmpNode>, move n: XmpNode) {
+    for i in 0..xs.len() {
+        if xs[i].ns == n.ns && xs[i].name == n.name {
+            xs[i] = move n
+            return
+        }
+    }
+    xs.push(move n)
+}
+
+/// Tries to give a value the shape its type has: a lone value in a list, or a list of another kind.
+priv fn reshape(n: XmpNode, type: str) -> XmpNode {
+    let t = plain_type(type)
+    let want: XmpForm = if t == "lang alt" || t.starts_with("alt ") { .Alt } else if t.starts_with("bag ") { .Bag } else if t.starts_with("seq ") { .Seq } else { .Simple }
+    let m = n.clone()
+    if want is .Simple {
+        if n.is_array() && n.kids.len() == 1 { m = simple(n.ns, n.prefix, n.name, n.kids[0].value) }
+        m.value = m.value.trim().clone()
+        if t == "boolean" { m.value = if std.text.ascii_lower_str(m.value) is "true" | "1" { "True" } else { "False" } }
+        return m
+    }
+    if n.form is .Simple { return if n.value.trim() == "" { n.clone() } else { listed(n.ns, n.prefix, n.name, want, n.value) } }
+    if n.is_array() {
+        m.form = want
+        if t == "lang alt" { for i in 0..m.kids.len() { if m.kids[i].lang is .None { m.kids[i].lang = .Some(if i == 0 { "x-default" } else { "x-other" }) } } }
+    }
+    m
+}
+
+/// The type an extension schema can give a property that has none; empty for structures.
+priv fn own_type(n: XmpNode) -> str {
+    if n.form is .Simple { return "Text" }
+    if n.form is .Struct { return "" }
+    for c in n.kids { if !(c.form is .Simple) { return "" } }
+    if n.is_lang_alt() { return "Lang Alt" }
+    match n.form { .Bag => "bag Text", .Seq => "seq Text", _ => "alt Text" }
+}
+
+/// The schema description that part 1 to 3 ask for with properties of other namespaces.
+priv fn describe_props(xs: [XmpNode], prefixes: [(str, str)]) -> XmpNode {
+    let all = simple(NS_EXTENSION, "pdfaExtension", "schemas", "")
+    all.form = .Bag
+    let spaces: Vec<str> = []
+    for x in xs { if !spaces.contains(x.ns) { spaces.push(x.ns.clone()) } }
+    for s in spaces {
+        let list = simple(NS_SCHEMA, "pdfaSchema", "property", "")
+        list.form = .Seq
+        for x in xs {
+            if x.ns != s { continue }
+            let p = simple(NS_RDF, "rdf", "li", "")
+            p.form = .Struct
+            p.kids = [
+                simple(NS_PROPERTY, "pdfaProperty", "name", x.name), simple(NS_PROPERTY, "pdfaProperty", "valueType", own_type(x))
+                simple(NS_PROPERTY, "pdfaProperty", "category", "external"), simple(NS_PROPERTY, "pdfaProperty", "description", x.name)
+            ]
+            list.kids.push(p)
+        }
+        let short: str = "ns"
+        for p in prefixes { if p.0 == s && p.1 != "" { short = p.1.clone() } }
+        let li = simple(NS_RDF, "rdf", "li", "")
+        li.form = .Struct
+        li.kids = [simple(NS_SCHEMA, "pdfaSchema", "schema", "Properties of the source file"), simple(NS_SCHEMA, "pdfaSchema", "namespaceURI", s), simple(NS_SCHEMA, "pdfaSchema", "prefix", short), list]
+        all.kids.push(li)
+    }
+    all
+}
+
+/// The properties of a packet that the level allows. Unknown ones get a description where the
+/// standard wants one; what can't be kept is dropped. The flag tells if any was.
+priv fn Kit.keep_props(mut k: Kit, p: XmpPacket) -> (Vec<XmpNode>, bool) {
+    let out: Vec<XmpNode> = []
+    let lost = false
+    if k.part == 4 {
+        for n in p.props { if n.ns != NS_PDFAID && n.ns != NS_EXTENSION && n.ns != NS_RDF && n.ns != NS_XML { out.push(n.clone()) } }
+        return (out, false)
+    }
+    let types = XmpTypes.load(k.part == 1)
+    let none: Map<str, XmpSchema> = Map.new()
+    let mine: Map<str, XmpSchema> = Map.new()
+    let v = Pdfa.new(k.level)
+    if p.prop(NS_EXTENSION, "schemas") is .Some(e) {
+        let own = types.extensions(p, none)
+        v.check_extensions(types, e, own)
+        if v.out.len() == 0 {
+            mine = own.clone()
+            out.push(e.to_owned())
+        }
+    }
+    let extra: Vec<XmpNode> = []
+    let prefixes: Vec<(str, str)> = []
+    for n in p.props {
+        if n.ns == NS_PDFAID || n.ns == NS_EXTENSION || n.ns == NS_RDF || n.ns == NS_XML { continue }
+        let s: Option<XmpSchema> = mine.lookup(n.ns)
+        let type: Option<str> = if s is .Some(x) { x.props.lookup(n.name) } else { .None }
+        if type is .None {
+            s = .None
+            type = types.props.lookup("${n.ns} ${n.name}")
+        }
+        if type is .Some(t) {
+            if types.fits(s, n, t, 0) {
+                out.push(n.clone())
+                continue
+            }
+            let m = reshape(n, t)
+            if types.fits(s, m, t, 0) { out.push(m) } else { lost = true }
+            continue
+        }
+        // One description for each namespace: a kept schema can't be added to.
+        if own_type(n) == "" || mine.contains(n.ns) {
+            lost = true
+            continue
+        }
+        extra.push(n.clone())
+        prefixes.push((n.ns.clone(), n.prefix.clone()))
+    }
+    if extra.len() > 0 {
+        let fresh = describe_props(extra, prefixes)
+        let merged = false
+        for i in 0..out.len() {
+            if out[i].ns == NS_EXTENSION {
+                for x in fresh.kids { out[i].kids.push(x.clone()) }
+                merged = true
+            }
+        }
+        if !merged { out.push(fresh) }
+        for x in extra { out.push(x.clone()) }
+    }
+    (out, lost)
+}
+
+/// Writes the document's metadata, with the claim to conform if `claim`, and mends the packets
+/// of other objects.
+fn Kit.fix_metadata(mut k: Kit, mut d: Doc, claim: bool) {
+    let props: Vec<XmpNode> = []
+    let raw = d.xmp()
+    if raw.len() > 0 {
+        let r = try read_xmp(raw)
+        match move r {
+            .Ok(p) => {
+                let (xs, lost) = k.keep_props(p)
+                props = move xs
+                if lost { k.note("some metadata properties were left out, because PDF/A doesn't allow their form") }
+            }
+            .Err(_) => k.note("the XMP metadata couldn't be read and was written anew")
+        }
+    }
+    let info = Dict.new()
+    if d.get(d.trailer, "Info") is .Dict(m) { info = m.clone() }
+    let rows: [(str, str, str, str, XmpForm); 6] = [
+        ("Title", NS_DC, "dc", "title", .Alt), ("Author", NS_DC, "dc", "creator", .Seq), ("Subject", NS_DC, "dc", "description", .Alt)
+        ("Keywords", NS_PDF, "pdf", "Keywords", .Simple), ("Creator", NS_XMP, "xmp", "CreatorTool", .Simple), ("Producer", NS_PDF, "pdf", "Producer", .Simple)
+    ]
+    for r in rows {
+        if !info.has(r.0) { continue }
+        let s = clean_text(d.get_text(info, r.0) ?? "")
+        if s == "" {
+            info.remove(r.0)
+            continue
+        }
+        info.set(r.0, text(s))
+        put_prop(mut props, if r.4 is .Simple { simple(r.1, r.2, r.3, s) } else { listed(r.1, r.2, r.3, r.4, s) })
+    }
+    for r in [("CreationDate", "CreateDate"), ("ModDate", "ModifyDate")] {
+        if !info.has(r.0) { continue }
+        let iso = iso_date(d.get_text(info, r.0) ?? "")
+        if iso == "" || iso_millis(iso) is .None {
+            info.remove(r.0)
+            continue
+        }
+        // Both spellings of the same moment, down to the second.
+        let s: str = "D:"
+        for c in std.bytes.of_str(iso[..19]) { if is_digit(c) { s.push_byte(c) } }
+        if iso.ends_with("Z") { s.push("Z") } else { s.push("${iso[19..22]}'${iso[23..25]}'") }
+        info.set(r.0, text(s))
+        put_prop(mut props, simple(NS_XMP, "xmp", r.1, iso))
+    }
+    if info.has("Trapped") && !(d.get(info, "Trapped") is .Name(_)) { info.remove("Trapped") }
+    if d.trailer.has("Info") {
+        if k.part == 4 || info.len() == 0 { d.trailer.remove("Info") } else { d.trailer.set("Info", d.add(.Dict(move info)).obj()) }
+    }
+    if claim {
+        props.push(simple(NS_PDFAID, "pdfaid", "part", "${k.part}"))
+        if k.level.letter() != "" { props.push(simple(NS_PDFAID, "pdfaid", "conformance", k.level.letter())) }
+        if k.part == 4 { props.push(simple(NS_PDFAID, "pdfaid", "rev", "2020")) }
+    }
+    d.set_xmp(write_xmp(props))
+    if d.root() is .Some(root) { if d.dict_copy(root).get("Metadata") is .Some(x) { if x.as_ref() is .Some(id) { d.remove_at(id, "Filter") } } }
+    if k.part == 1 { return }
+    // Metadata of pages, images and other objects.
+    let main: u32 = 0
+    if d.root() is .Some(root) { if d.dict_copy(root).get("Metadata") is .Some(x) { if x.as_ref() is .Some(id) { main = id.num } } }
+    let done: Set<u32> = Set.new()
+    for n in 1..d.objs.len() {
+        let id: Option<Id> = .None
+        if d.objs[n].dict() is .Some(m) { if m.get("Metadata") is .Some(x) { id = x.as_ref() } }
+        let .Some(i) = id else { continue }
+        if i.num == main || !done.insert(i.num) { continue }
+        let data: Vec<u8> = d.stream_data(i) catch { _ => [] }
+        let r = try read_xmp(data)
+        let fresh: Vec<XmpNode> = []
+        if move r is .Ok(p) {
+            let (xs, _) = k.keep_props(p)
+            fresh = move xs
+        }
+        if fresh.len() == 0 {
+            d.remove_at(Id { num: n.to_u32(), gen: d.gens[n] }, "Metadata")
+            let _ = done.remove(i.num)
+            continue
+        }
+        let m = Dict.typed("Metadata")
+        m.set("Subtype", name("XML"))
+        d.put(i, .Stream(Stream { dict: m, data: write_xmp(fresh) }))
+    }
+}
