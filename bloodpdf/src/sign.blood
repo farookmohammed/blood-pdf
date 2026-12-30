@@ -266,11 +266,15 @@ pub struct Signer { pub key: PrivateKey, pub certs: Vec<Certificate> }
 pub fn Signer.from_pem(d: [u8]) -> Signer fails { Error } { Signer.read([d.to_vec()], "")? }
 
 /// A detached CAdES (PKCS#7) signature with SHA-256.
-pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } {
+pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } { s.sign_content(OID_DATA, .None, data)? }
+
+/// Signs `data`, which is of type `kind` and enclosed when it's given as `inside`.
+fn Signer.sign_content(s: Signer, kind: str, inside: Option<Vec<u8>>, data: [u8]) -> Vec<u8> fails { Error } {
+    if s.certs.len() == 0 { fail .Invalid("a private key without its certificate") }
     let c = s.certs[0]
     let sha = der_join(0x30, [der_oid(OID_SHA256), der(5, [])])
     let attrs: Vec<Vec<u8>> = [
-        der_join(0x30, [der_oid(OID_TYPE), der(0x31, der_oid(OID_DATA))])
+        der_join(0x30, [der_oid(OID_TYPE), der(0x31, der_oid(kind))])
         der_join(0x30, [der_oid(OID_DIGEST), der(0x31, der(4, std.crypto.sha256(data)))])
         // The signing certificate's hash, so that it can't be swapped.
         der_join(0x30, [der_oid(OID_CERT_V2), der(0x31, der(0x30, der(0x30, der(0x30, der(4, std.crypto.sha256(c.raw))))))])
@@ -293,7 +297,9 @@ pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } {
     ])
     let all: Vec<u8> = []
     for x in s.certs { all.push_bytes(x.raw) }
-    let sd = der_join(0x30, [der(2, [1]), der(0x31, sha), der(0x30, der_oid(OID_DATA)), der(0xA0, all), der(0x31, si)])
+    let content: Vec<Vec<u8>> = [der_oid(kind)]
+    if inside is .Some(x) { content.push(der(0xA0, der(4, x))) }
+    let sd = der_join(0x30, [der(2, [if kind == OID_DATA { 1 } else { 3 }]), der(0x31, sha), der_join(0x30, content), der(0xA0, all), der(0x31, si)])
     der_join(0x30, [der_oid(OID_SIGNED), der(0xA0, sd)])
 }
 
