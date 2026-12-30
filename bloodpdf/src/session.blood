@@ -30,6 +30,11 @@ pub fn Session.new(move d: Doc, o: SessionOptions) -> Session {
     j.load_form()
     j.add_document_objects()
     if j.host.doc.xfa_packets() is .Some(b) { if xfa.load_xdp(xfa.read_markup(b)) is .Some(x) {
+        // Pictures that the form refers to by address are in the document.
+        for e in j.host.doc.names("XFAImages") { if j.host.doc.resolve(e.1) is .Stream(q) {
+            let r = try j.host.doc.decode(q)
+            if r is .Ok(b) { x.pictures.push((decode_text(e.0), b)) }
+        } }
         j.add_xfa(x)
         j.host.x.faces.learn(j.host.doc)
     } }
@@ -86,7 +91,40 @@ fn Session.note_stop(mut s: Session) {
     s.js.halted = ""
 }
 
-fn Session.done(mut s: Session, r: std.Result<(), js.Stop>) { if r is .Err(_) { s.note_stop() } }
+fn Session.done(mut s: Session, r: std.Result<(), js.Stop>) {
+    if r is .Err(_) { s.note_stop() }
+    s.js.xfa_sync()
+}
+
+/// The field of the XFA form that is meant, if the document has one.
+fn Session.xfa_field(s: Session, full: str) -> Option<u32> {
+    if !s.js.host.x.on { return .None }
+    let n = s.js.xfa_named(full)
+    if n == 0xFFFF_FFFF { .None } else { .Some(n) }
+}
+
+/// The names of all fields, in the form's order.
+pub fn Session.fields(s: Session) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_dynamic() {
+        for n in s.js.host.x.dom.all(s.js.host.x.dom.form) {
+            let w = s.js.host.x.dom.widget(n)
+            let up = s.js.host.x.dom.up(n)
+            if s.js.host.x.dom.is(n, "exclGroup") || (s.js.host.x.dom.is(n, "field") && w != "button" && !s.js.host.x.dom.is(up, "exclGroup")) { out.push(s.js.xfa_full_name(n)) }
+        }
+    } else { for f in s.js.host.form { out.push(f.name.clone()) } }
+    out
+}
+
+/// The size of a page in points.
+pub fn Session.page_size(s: Session, page: u64) -> (f64, f64) {
+    if s.is_dynamic() { return if page < s.js.host.x.laid.pages.len() { (s.js.host.x.laid.pages[page].w, s.js.host.x.laid.pages[page].h) } else { (612.0, 792.0) } }
+    let ps = s.js.host.doc.pages()
+    if page < ps.len() { s.js.host.doc.page_size(ps[page]) } else { (612.0, 792.0) }
+}
+
+/// How many pages the document has now. The script of a dynamic XFA form can change that.
+pub fn Session.page_count(s: Session) -> u64 { if s.is_dynamic() { std.num.max(s.js.host.x.laid.pages.len(), 1) } else { s.js.host.doc.page_count() } }
 
 /// Brings a page into view: its fields are formatted and its opening action runs.
 pub fn Session.show_page(mut s: Session, page: u64) {
@@ -152,6 +190,7 @@ fn Session.find(s: Session, full: str) -> Option<u64> {
 /// a choice is picked by export value or label; a check box or radio button takes its state,
 /// `Yes` or `Off`. Fails when the form has no such field or choice.
 pub fn Session.fill(mut s: Session, full: str, value: [str]) fails { Error } {
+    if s.xfa_field(full) is .Some(n) { return s.fill_xfa(n, full, value)? }
     let .Some(f) = s.find(full) else { fail .Invalid("no field named $full") }
     let r: std.Result<(), js.Stop> = .Ok(())
     match s.js.host.form[f].kind {
@@ -187,10 +226,23 @@ pub fn Session.fill(mut s: Session, full: str, value: [str]) fails { Error } {
 }
 
 /// A field's value: text, export value, or `Off`.
-pub fn Session.value(s: Session, full: str) -> Option<str> { .Some(s.js.host.value(s.find(full)?)) }
+pub fn Session.value(s: Session, full: str) -> Option<str> {
+    if s.xfa_field(full) is .Some(n) { return .Some(s.js.host.x.dom.raw(n)) }
+    .Some(s.js.host.value(s.find(full)?))
+}
 
 /// Presses a button, check box or radio button.
 pub fn Session.press(mut s: Session, full: str, box: u64) fails { Error } {
+    if s.xfa_field(full) is .Some(n) {
+        let at = n
+        if s.js.host.x.dom.is(n, "exclGroup") {
+            let l = s.js.host.x.dom.children(n, "field")
+            if box >= l.len() { fail .Invalid("$full has no box $box") }
+            at = l[box]
+        }
+        let r = try s.js.xfa_press(at)
+        return s.done(r)
+    }
     let .Some(f) = s.find(full) else { fail .Invalid("no field named $full") }
     if box >= s.js.host.form[f].widgets.len() { fail .Invalid("$full has no box $box") }
     let r = try s.js.press(f, box)
@@ -198,6 +250,10 @@ pub fn Session.press(mut s: Session, full: str, box: u64) fails { Error } {
 }
 
 pub fn Session.focus(mut s: Session, full: str) fails { Error } {
+    if s.xfa_field(full) is .Some(n) {
+        let r = try s.js.xfa_begin(n)
+        return s.done(r)
+    }
     let .Some(f) = s.find(full) else { fail .Invalid("no field named $full") }
     let r = try s.js.focus_box(f, 0)
     s.done(r)
@@ -207,46 +263,114 @@ pub fn Session.focus(mut s: Session, full: str) fails { Error } {
 pub fn Session.blur(mut s: Session) {
     let r = try s.js.leave_field()
     s.done(r)
+    if s.js.host.x.on {
+        let q = try s.js.xfa_leave()
+        s.done(q)
+    }
+}
+
+fn Session.fill_xfa(mut s: Session, n: u32, full: str, value: [str]) fails { Error } {
+    let first: str = if value.len() > 0 { value[0].clone() } else { "" }
+    let on: Option<bool> = if first is "Yes" | "On" | "true" | "1" { .Some(true) } else if first is "" | "Off" | "No" | "false" | "0" { .Some(false) } else { .None }
+    let w = s.js.host.x.dom.widget(n)
+    if s.js.host.x.dom.is(n, "exclGroup") {
+        for c in s.js.host.x.dom.children(n, "field") { if first != "" && s.js.host.x.dom.on_off(c).0 == first {
+            if s.js.host.x.dom.check_state(c) != 0 {
+                let r = try s.js.xfa_press(c)
+                s.done(r)
+            }
+            return
+        } }
+        if first != "" && first != "Off" { fail .Invalid("$first is not a state of $full") }
+        s.js.host.x.dom.put(n, "")
+        return s.js.xfa_sync()
+    }
+    match w {
+        "checkButton" => {
+            let both = s.js.host.x.dom.on_off(n)
+            let want = if both.0 == first && first != "" { true } else if both.1 == first && first != "" { false } else { on ?? fail .Invalid("$first is not a state of $full") }
+            // It may have a third state to go through.
+            for _ in 0..2 { if (s.js.host.x.dom.check_state(n) == 0) != want {
+                let r = try s.js.xfa_press(n)
+                s.done(r)
+            } }
+        }
+        "choiceList" => {
+            let values = s.js.host.x.dom.choices(n, true)
+            let labels = s.js.host.x.dom.choices(n, false)
+            let picks: Vec<u64> = []
+            for v in value {
+                if v == "" { continue }
+                let at: Option<u64> = .None
+                for i in 0..values.len() { if at is .None && values[i] == v { at = .Some(i) } }
+                for i in 0..labels.len() { if at is .None && labels[i] == v { at = .Some(i) } }
+                if at is .Some(i) { picks.push(i) } else {
+                    let u = s.js.host.x.dom.ui_of(n)
+                    if value.len() > 1 || u == 0xFFFF_FFFF || s.js.host.x.dom.attr(u, "textEntry") != "1" { fail .Invalid("$v is not a choice of $full") }
+                    let r = try s.js.xfa_fill(n, v)
+                    if r is .Err(_) { s.note_stop() }
+                    return s.js.xfa_sync()
+                }
+            }
+            let r = try s.js.xfa_begin(n)
+            s.done(r)
+            let q = try s.js.xfa_choose(n, picks)
+            s.done(q)
+            s.blur()
+        }
+        "button" | "signature" => fail .Invalid("$full cannot be filled in")
+        _ => {
+            let r = try s.js.xfa_fill(n, first)
+            if r is .Err(_) { s.note_stop() }
+            s.js.xfa_sync()
+        }
+    }
 }
 
 /// Types text, a character at a time, into the field with the focus.
 pub fn Session.typing(mut s: Session, text: str) {
     for c in text.chars() {
-        let r = try s.js.type_char(if c == 10 { 13 } else { c })
+        let r = try s.js.type_here(if c == 10 { 13 } else { c })
         s.done(r)
     }
 }
 
 pub fn Session.char_code(mut s: Session, code: u32) {
-    let r = try s.js.type_char(code)
+    let r = try s.js.type_here(code)
     s.done(r)
 }
 
 /// A key by its Windows code, such as 9 for tab.
 pub fn Session.key(mut s: Session, code: u32, shift: bool) {
-    let r = try s.js.press_key(code, shift)
+    let r = try s.js.key_here(code, shift)
     s.done(r)
 }
 
 /// The mouse, in the page's own coordinates.
 pub fn Session.mouse_move(mut s: Session, page: u64, x: f64, y: f64) {
-    let r = try s.js.move_mouse(page, x, y)
+    let r = try s.js.mouse_here(page, x, y, 0, false)
     s.done(r)
 }
 
 pub fn Session.mouse_down(mut s: Session, page: u64, x: f64, y: f64) {
-    let r = try s.js.push_mouse(page, x, y)
+    let r = try s.js.mouse_here(page, x, y, 1, false)
     s.done(r)
 }
 
 pub fn Session.mouse_up(mut s: Session, page: u64, x: f64, y: f64) {
-    let r = try s.js.lift_mouse(page, x, y)
+    let r = try s.js.mouse_here(page, x, y, 2, false)
+    s.done(r)
+}
+
+/// Lets go of the mouse with the shift key held, which picks several choices of a list.
+pub fn Session.mouse_up_shift(mut s: Session, page: u64, x: f64, y: f64) {
+    let r = try s.js.mouse_here(page, x, y, 2, true)
     s.done(r)
 }
 
 /// Puts the focus on what is at a place, or takes it away when nothing is there.
 pub fn Session.focus_at(mut s: Session, page: u64, x: f64, y: f64) {
-    let r = try s.js.focus_at(page, x, y)
+    let r = try s.js.mouse_here(page, x, y, 3, false)
     s.done(r)
 }
 
@@ -254,4 +378,25 @@ pub fn Session.focus_at(mut s: Session, page: u64, x: f64, y: f64) {
 pub fn Session.wait(mut s: Session, ms: f64) {
     let r = try s.js.wait(ms)
     s.done(r)
+}
+
+/// Whether the pages of the document come from its XFA form. Other XFA forms go along with a plain
+/// form with the same fields.
+pub fn Session.is_dynamic(s: Session) -> bool { s.js.dynamic() }
+
+/// Turns the form into plain page content. The pages of a dynamic XFA form are laid out and drawn
+/// in place of the page or pages the file came with.
+pub fn Session.flatten(mut s: Session) {
+    s.blur()
+    if s.is_dynamic() { s.draw_pages() } else { s.js.host.doc.flatten_form() }
+    s.js.host.form = []
+}
+
+fn Session.draw_pages(mut s: Session) {
+    let doc = std.mem.replace(mut s.js.host.doc, Doc.new())
+    let (made, pages) = s.js.host.x.dom.draw(s.js.host.x.laid, s.js.host.x.faces, move doc)
+    s.js.host.doc = made
+    if pages.len() == 0 { pages.push(s.js.host.doc.add_page(612.0, 792.0)) }
+    s.js.host.doc.set_pages(pages)
+    if s.js.host.doc.root() is .Some(r) { for k in ["AcroForm", "NeedsRendering", "Extensions"] { s.js.host.doc.remove_at(r, k) } }
 }

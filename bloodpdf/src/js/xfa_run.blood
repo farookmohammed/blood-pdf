@@ -442,6 +442,7 @@ fn Js.xfa_remerge(mut j: Js) fails { Stop } {
 pub fn Js.xfa_focus(mut j: Js, n: u32) fails { Stop } {
     let old = j.host.x.focus
     if old == n { return }
+    j.xfa_commit()
     j.host.x.focus = NIL
     if old != NIL { let _ = j.xfa_deep(old, "exit", false, false)? }
     if n != NIL && j.host.x.dom.is_container(n) && j.host.x.dom.up(n) != NIL {
@@ -450,67 +451,23 @@ pub fn Js.xfa_focus(mut j: Js, n: u32) fails { Stop } {
     }
 }
 
-/// Fills in a field as a person would: focus, the change, and leaving it.
+/// Fills in a field as a person would: focus, the change, and leaving it. False when its script or
+/// its pattern refuses the text.
 pub fn Js.xfa_fill(mut j: Js, n: u32, typed: str) -> bool fails { Stop } {
-    j.xfa_focus(n)?
+    j.xfa_begin(n)?
+    j.host.x.typing = .None
     let old = j.host.x.dom.raw(n)
-    let e = FormEvent.new("change")
-    e.old = old.clone()
-    e.change = typed.clone()
-    e.end = utf16(old).len().to_i32()
-    e.full = typed.clone()
-    j.host.x.last = .None
-    let _ = j.xfa_event(n, move e)?
-    let text = typed.clone()
-    let refused = false
-    if j.host.x.last is .Some(l) {
-        text = l.text()
-        refused = l.cancel
-    }
-    let ok = !refused
-    if ok {
-        let w = j.host.x.dom.widget(n)
-        ok = match w {
-            "checkButton" | "choiceList" => {
-                j.host.x.dom.put(n, text)
-                true
-            }
-            _ => j.host.x.dom.enter(n, text)
-        }
-        j.host.x.set_null(n, false)
-        j.xfa_changed(n)
-    }
-    j.xfa_focus(NIL)?
-    j.xfa_update()?
+    let ok = false
+    if j.xfa_change(n, old, typed, 0, utf16(old).len(), typed)? is .Some(e) { ok = j.xfa_store(n, e.text()) }
+    j.xfa_leave()?
     ok
 }
 
 /// Presses a button, check box or radio button.
 pub fn Js.xfa_press(mut j: Js, n: u32) fails { Stop } {
-    let _ = j.xfa_deep(n, "mouseDown", false, false)?
-    j.xfa_focus(n)?
-    if j.host.x.dom.widget(n) == "checkButton" {
-        let g = j.host.x.dom.up(n)
-        let group = g != NIL && j.host.x.dom.is(g, "exclGroup")
-        let s = j.host.x.dom.check_state(n)
-        if !(group && s == 0) {
-            let neutral = !group && j.host.x.dom.child(n, "items") is .Some(_)
-            let states: u64 = 2
-            if neutral { if j.host.x.dom.path(n, "ui/checkButton") is .Some(c) { if j.host.x.dom.attr(c, "allowNeutral") == "1" { states = 3 } } }
-            j.host.x.dom.set_check(n, if group { 0 } else { (s + 1) % states })
-            j.xfa_changed(n)
-            if group {
-                j.xfa_changed(g)
-                let _ = j.xfa_deep(g, "change", false, false)?
-            }
-            let _ = j.xfa_deep(n, "change", false, false)?
-        }
-    }
-    let _ = j.xfa_deep(n, "mouseUp", false, false)?
-    let _ = j.xfa_deep(n, "click", false, false)?
-    let p = j.host.x.dom.up(n)
-    if p != NIL && j.host.x.dom.is(p, "exclGroup") { let _ = j.xfa_deep(p, "click", false, false)? }
-    j.xfa_update()?
+    j.xfa_hold(n)?
+    j.host.x.held = NIL
+    j.xfa_let_go(n)?
 }
 
 fn trimmed_script(s: str) -> str { s.trim().clone() }

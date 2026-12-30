@@ -43,6 +43,8 @@ pub struct Dom {
     pub config: u32
     pub locales: u32
     /// `xfa.host`, `xfa.event` and so on, which are in no packet.
+    /// Pictures from elsewhere, by address.
+    pub pictures: Vec<(str, Vec<u8>)>
     pub parts: Map<str, u32>
     /// Where the packets came from: names and markup of what isn't understood.
     pub head: Markup
@@ -58,7 +60,7 @@ pub struct Dom {
 pub fn Dom.none() -> Dom {
     Dom {
         schema: Schema { kinds: [], by_name: Map.new(), words: Set.new() }, nodes: [], root: NIL, template: NIL, form: NIL, datasets: NIL, data: NIL, config: NIL, locales: NIL
-        parts: Map.new(), head: Markup { name: "", attrs: [], kids: [], text: "" }
+        pictures: [], parts: Map.new(), head: Markup { name: "", attrs: [], kids: [], text: "" }
     }
 }
 

@@ -1,0 +1,790 @@
+/// Drawing a form that was laid out as the pages of a PDF.
+namespace bloodpdf.xfa
+
+/// What is drawn on: a page's canvas, and the fonts with the document they go into. Everything is
+/// drawn with `y` going down.
+struct Pen {
+    c: bloodpdf.Canvas
+    f: Faces
+    /// From where drawing happens now to the page as PDF has it.
+    at: bloodpdf.Matrix
+}
+
+/// How an edge or corner is drawn.
+struct Ink { width: f64, shown: bool, kind: str, cap: str, color: [f64; 3], radius: f64, inside_out: bool, round: bool, corner: bool }
+
+/// Draws all pages at the end of `into`, and gives it back with the places of the new pages.
+pub fn Dom.draw(d: Dom, l: Layout, f: Faces, move into: bloodpdf.Doc) -> (bloodpdf.Doc, Vec<bloodpdf.Id>) {
+    let p = Pen { c: bloodpdf.Canvas.new(), f: Faces { doc: move into, at: Map.new(), fonts: [], files: f.files.clone() }, at: bloodpdf.Matrix {} }
+    let out: Vec<bloodpdf.Id> = []
+    let i: u64 = 0
+    for s in l.pages {
+        let w = if s.w > 0.0 { s.w } else { 612.0 }
+        let h = if s.h > 0.0 { s.h } else { 792.0 }
+        let page = p.f.doc.add_page(w, h)
+        p.c = bloodpdf.Canvas.new()
+        p.at = bloodpdf.Matrix.new(1.0, 0.0, 0.0, -1.0, 0.0, h)
+        p.c.transform(p.at)
+        for b in l.boxes { if b.page == i.to_i64() && !b.gone && d.shows(b.node) { d.draw_box(mut p, b) } }
+        p.f.doc.draw(page, p.c, false)
+        out.push(page)
+        i += 1
+    }
+    p.f.finish()
+    (p.f.doc, out)
+}
+
+/// Whether a part and all it is in are visible on a screen.
+pub fn Dom.shows(d: Dom, n: u32) -> bool {
+    let at = n
+    while at != NIL && !d.is(at, "form") {
+        if d.is_container(at) {
+            if !(d.attr(at, "presence") is "visible" | "") { return false }
+            for w in d.attr(at, "relevant").split(" ") { if w is "print" | "+print" { return false } }
+        }
+        at = d.up(at)
+    }
+    true
+}
+
+fn Pen.begin(mut p: Pen, m: bloodpdf.Matrix) -> bloodpdf.Matrix {
+    let was = p.at
+    p.c.save()
+    p.c.transform(m)
+    p.at = m.then(was)
+    was
+}
+
+fn Pen.end(mut p: Pen, was: bloodpdf.Matrix) {
+    p.c.restore()
+    p.at = was
+}
+
+fn Dom.draw_box(d: Dom, mut p: Pen, b: Box) {
+    let turn = d.turn_of(b.node)
+    let w = b.w
+    let h = b.h
+    let m = match turn {
+        90 => bloodpdf.Matrix.new(0.0, -1.0, 1.0, 0.0, b.ax, b.ay + b.h)
+        180 => bloodpdf.Matrix.new(-1.0, 0.0, 0.0, -1.0, b.ax + b.w, b.ay + b.h)
+        270 => bloodpdf.Matrix.new(0.0, 1.0, -1.0, 0.0, b.ax + b.w, b.ay)
+        _ => bloodpdf.Matrix.translate(b.ax, b.ay)
+    }
+    if turn is 90 | 270 {
+        w = b.h
+        h = b.w
+    }
+    let was = p.begin(m)
+    d.draw_part(mut p, b, w, h)
+    p.end(was)
+}
+
+fn cut_in(r: [f64; 4], e: Insets) -> [f64; 4] { [r[0] + e.left, r[1] + e.top, std.num.max(r[2] - e.left - e.right, 0.0), std.num.max(r[3] - e.top - e.bottom, 0.0)] }
+
+fn Dom.draw_part(d: Dom, mut p: Pen, b: Box, w: f64, h: f64) {
+    let n = b.node
+    let what = d.widget(n)
+    let all: [f64; 4] = [0.0, 0.0, w, h]
+    let inner = cut_in(all, d.insets(n))
+    if what is "arc" | "rectangle" | "line" {
+        if d.chosen(d.child(n, "value") ?? NIL) is .Some(v) { if what == "line" { d.draw_line(mut p, v, inner) } else { d.draw_border(mut p, v, inner, false) } }
+        return
+    }
+    if d.child(n, "border") is .Some(x) { d.draw_border(mut p, x, cut_in(all, d.insets(x)), false) }
+    if what == "text" {
+        let paras = d.value_paras(d.child(n, "value") ?? NIL, d.child(n, "font") ?? NIL, d.child(n, "para") ?? NIL)
+        let k = p.f.block(paras, std.num.max(inner[2], 1.0), true)
+        if b.from > 0.0 || b.full > b.h + 0.01 {
+            // A piece of a text that goes on over several pages.
+            p.c.save()
+            p.c.clip(bloodpdf.Path.of_rect(bloodpdf.Rect { x0: 0.0, y0: 0.0, x1: w, y1: h }), false)
+            p.block(k, inner[0], inner[1] - b.from)
+            p.c.restore()
+        } else { p.block(k, inner[0], inner[1] + d.drop(d.child(n, "para") ?? NIL, inner[3], k.h)) }
+        return
+    }
+    if what == "image" {
+        d.draw_image(mut p, n, inner)
+        return
+    }
+    if d.is(n, "field") { d.draw_field(mut p, b, what, w, h) }
+}
+
+/// How far down a text starts in a taller space.
+fn Dom.drop(d: Dom, para: u32, room: f64, high: f64) -> f64 {
+    if para == NIL { return 0.0 }
+    match d.attr(para, "vAlign") {
+        "middle" => std.num.max((room - high) / 2.0, 0.0)
+        "bottom" => std.num.max(room - high, 0.0)
+        _ => 0.0
+    }
+}
+
+// Text.
+
+fn Pen.block(mut p: Pen, k: Block, x: f64, y: f64) {
+    for l in k.lines { for b in l.bits {
+        if b.text == "" { continue }
+        let c = b.look.color
+        p.c.fill_color(.Rgb(c[0], c[1], c[2]))
+        let i = p.f.pick(b.look, b.text)
+        let base = y + l.base + b.look.shift
+        p.c.text_at(mut p.f.fonts[i], b.look.size, bloodpdf.Matrix.new(1.0, 0.0, 0.0, -1.0, x + b.x, base), b.text, 0)
+        let thick = b.look.size / 18.0
+        if b.look.under { p.c.fill_rect(x + b.x, base + b.look.size * 0.1, b.w, thick) }
+        if b.look.strike { p.c.fill_rect(x + b.x, base - b.look.size * 0.28, b.w, thick) }
+    } }
+}
+
+// Borders.
+
+fn Dom.ink(d: Dom, e: u32, corner: bool) -> Ink {
+    let k = Ink { width: 0.5, shown: true, kind: "solid", cap: "square", color: [0.0, 0.0, 0.0], radius: 0.0, inside_out: false, round: false, corner }
+    if e == NIL { return k }
+    k.width = std.num.max(d.size(e, "thickness"), 0.0)
+    k.shown = d.attr(e, "presence") is "visible" | ""
+    k.kind = d.attr(e, "stroke")
+    k.cap = d.attr(e, "cap")
+    if d.child(e, "color") is .Some(c) { k.color = rgb_of(d.attr(c, "value")) }
+    if corner {
+        k.radius = d.size(e, "radius")
+        k.inside_out = d.attr(e, "inverted") == "1"
+        k.round = d.attr(e, "join") == "round"
+    }
+    k
+}
+
+fn Ink.like(a: Ink, b: Ink) -> bool {
+    (a.width - b.width).abs() < 0.01 && a.shown == b.shown && a.kind == b.kind && a.color == b.color
+}
+
+fn dashes(kind: str, butt: bool) -> Vec<f64> {
+    let gap = if butt { 1.0 } else { 2.0 }
+    match kind {
+        "dashDot" => [4.0, gap, 2.0, gap]
+        "dashDotDot" => [4.0, gap, 2.0, gap, 2.0, gap]
+        "dashed" => [5.0, gap]
+        "dotted" => [2.0, gap]
+        _ => []
+    }
+}
+
+fn Pen.stroke(mut p: Pen, path: bloodpdf.Path, k: Ink) {
+    if !k.shown || path.is_empty() { return }
+    let w = if k.corner { std.num.min(k.width, 2.0 * k.radius) } else { k.width }
+    if w < 0.001 { return }
+    p.c.save()
+    // Dashes are as long as the line is wide.
+    let gaps: Vec<f64> = []
+    for x in dashes(k.kind, true) { gaps.push(x * w) }
+    p.c.line_style(bloodpdf.LineStyle { width: w, dash: gaps })
+    p.c.stroke_color(.Rgb(k.color[0], k.color[1], k.color[2]))
+    p.c.stroke(path)
+    p.c.restore()
+}
+
+/// Goes along an ellipse; angles in quarters of a turn, with the clock.
+fn arc_to(mut path: bloodpdf.Path, cx: f64, cy: f64, rx: f64, ry: f64, from: f64, sweep: f64, first: bool) {
+    let n = std.num.max(std.f64.ceil(sweep.abs()), 1.0)
+    let step = sweep / n * std.f64.PI / 2.0
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let a = from * std.f64.PI / 2.0
+    let (s, c) = std.f64.sin_cos(a)
+    if first { path.move_to(cx + rx * c, cy + ry * s) } else { path.line_to(cx + rx * c, cy + ry * s) }
+    for _ in 0..n.to_u64() {
+        let (s0, c0) = std.f64.sin_cos(a)
+        let (s1, c1) = std.f64.sin_cos(a + step)
+        path.curve_to(cx + rx * (c0 - k * s0), cy + ry * (s0 + k * c0), cx + rx * (c1 + k * s1), cy + ry * (s1 - k * c1), cx + rx * c1, cy + ry * s1)
+        a += step
+    }
+}
+
+/// Goes around a corner, 0 top left and on with the clock, from the end of one edge to the start of the next.
+fn corner_to(mut path: bloodpdf.Path, i: u64, x: f64, y: f64, k: Ink) {
+    let r = k.radius
+    let vx: f64 = if i is 0 | 3 { 1.0 } else { -1.0 }
+    let vy: f64 = if i < 2 { 1.0 } else { -1.0 }
+    if k.round && r > 0.0 {
+        let first: [f64; 4] = [2.0, 3.0, 0.0, 1.0]
+        if k.inside_out { arc_to(mut path, x, y, r, r, (i.to_f64() + 1.0) % 4.0, -1.0, false) } else { arc_to(mut path, x + r * vx, y + r * vy, r, r, first[i], 1.0, false) }
+        return
+    }
+    if k.inside_out { path.line_to(x + r * vx, y + r * vy) } else { path.line_to(x, y) }
+    if i is 0 | 2 { path.line_to(x + r * vx, y) } else { path.line_to(x, y + r * vy) }
+}
+
+fn round_path(r: [f64; 4], from: f64, sweep: f64, circle: bool) -> bloodpdf.Path {
+    let a = r[2] / 2.0
+    let b = r[3] / 2.0
+    let cx = r[0] + a
+    let cy = r[1] + b
+    if circle {
+        a = std.num.min(a, b)
+        b = a
+    }
+    let path = bloodpdf.Path.new()
+    arc_to(mut path, cx, cy, a, b, -from / 90.0, -sweep / 90.0, true)
+    if sweep.abs() >= 360.0 { path.close() }
+    path
+}
+
+/// Draws a `border`, `rectangle` or `arc` in a rectangle; `circle` makes a border round.
+fn Dom.draw_border(d: Dom, mut p: Pen, n: u32, at: [f64; 4], circle: bool) {
+    if !(d.attr(n, "presence") is "visible" | "") { return }
+    let r = at
+    let hand = d.attr(n, "hand")
+    let edges = d.edges(n, "edge")
+    if d.is(n, "arc") || circle {
+        let k = d.ink(edges[0], false)
+        let half = match hand { "left" => k.width / 2.0, "right" => 0.0 - k.width / 2.0, _ => 0.0 }
+        r = [r[0] - half, r[1] - half, r[2] + 2.0 * half, r[3] + 2.0 * half]
+        let from: f64 = 0.0
+        let sweep: f64 = 360.0
+        if d.is(n, "arc") {
+            from = d.count(n, "startAngle").to_f64()
+            sweep = d.count(n, "sweepAngle").to_f64()
+        }
+        let path = round_path(r, from, sweep, circle || d.attr(n, "circular") == "1")
+        d.draw_fill(mut p, n, path, r)
+        if circle && k.kind is "lowered" | "raised" | "etched" | "embossed" {
+            if k.shown { p.round_relief(r, k.width / 2.0) }
+        } else { p.stroke(path, k) }
+        return
+    }
+    let corners = d.edges(n, "corner")
+    let inks: Vec<Ink> = []
+    for i in 0..4 {
+        inks.push(d.ink(corners[i], true))
+        inks.push(d.ink(edges[i], false))
+    }
+    let same = true
+    let any = false
+    for i in 0..8 {
+        if !inks[i].like(inks[(i + 1) % 8]) { same = false }
+        if i % 2 == 1 && inks[i].shown { any = true }
+    }
+    let plain = same
+    for i in [0u64, 2, 4, 6] { if inks[i].radius != inks[0].radius || inks[i].inside_out || inks[i].round || inks[i].radius > 0.0 { plain = false } }
+    let xs: [f64; 4] = [0.0, 1.0, 1.0, 0.0]
+    let ys: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+    let path = bloodpdf.Path.new()
+    if plain { path.rect(r[0], r[1], r[2], r[3]) } else {
+        path.move_to(r[0], r[1] + inks[0].radius)
+        for i in 0u64..4 { corner_to(mut path, i, r[0] + xs[i] * r[2], r[1] + ys[i] * r[3], inks[i * 2]) }
+        path.close()
+    }
+    d.draw_fill(mut p, n, path, r)
+    if !any { return }
+    if hand is "left" | "right" {
+        let s: f64 = if hand == "left" { 0.5 } else { -0.5 }
+        r = [r[0] - inks[7].width * s, r[1] - inks[1].width * s, r[2] + (inks[3].width + inks[7].width) * s, r[3] + (inks[1].width + inks[5].width) * s]
+    }
+    // A border in relief has one look all around.
+    for k in inks { if !k.corner && k.kind is "lowered" | "raised" | "etched" | "embossed" {
+        if k.shown && k.width >= 0.001 { p.relief(r, k.width, k.kind) }
+        return
+    } }
+    if plain {
+        let q = bloodpdf.Path.new()
+        q.rect(r[0], r[1], r[2], r[3])
+        p.stroke(q, inks[1])
+        return
+    }
+    let line = bloodpdf.Path.new()
+    let open = false
+    for i in 0u64..8 {
+        let k = i / 2
+        let x = r[0] + xs[k] * r[2]
+        let y = r[1] + ys[k] * r[3]
+        if i % 2 == 0 {
+            let c = inks[i]
+            if c.radius > 0.0 {
+                if !open { if k is 0 | 2 { line.move_to(x, y + (if k == 0 { c.radius } else { -c.radius })) } else { line.move_to(x + (if k == 1 { -c.radius } else { c.radius }), y) } }
+                corner_to(mut line, k, x, y, c)
+                open = true
+            }
+        } else {
+            let e = inks[i]
+            let j = (k + 1) % 4
+            let c = inks[i - 1].radius
+            let q = inks[(i + 1) % 8].radius
+            let dx = xs[j] - xs[k]
+            let dy = ys[j] - ys[k]
+            // Without a corner between them the wider edge covers the end of the other.
+            let a = if c > 0.0 { c } else { 0.0 - inks[(i + 6) % 8].width / 2.0 }
+            let z = if q > 0.0 { 0.0 - q } else { inks[(i + 2) % 8].width / 2.0 }
+            if c <= 0.0 && open && inks[(i + 6) % 8].like(e) { line.line_to(x, y) } else if !open || c <= 0.0 {
+                p.stroke(line, inks[(i + 6) % 8])
+                line = bloodpdf.Path.new()
+                line.move_to(x + dx * a, y + dy * a)
+            }
+            let next = inks[(i + 1) % 8]
+            let joins = (q <= 0.0 && i < 7 && e.like(inks[(i + 2) % 8]))
+            line.line_to(r[0] + xs[j] * r[2] + dx * (if joins { 0.0 } else { z }), r[1] + ys[j] * r[3] + dy * (if joins { 0.0 } else { z }))
+            open = true
+            if q > 0.0 && !e.like(next) {
+                p.stroke(line, e)
+                line = bloodpdf.Path.new()
+                open = false
+            }
+        }
+        let to = inks[(i + 1) % 8]
+        if i % 2 == 0 && open && !inks[i].like(to) {
+            p.stroke(line, inks[i])
+            line = bloodpdf.Path.new()
+            open = false
+        }
+    }
+    p.stroke(line, inks[7])
+}
+
+/// The two halves of a frame that looks raised or sunk.
+fn Pen.bevel(mut p: Pen, r: [f64; 4], w: f64, light: f64, dark: f64) {
+    let x1 = r[0] + r[2]
+    let y1 = r[1] + r[3]
+    let a = bloodpdf.Path.new()
+    a.move_to(r[0], y1)
+    a.line_to(r[0], r[1])
+    a.line_to(x1, r[1])
+    a.line_to(x1 - w, r[1] + w)
+    a.line_to(r[0] + w, r[1] + w)
+    a.line_to(r[0] + w, y1 - w)
+    a.close()
+    p.c.fill_color(.Gray(light))
+    p.c.fill(a)
+    let b = bloodpdf.Path.new()
+    b.move_to(x1, r[1])
+    b.line_to(x1, y1)
+    b.line_to(r[0], y1)
+    b.line_to(r[0] + w, y1 - w)
+    b.line_to(x1 - w, y1 - w)
+    b.line_to(x1 - w, r[1] + w)
+    b.close()
+    p.c.fill_color(.Gray(dark))
+    p.c.fill(b)
+}
+
+fn Pen.relief(mut p: Pen, r: [f64; 4], w: f64, kind: str) {
+    let half = w / 2.0
+    let inner: [f64; 4] = [r[0] + half, r[1] + half, r[2] - w, r[3] - w]
+    match kind {
+        "lowered" | "raised" => {
+            let ring = bloodpdf.Path.new()
+            ring.rect(r[0], r[1], r[2], r[3])
+            ring.rect(inner[0], inner[1], inner[2], inner[3])
+            p.c.fill_color(.Gray(0.0))
+            p.c.fill_even_odd(ring)
+            if kind == "lowered" { p.bevel(inner, half, 0.502, 0.753) } else { p.bevel(inner, half, 1.0, 0.502) }
+        }
+        "etched" => {
+            p.bevel(r, w, 0.502, 1.0)
+            p.bevel(inner, half, 1.0, 0.502)
+        }
+        _ => {
+            p.bevel(r, w, 0.502, 0.0)
+            p.bevel(inner, half, 0.0, 0.502)
+        }
+    }
+}
+
+fn Pen.round_relief(mut p: Pen, r: [f64; 4], half: f64) {
+    p.c.save()
+    p.c.line_width(half)
+    let inner: [f64; 4] = [r[0] + half, r[1] + half, r[2] - 2.0 * half, r[3] - 2.0 * half]
+    let tones: [f64; 4] = [0.502, 1.0, 0.251, 0.753]
+    for i in 0u64..4 {
+        p.c.stroke_color(.Gray(tones[i]))
+        p.c.stroke(round_path(if i < 2 { r } else { inner }, if i % 2 == 0 { 225.0 } else { 45.0 }, -180.0, true))
+    }
+    p.c.restore()
+}
+
+/// Fills a border or shape as its `fill` says.
+fn Dom.draw_fill(d: Dom, mut p: Pen, n: u32, path: bloodpdf.Path, r: [f64; 4]) {
+    let f = d.child(n, "fill") ?? return
+    if !(d.attr(f, "presence") is "visible" | "") { return }
+    let one: [f64; 3] = [1.0, 1.0, 1.0]
+    if d.child(f, "color") is .Some(c) { if d.attr(c, "value") != "" { one = rgb_of(d.attr(c, "value")) } }
+    let how = d.chosen(f) ?? NIL
+    let tag: str = if how == NIL { "solid" } else { d.tag(how) }
+    let two: [f64; 3] = [0.0, 0.0, 0.0]
+    if how != NIL { if d.child(how, "color") is .Some(c) { two = rgb_of(d.attr(c, "value")) } }
+    if !(tag is "linear" | "radial" | "pattern" | "stipple") {
+        p.c.fill_color(.Rgb(one[0], one[1], one[2]))
+        p.c.fill(path)
+        return
+    }
+    p.c.save()
+    let x1 = r[0] + r[2]
+    let y1 = r[1] + r[3]
+    match tag {
+        "stipple" => {
+            let rate = d.count(how, "rate")
+            let g = p.f.doc.add_opacity((if rate <= 0 { 100 } else { rate }).to_f64() / 100.0, 1.0, "")
+            p.c.state(g)
+            p.c.fill_color(.Rgb(two[0], two[1], two[2]))
+            p.c.fill(path)
+        }
+        "linear" | "radial" => {
+            let line: Vec<f64> = match d.attr(how, "type") {
+                "toLeft" => [x1, r[1], r[0], r[1]]
+                "toBottom" => [r[0], r[1], r[0], y1]
+                "toTop" => [r[0], y1, r[0], r[1]]
+                _ => [r[0], r[1], x1, r[1]]
+            }
+            let a = one
+            let b = two
+            if tag == "radial" {
+                let cx = (r[0] + x1) / 2.0
+                let cy = (r[1] + y1) / 2.0
+                line = [cx, cy, 0.0, cx, cy, (r[2] * r[2] + r[3] * r[3]).sqrt() / 2.0]
+                if d.attr(how, "type") != "toEdge" {
+                    a = two
+                    b = one
+                }
+            }
+            let s = try p.f.doc.add_gradient(line, [(0.0, a[0], a[1], a[2]), (1.0, b[0], b[1], b[2])])
+            if s is .Ok(id) {
+                p.c.clip(path, false)
+                p.c.shading(id)
+            }
+        }
+        _ => {
+            p.c.fill_color(.Rgb(one[0], one[1], one[2]))
+            p.c.fill(path)
+            p.c.clip(path, false)
+            p.c.stroke_color(.Rgb(two[0], two[1], two[2]))
+            p.c.line_width(1.0)
+            let kind = d.attr(how, "type")
+            let lines = bloodpdf.Path.new()
+            if kind is "horizontal" | "crossHatch" | "" {
+                let y = std.f64.floor(r[1] / 8.0) * 8.0 + 4.0
+                for _ in 0..std.num.min((r[3] / 8.0).to_u64() + 2, 5000) {
+                    lines.move_to(r[0], y)
+                    lines.line_to(x1, y)
+                    y += 8.0
+                }
+            }
+            if kind is "vertical" | "crossHatch" | "" {
+                let x = std.f64.floor(r[0] / 8.0) * 8.0 + 4.0
+                for _ in 0..std.num.min((r[2] / 8.0).to_u64() + 2, 5000) {
+                    lines.move_to(x, r[1])
+                    lines.line_to(x, y1)
+                    x += 8.0
+                }
+            }
+            for down in [true, false] {
+                if kind != (if down { "diagonalLeft" } else { "diagonalRight" }) && kind != "crossDiagonal" { continue }
+                let x = std.f64.floor((r[0] - r[3]) / 8.0) * 8.0
+                for _ in 0..std.num.min(((r[2] + r[3]) / 8.0).to_u64() + 2, 5000) {
+                    if down {
+                        lines.move_to(x, r[1])
+                        lines.line_to(x + r[3], y1)
+                    } else {
+                        lines.move_to(x + r[3], r[1])
+                        lines.line_to(x, y1)
+                    }
+                    x += 8.0
+                }
+            }
+            p.c.stroke(lines)
+        }
+    }
+    p.c.restore()
+}
+
+fn Dom.draw_line(d: Dom, mut p: Pen, n: u32, at: [f64; 4]) {
+    let k = d.ink(d.child(n, "edge") ?? NIL, false)
+    if !k.shown || k.width <= 0.0 { return }
+    let r = at
+    let half = match d.attr(n, "hand") { "left" => k.width / 2.0, "right" => 0.0 - k.width / 2.0, _ => 0.0 }
+    if r[3] < 1.0 { r[1] -= half } else if r[2] < 1.0 { r[0] += half.abs() } else { r = [r[0] - half, r[1] - half, r[2] + 2.0 * half, r[3] + 2.0 * half] }
+    let path = bloodpdf.Path.new()
+    if d.attr(n, "slope") == "/" {
+        path.move_to(r[0] + r[2], r[1])
+        path.line_to(r[0], r[1] + r[3])
+    } else {
+        path.move_to(r[0], r[1])
+        path.line_to(r[0] + r[2], r[1] + r[3])
+    }
+    p.c.save()
+    let gaps: Vec<f64> = []
+    for x in dashes(k.kind, k.cap == "butt") { gaps.push(x * k.width) }
+    p.c.line_style(bloodpdf.LineStyle { width: k.width, cap: match k.cap { "butt" => 0u64, "round" => 1u64, _ => 2u64 }, dash: gaps })
+    p.c.stroke_color(.Rgb(k.color[0], k.color[1], k.color[2]))
+    p.c.stroke(path)
+    p.c.restore()
+}
+
+// Pictures.
+
+fn Dom.draw_image(d: Dom, mut p: Pen, n: u32, r: [f64; 4]) {
+    if r[2] <= 0.0 || r[3] <= 0.0 { return }
+    let data = d.image_data(n)
+    let got = try bloodpdf.read_picture(data)
+    if move got is .Ok(pic) {
+        let w = pic.raster.w.to_f64() * 72.0 / pic.dpi.0
+        let h = pic.raster.h.to_f64() * 72.0 / pic.dpi.1
+        if w <= 0.0 || h <= 0.0 { return }
+        let v = d.path(n, "value/image") ?? NIL
+        let how: str = if v == NIL { "fit" } else { d.attr(v, "aspect") }
+        match how {
+            "none" => {
+                w = r[2]
+                h = r[3]
+            }
+            "width" => {
+                h = h * r[2] / w
+                w = r[2]
+            }
+            "height" => {
+                w = w * r[3] / h
+                h = r[3]
+            }
+            "actual" => {}
+            _ => {
+                let s = std.num.min(r[2] / w, r[3] / h)
+                w *= s
+                h *= s
+            }
+        }
+        let x = r[0]
+        let y = r[1]
+        if d.child(n, "para") is .Some(q) {
+            match d.attr(q, "hAlign") {
+                "center" => x += (r[2] - w) / 2.0
+                "right" => x += r[2] - w
+                _ => {}
+            }
+            match d.attr(q, "vAlign") {
+                "middle" => y += (r[3] - h) / 2.0
+                "bottom" => y += r[3] - h
+                _ => {}
+            }
+        }
+        let made = if data.len() > 2 && data[0] == 0xFF && data[1] == 0xD8 { try p.f.doc.add_image(data) } else { try p.f.doc.add_raster(pic.raster) }
+        if made is .Ok(id) {
+            p.c.save()
+            p.c.clip(bloodpdf.Path.of_rect(bloodpdf.Rect { x0: r[0], y0: r[1], x1: r[0] + r[2], y1: r[1] + r[3] }), false)
+            p.c.image(id, x, y + h, w, 0.0 - h)
+            p.c.restore()
+        }
+    }
+}
+
+// Fields.
+
+fn Dom.draw_caption(d: Dom, mut p: Pen, n: u32, at: [f64; 4]) {
+    let c = d.child(n, "caption") ?? return
+    if !(d.attr(c, "presence") is "visible" | "") { return }
+    let r = cut_in(at, d.insets(c))
+    let paras = d.caption_paras(n)
+    let k = p.f.block(paras, std.num.max(r[2], 1.0), true)
+    p.block(k, r[0], r[1] + d.drop(d.child(c, "para") ?? NIL, r[3], k.h))
+}
+
+fn Dom.draw_field(d: Dom, mut p: Pen, b: Box, what: str, w: f64, h: f64) {
+    let n = b.node
+    let u = d.ui_of(n)
+    let edge: u32 = if u == NIL { NIL } else { d.child(u, "border") ?? NIL }
+    if what == "button" {
+        d.draw_caption(mut p, n, cut_in([0.0, 0.0, w, h], d.insets(n)))
+        return
+    }
+    if what == "checkButton" {
+        d.draw_check(mut p, n, u, edge, w, h)
+        return
+    }
+    let g = d.frame(mut p.f, n, w, h)
+    let (r, inner) = d.inside(n, g.ui)
+    if edge != NIL { d.draw_border(mut p, edge, r, false) }
+    d.draw_caption(mut p, n, g.cap)
+    if what == "barcode" {
+        d.draw_barcode(mut p, n, u, r)
+        return
+    }
+    if what == "imageEdit" {
+        d.draw_image(mut p, n, inner)
+        return
+    }
+    if what == "signature" { return }
+    p.c.save()
+    p.c.clip(bloodpdf.Path.of_rect(bloodpdf.Rect { x0: r[0], y0: r[1], x1: r[0] + r[2], y1: r[1] + r[3] }), false)
+    let font = d.child(n, "font") ?? NIL
+    let para = d.child(n, "para") ?? NIL
+    if what == "choiceList" && u != NIL && d.attr(u, "open") is "always" | "multiSelect" {
+        let step = d.look_of(font).size + 4.0
+        let on = d.picked(n)
+        let y = inner[1]
+        let i: u64 = 0
+        for s in d.choices(n, false) {
+            if y >= inner[1] + inner[3] { break }
+            if on.contains(i) {
+                p.c.fill_color(.Rgb(0.6, 0.757, 0.855))
+                p.c.fill_rect(r[0], y, r[2], step)
+            }
+            let k = p.f.block(d.plain_paras(s, font, para), std.num.max(inner[2] - 4.0, 1.0), false)
+            p.block(k, inner[0] + 2.0, y + 2.0)
+            y += step
+            i += 1
+        }
+        p.c.restore()
+        return
+    }
+    let paras = d.field_paras(n)
+    if what == "passwordEdit" {
+        let s: str = ""
+        let mark = d.attr(u, "passwordChar")
+        for _ in d.shown_value(n).chars() { s.push(mark) }
+        paras = d.plain_paras(s, font, para)
+    }
+    let cells: i64 = 0
+    if u != NIL { if d.child(u, "comb") is .Some(c) { cells = std.num.min(std.num.max(d.count(c, "numberOfCells"), 0), 1000) } }
+    if cells > 0 {
+        // One letter in each cell, with lines between them.
+        let wide = r[2] / cells.to_f64()
+        let k = d.ink(if edge == NIL { NIL } else { d.edges(edge, "edge")[0] }, false)
+        let lines = bloodpdf.Path.new()
+        for i in 1..cells {
+            lines.move_to(r[0] + wide * i.to_f64(), r[1])
+            lines.line_to(r[0] + wide * i.to_f64(), r[1] + r[3])
+        }
+        if edge != NIL { p.stroke(lines, k) }
+        let i: i64 = 0
+        let look = d.look_of(font)
+        for c in d.shown_value(n).chars() {
+            if i >= cells { break }
+            let s: str = ""
+            s.push_char(c)
+            let q = d.plain_paras(s, font, NIL)
+            let t = p.f.block(q, 0.0, false)
+            p.block(t, r[0] + wide * i.to_f64() + (wide - p.f.width(look, s)) / 2.0, inner[1] + d.drop(para, inner[3], t.h))
+            i += 1
+        }
+        p.c.restore()
+        return
+    }
+    let k = p.f.block(paras, std.num.max(inner[2], 1.0), d.wraps(n))
+    let y = if b.from > 0.0 { inner[1] - b.from } else { inner[1] + d.drop(para, inner[3], k.h) }
+    p.block(k, inner[0], y)
+    p.c.restore()
+}
+
+/// The box of a field without the margin of its border, and the room for its value in it.
+fn Dom.inside(d: Dom, n: u32, ui: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let u = d.ui_of(n)
+    if u == NIL { return (ui, ui) }
+    let r = ui
+    if d.child(u, "border") is .Some(b) { r = cut_in(r, d.insets(b)) }
+    let e = d.ui_insets(n)
+    // The margin may be more than all of it.
+    if e.left + e.right < r[2] && e.top + e.bottom < r[3] { (r, cut_in(r, e)) } else { (r, r) }
+}
+
+/// Where a list shows its choices in a field of this size, and how high each is.
+pub fn Dom.list_lines(d: Dom, mut f: Faces, n: u32, w: f64, h: f64) -> ([f64; 4], f64) {
+    let g = d.frame(mut f, n, w, h)
+    (d.inside(n, g.ui).1, d.look_of(d.child(n, "font") ?? NIL).size + 4.0)
+}
+
+/// A check box or radio button with its caption.
+fn Dom.draw_check(d: Dom, mut p: Pen, n: u32, u: u32, edge: u32, w: f64, h: f64) {
+    let size = if u == NIL || !d.is(u, "checkButton") { 10.0 } else { d.size(u, "size") }
+    let all = cut_in([0.0, 0.0, w, h], d.insets(n))
+    let r = all
+    let cap = all
+    let side: str = ""
+    if d.child(n, "caption") is .Some(c) { if d.attr(c, "presence") is "visible" | "" {
+        side = d.attr(c, "placement")
+        let keep = d.size(c, "reserve")
+        if keep <= 0.0 { keep = if side is "top" | "bottom" { r[3] - size } else { r[2] - size } }
+        match side {
+            "top" => {
+                cap[3] = keep
+                r = [r[0], r[1] + keep, r[2], r[3] - keep]
+            }
+            "bottom" => {
+                cap = [r[0], r[1] + r[3] - keep, r[2], keep]
+                r[3] -= keep
+            }
+            "right" => {
+                cap = [r[0] + r[2] - keep, r[1], keep, r[3]]
+                r[2] -= keep
+            }
+            "inline" => {}
+            _ => {
+                cap[2] = keep
+                r = [r[0] + keep, r[1], r[2] - keep, r[3]]
+            }
+        }
+    } }
+    let across: str = if side == "" { "right" } else { "left" }
+    let down: str = "top"
+    if d.child(n, "para") is .Some(q) {
+        if side != "" { across = d.attr(q, "hAlign") }
+        down = d.attr(q, "vAlign")
+    }
+    let x = r[0] + (match across { "center" => (r[2] - size) / 2.0, "right" => r[2] - size, _ => 0.0 })
+    let y = r[1] + (match down { "middle" => (r[3] - size) / 2.0, "bottom" => r[3] - size, _ => 0.0 })
+    let box: [f64; 4] = [x, y, size, size]
+    if edge != NIL { box = cut_in(box, d.insets(edge)) }
+    let circle = u != NIL && d.attr(u, "shape") == "round"
+    if edge != NIL { d.draw_border(mut p, edge, box, circle) }
+    if side != "" { d.draw_caption(mut p, n, cap) }
+    let state = d.check_state(n)
+    if state == 1 { return }
+    let mark: str = if u == NIL { "default" } else { d.attr(u, "mark") }
+    if mark == "default" { mark = if circle { "circle" } else { "cross" } }
+    let tone = if state == 2 { 0.663 } else { 0.0 }
+    p.c.save()
+    p.c.fill_color(.Gray(tone))
+    p.c.stroke_color(.Gray(tone))
+    let s: [f64; 4] = [x + size / 4.0, y + size / 4.0, size / 2.0, size / 2.0]
+    let x1 = s[0] + s[2]
+    let y1 = s[1] + s[3]
+    let mx = s[0] + s[2] / 2.0
+    let my = s[1] + s[3] / 2.0
+    let path = bloodpdf.Path.new()
+    match mark {
+        "check" => {
+            let k = s[2]
+            path.move_to(s[0] + k * 0.0667, s[1] + k * 0.6)
+            path.line_to(s[0] + k * 0.2222, s[1] + k * 0.9375)
+            path.curve_to(s[0] + k * 0.225, s[1] + k * 0.972, s[0] + k * 0.287, s[1] + k, s[0] + k * 0.3333, s[1] + k)
+            path.curve_to(s[0] + k * 0.49, s[1] + k * 0.56, s[0] + k * 0.753, s[1] + k * 0.138, s[0] + k * 0.9333, s[1] + k * 0.0625)
+            path.curve_to(s[0] + k * 0.676, s[1] + k * 0.107, s[0] + k * 0.287, s[1] + k * 0.714, s[0] + k * 0.2778, s[1] + k * 0.7143)
+            path.curve_to(s[0] + k * 0.2778, s[1] + k * 0.734, s[0] + k * 0.188, s[1] + k * 0.424, s[0] + k * 0.0667, s[1] + k * 0.6)
+            p.c.fill(path)
+        }
+        "circle" => p.c.fill(round_path(s, 0.0, 360.0, false))
+        "diamond" => {
+            path.move_to(mx, s[1])
+            path.line_to(s[0], my)
+            path.line_to(mx, y1)
+            path.line_to(x1, my)
+            path.close()
+            p.c.fill(path)
+        }
+        "square" => p.c.fill_rect(s[0], s[1], s[2], s[3])
+        "star" => {
+            let far = s[3] / 1.809
+            for i in 0u64..5 {
+                let (b, a) = std.f64.sin_cos(std.f64.PI * (0.1 + 0.8 * i.to_f64()))
+                if i == 0 { path.move_to(mx - far * a, my - far * b) } else { path.line_to(mx - far * a, my - far * b) }
+            }
+            path.close()
+            p.c.fill(path)
+        }
+        _ => {
+            path.move_to(s[0], s[1])
+            path.line_to(x1, y1)
+            path.move_to(s[0], y1)
+            path.line_to(x1, s[1])
+            p.c.line_width(1.0)
+            p.c.stroke(path)
+        }
+    }
+    p.c.restore()
+}
+
+fn Dom.draw_barcode(d: Dom, mut p: Pen, n: u32, u: u32, r: [f64; 4]) {}

@@ -12,7 +12,7 @@ pub fn load_xdp(file: Markup) -> Option<Dom> {
     if head.name == "" { return .None }
     if local_name(head.name) == "template" { head = Markup { name: "xdp:xdp", attrs: [("xmlns:xdp", "http://ns.adobe.com/xdp/")], kids: [head.clone()], text: "" } }
     let d = Dom {
-        schema: Schema.load(), nodes: [], root: 0, template: NIL, form: NIL, datasets: NIL, data: NIL, config: NIL, locales: NIL, parts: Map.new(),
+        schema: Schema.load(), nodes: [], root: 0, template: NIL, form: NIL, datasets: NIL, data: NIL, config: NIL, locales: NIL, pictures: [], parts: Map.new(),
         head: head.clone()
     }
     d.root = d.add(.Xdp, "xfa")

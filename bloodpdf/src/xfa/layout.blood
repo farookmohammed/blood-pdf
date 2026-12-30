@@ -413,12 +413,14 @@ fn Dom.set_cells(mut d: Dom, mut f: Faces, mut k: Item, cols: [f64], depth: u64)
 
 // Fields and drawings.
 
-/// The edges or corners of a border, always four; the last one given stands for those missing.
+/// The edges or corners of a border, always four: of two given, the second is for the sides.
 pub fn Dom.edges(d: Dom, border: u32, tag: str) -> [u32; 4] {
     let out: [u32; 4] = [NIL, NIL, NIL, NIL]
     if border == NIL { return out }
     let l = d.children(border, tag)
-    for i in 0..4 { if l.len() > 0 { out[i] = l[std.num.min(i, l.len() - 1)] } }
+    if l.len() == 0 { return out }
+    let from: [u64; 4] = [0, 0, 0, 1]
+    for i in 0..4 { out[i] = if i < l.len() { l[i] } else { out[from[i]] } }
     out
 }
 
@@ -426,6 +428,13 @@ fn Dom.edge_width(d: Dom, e: u32) -> f64 {
     if e == NIL { return 0.5 }
     if d.attr(e, "presence") != "visible" { return 0.0 }
     std.num.max(d.size(e, "thickness"), 0.0)
+}
+
+/// The usual room between an edge of a field's box and its value.
+fn Dom.edge_room(d: Dom, e: u32, deep: bool, top: bool) -> f64 {
+    let w = d.edge_width(e)
+    if e != NIL && d.attr(e, "presence") != "visible" { return 0.0 }
+    w * (if deep { 4.0 } else { 2.0 }) + (if top { 2.5 } else { 0.0 })
 }
 
 /// The space between the border of a field's box and what is in it.
@@ -439,10 +448,12 @@ pub fn Dom.ui_insets(d: Dom, n: u32) -> Insets {
     if m == NIL && b == NIL { return none }
     let e = d.edges(b, "edge")
     let v: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let deep = false
+    for x in e { if x != NIL { if d.attr(x, "stroke") is "lowered" | "raised" | "etched" | "embossed" { deep = true } } }
     let i: u64 = 0
     for key in ["topInset", "rightInset", "bottomInset", "leftInset"] {
         let own: Option<f64> = if m == NIL { .None } else { d.own_size(m, key) }
-        v[i] = own ?? (if b == NIL { 0.0 } else { d.edge_width(e[i]) })
+        v[i] = own ?? (if b == NIL { 0.0 } else { d.edge_room(e[i], deep, i == 0) })
         i += 1
     }
     Insets { left: v[3], top: v[0], right: v[1], bottom: v[2] }
@@ -509,7 +520,7 @@ pub fn Dom.field_paras(d: Dom, n: u32) -> Vec<Para> {
     if s == "" { [] } else { d.plain_paras(s, font, para) }
 }
 
-fn Dom.wraps(d: Dom, n: u32) -> bool {
+pub fn Dom.wraps(d: Dom, n: u32) -> bool {
     if d.widget(n) != "textEdit" { return false }
     let u = d.ui_of(n)
     u != NIL && d.is(u, "textEdit") && d.attr(u, "multiLine") == "1"
@@ -637,6 +648,8 @@ pub fn Dom.frame(d: Dom, mut f: Faces, n: u32, w: f64, h: f64) -> Frame {
             out.cap = [r[0] + r[2] - a, r[1], a, r[3]]
             out.ui = [r[0], r[1], r[2] - a, r[3]]
         }
+        // Written over the value.
+        "inline" => out.cap = r
         _ => {
             out.cap = [r[0], r[1], a, r[3]]
             out.ui = [r[0] + a, r[1], r[2] - a, r[3]]
@@ -650,6 +663,8 @@ pub fn Dom.image_data(d: Dom, n: u32) -> Vec<u8> {
     let v = d.child(n, "value") ?? return []
     let i = d.child(v, "image") ?? return []
     let s: str = ""
+    let far = d.attr(i, "href")
+    if far != "" { for p in d.pictures { if p.0 == far { return p.1.clone() } } }
     for c in (d.content(i) ?? "").chars() {
         let x: u32 = c
         if x > 32 { s.push_char(c) }

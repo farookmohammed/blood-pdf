@@ -98,6 +98,10 @@ pub struct XfaRun {
     filled: Set<u32>
     was_filled: Set<u32>
     null_notes: Vec<str>
+    /// The text of the field with the focus.
+    typing: Option<Active>
+    hover: u32
+    held: u32
     /// The `validate` elements that ran already; the first time says less.
     checked: Set<u32>
     pub focus: u32
@@ -115,7 +119,7 @@ pub fn XfaRun.none() -> XfaRun {
         dom: bloodpdf.xfa.Dom.none(), on: false, laid: bloodpdf.xfa.Layout.none(), faces: bloodpdf.xfa.Faces.new(), objs: Map.new(), lists: [], node_proto: NONE, list_proto: NONE, methods: Map.new(), runner: .Undef, calc_obj: NONE
         scopes: Map.new(), this: NIL, calc: false, resolving: 0, missed: Set.new(), missed_at: (0, NIL), ev: .None, last: .None, answer: "", target: NIL, reads: .None, users: Map.new(), to_calculate: []
         calculated: Map.new(), to_validate: [], added: [], moved: [], calculates: true, validates: true, ignored: Set.new(), filled: Set.new(), was_filled: Set.new(), null_notes: []
-        checked: Set.new(), focus: NIL, page: -1, stage: 0, opened: false, stale: false, depth: 0, locked: 0
+        checked: Set.new(), typing: .None, hover: NIL, held: NIL, focus: NIL, page: -1, stage: 0, opened: false, stale: false, depth: 0, locked: 0
     }
 }
 

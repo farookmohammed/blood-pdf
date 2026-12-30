@@ -1,0 +1,456 @@
+/// JavaScript: a person filling in an XFA form. When the pages come from the form itself, places
+/// on them are looked up in its layout. Otherwise they come from the file, and its plain fields
+/// stand for the fields of the XFA form and show their values.
+namespace bloodpdf.js
+
+/// A field may be changed when neither it nor anything around it is closed.
+pub fn Js.xfa_open(j: Js, n: u32) -> bool {
+    let at = n
+    while at != NIL && !j.host.x.dom.is(at, "form") {
+        if j.host.x.dom.is_container(at) && !(j.host.x.dom.attr(at, "access") is "open" | "") { return false }
+        at = j.host.x.dom.up(at)
+    }
+    true
+}
+
+fn is_typed(kind: str) -> bool { kind is "textEdit" | "numericEdit" | "passwordEdit" | "dateTimeEdit" | "barcode" }
+
+/// The field at a place of a page, from its top left, or `NIL`; and its box.
+fn Js.xfa_under(j: Js, page: u64, x: f64, y: f64) -> (u32, u64) {
+    let i = j.host.x.laid.boxes.len()
+    while i > 0 {
+        i -= 1
+        let b = j.host.x.laid.boxes[i]
+        if b.page != page.to_i64() || b.gone || x < b.ax || y < b.ay || x > b.ax + b.w || y > b.ay + b.h { continue }
+        if j.host.x.dom.is(b.node, "field") && j.host.x.dom.shows(b.node) { return (b.node, i) }
+    }
+    (NIL, 0)
+}
+
+fn Js.xfa_tell(mut j: Js, n: u32, kind: str) fails { Stop } { if n != NIL { let _ = j.xfa_deep(n, kind, false, false)? } }
+
+/// Starts editing what a field holds.
+pub fn Js.xfa_begin(mut j: Js, n: u32) fails { Stop } {
+    if n == j.host.x.focus { return }
+    j.xfa_focus(n)?
+    if j.host.x.focus != n || n == NIL { return }
+    let w = j.host.x.dom.widget(n)
+    if is_typed(w) || w == "choiceList" {
+        let s = if w == "choiceList" { j.host.x.dom.label_of(n, j.host.x.dom.raw(n)) } else { j.host.x.dom.edit_value(n) }
+        let k = utf16(s).len()
+        j.host.x.typing = .Some(Active { field: n.to_u64(), box: 0, text: s, at: k, to: k, changed: false })
+    }
+}
+
+/// Stores what was typed.
+fn Js.xfa_commit(mut j: Js) {
+    let .Some(a) = std.mem.replace(mut j.host.x.typing, .None) else { return }
+    let n = a.field.to_u32()
+    if !a.changed || j.host.x.dom.up(n) == NIL { return }
+    let _ = j.xfa_store(n, a.text)
+}
+
+/// Sets a field to what a person typed or picked, and has what depends on it worked out again.
+fn Js.xfa_store(mut j: Js, n: u32, s: str) -> bool {
+    let ok = true
+    if j.host.x.dom.widget(n) is "checkButton" | "choiceList" { j.host.x.dom.put(n, s) } else { ok = j.host.x.dom.enter(n, s) }
+    j.host.x.set_null(n, false)
+    j.xfa_changed(n)
+    j.host.x.stale = true
+    ok
+}
+
+/// Asks the field's script about a change to its text; none if it refuses.
+fn Js.xfa_change(mut j: Js, n: u32, old: str, change: str, from: u64, to: u64, full: str) -> Option<FormEvent> fails { Stop } {
+    let e = FormEvent.new("change")
+    e.old = old.clone()
+    e.change = change.clone()
+    e.full = full.clone()
+    e.start = from.to_i32()
+    e.end = to.to_i32()
+    j.host.x.last = .None
+    let same = e.clone()
+    let _ = j.xfa_event(n, move e)?
+    let .Some(l) = j.host.x.last.clone() else { return .Some(same) }
+    if l.cancel { .None } else { .Some(l) }
+}
+
+fn Js.xfa_retype(mut j: Js, from: u64, to: u64, s: str) fails { Stop } {
+    let .Some(a) = j.host.x.typing.clone() else { return }
+    let n = a.field.to_u32()
+    if !j.xfa_open(n) { return }
+    if j.host.x.dom.widget(n) == "choiceList" {
+        // Only a drop-down list that says so takes other texts than its own.
+        let u = j.host.x.dom.ui_of(n)
+        if u == NIL || j.host.x.dom.attr(u, "textEntry") != "1" { return }
+    }
+    let new = s.clone()
+    let most = j.xfa_room(n)
+    if most > 0 {
+        let left = most - std.num.min(most, utf16(a.text).len() - (to - from))
+        let u = utf16(new)
+        if u.len() > left { new = utf8(u[..left]) }
+        if new == "" && s != "" { return }
+    }
+    let .Some(e) = j.xfa_change(n, a.text, new, from, to, "")? else { return }
+    if j.host.x.typing is .None { return }
+    let at = std.num.max(e.start, 0).to_u64() + utf16(e.change).len()
+    let text = e.text()
+    at = std.num.min(at, utf16(text).len())
+    j.host.x.typing = .Some(Active { field: a.field, box: 0, text, at, to: at, changed: true })
+    j.xfa_update()?
+}
+
+/// The most characters a text field takes, or 0.
+fn Js.xfa_room(j: Js, n: u32) -> u64 {
+    let v = j.host.x.dom.child(n, "value") ?? return 0
+    let t = j.host.x.dom.chosen(v) ?? return 0
+    if j.host.x.dom.is(t, "exData") { return 0 }
+    std.num.max(j.host.x.dom.count(t, "maxChars"), 0).to_u64()
+}
+
+fn Js.xfa_type(mut j: Js, code: u32) fails { Stop } {
+    let n = j.host.x.focus
+    if n == NIL || code == 9 { return }
+    let w = j.host.x.dom.widget(n)
+    if w is "checkButton" | "button" {
+        if (code == 13 || code == 32) && j.xfa_open(n) { j.xfa_let_go(n)? }
+        return
+    }
+    let .Some(a) = j.host.x.typing.clone() else { return }
+    let k = utf16(a.text).len()
+    match code {
+        1 => j.host.x.typing = .Some(Active { field: a.field, box: 0, text: a.text.clone(), at: 0, to: k, changed: a.changed })
+        8 => j.xfa_retype(if a.at < a.to { a.at } else { a.at - std.num.min(a.at, 1) }, a.to, "")?
+        13 => if j.host.x.dom.wraps(n) { j.xfa_retype(a.at, a.to, "\n")? }
+        _ => if code >= 32 {
+            let s: str = ""
+            bloodpdf.push_cp(mut s, code)
+            j.xfa_retype(a.at, a.to, s)?
+        }
+    }
+}
+
+fn Js.xfa_key(mut j: Js, code: u32, shift: bool) fails { Stop } {
+    if code == 9 { return j.xfa_next(shift)? }
+    let .Some(a) = j.host.x.typing.clone() else { return }
+    let n = a.field.to_u32()
+    let k = utf16(a.text).len()
+    if j.host.x.dom.widget(n) == "choiceList" && code is 38 | 40 {
+        // Up and down go through the choices.
+        let all = j.host.x.dom.choices(n, false)
+        if all.len() == 0 || !j.xfa_open(n) { return }
+        let at: Option<u64> = .None
+        for i in 0..all.len() { if at is .None && all[i] == a.text { at = .Some(i) } }
+        let to: u64 = 0
+        if at is .Some(i) {
+            if (code == 38 && i == 0) || (code == 40 && i + 1 >= all.len()) { return }
+            to = if code == 38 { i - 1 } else { i + 1 }
+        }
+        return j.xfa_choose(n, [to])?
+    }
+    let at = match code {
+        46 => return j.xfa_retype(a.at, if a.at < a.to { a.to } else { std.num.min(a.at + 1, k) }, "")?
+        35 | 40 => k
+        36 | 38 => 0
+        37 => a.at - std.num.min(a.at, 1)
+        39 => std.num.min(a.to + 1, k)
+        _ => return
+    }
+    j.host.x.typing = .Some(Active { field: a.field, box: 0, text: a.text.clone(), at, to: at, changed: a.changed })
+}
+
+/// Picks choices of a list, by their places.
+pub fn Js.xfa_choose(mut j: Js, n: u32, picks: [u64]) fails { Stop } {
+    let labels = j.host.x.dom.choices(n, false)
+    let values = j.host.x.dom.choices(n, true)
+    let first: str = ""
+    let out: Vec<str> = []
+    for p in picks { if p < values.len() {
+        if out.len() == 0 && p < labels.len() { first = labels[p].clone() }
+        out.push(values[p].clone())
+    } }
+    let old = j.host.x.dom.raw(n)
+    let .Some(_) = j.xfa_change(n, old, first, 0, utf16(old).len(), first)? else { return }
+    let _ = j.xfa_store(n, std.text.join(out, "\n"))
+    if j.host.x.typing.clone() is .Some(a) { if a.field == n.to_u64() {
+        let k = utf16(first).len()
+        j.host.x.typing = .Some(Active { field: a.field, box: 0, text: first.clone(), at: k, to: k, changed: false })
+    } }
+    j.xfa_update()?
+}
+
+/// The fields of a page in the order the tab key takes: from top to bottom, group by group.
+fn Js.xfa_order(j: Js, page: u64) -> Vec<u32> {
+    let kids: Map<u32, Vec<u64>> = Map.new()
+    let on: Set<u32> = Set.new()
+    for b in j.host.x.laid.boxes { if b.page == page.to_i64() { let _ = on.insert(b.node) } }
+    for i in 0..j.host.x.laid.boxes.len() {
+        let b = j.host.x.laid.boxes[i]
+        if b.page != page.to_i64() || b.gone { continue }
+        let up = j.host.x.dom.up(b.node)
+        while up != NIL && !on.contains(up) { up = j.host.x.dom.up(up) }
+        let l: Vec<u64> = if kids.get_view(up) is .Some(v) { v.to_owned() } else { [] }
+        // In reading order among its neighbours.
+        let at = l.len()
+        while at > 0 {
+            let o = j.host.x.laid.boxes[l[at - 1]]
+            if o.ay < b.ay - 0.01 || ((o.ay - b.ay).abs() <= 0.01 && o.ax <= b.ax) { break }
+            at -= 1
+        }
+        l.insert(at, i) ?? {}
+        let _ = kids.insert(up, l)
+    }
+    let out: Vec<u32> = []
+    let todo: Vec<u32> = [NIL]
+    while todo.len() > 0 {
+        let n = todo.pop() ?? break
+        if n != NIL && j.host.x.dom.is(n, "field") {
+            if j.host.x.dom.shows(n) && j.xfa_open(n) && j.host.x.dom.widget(n) != "signature" { out.push(n) }
+            continue
+        }
+        if kids.get_view(n) is .Some(v) {
+            let i = v.len()
+            while i > 0 {
+                i -= 1
+                let c = j.host.x.laid.boxes[v[i]].node
+                if c != n { todo.push(c) }
+            }
+        }
+    }
+    out
+}
+
+fn Js.xfa_next(mut j: Js, back: bool) fails { Stop } {
+    let list: Vec<u32> = []
+    if j.dynamic() { list = j.xfa_order(j.host.page ?? 0) } else {
+        for p in j.host.widgets_on(j.host.page ?? 0) {
+            let n = j.xfa_of(p.0, p.1)
+            if n != NIL && !list.contains(n) && j.xfa_open(n) { list.push(n) }
+        }
+    }
+    if list.len() == 0 { return }
+    let to: u64 = if back { list.len() - 1 } else { 0 }
+    if j.host.x.focus != NIL { for i in 0..list.len() { if list[i] == j.host.x.focus {
+        if back { if i == 0 { return j.xfa_leave()? } } else if i + 1 >= list.len() { return j.xfa_leave()? }
+        to = if back { i - 1 } else { i + 1 }
+    } } }
+    j.xfa_begin(list[to])?
+    j.xfa_update()?
+}
+
+/// Takes the focus away.
+pub fn Js.xfa_leave(mut j: Js) fails { Stop } {
+    j.xfa_begin(NIL)?
+    j.xfa_update()?
+}
+
+fn Js.xfa_hold(mut j: Js, n: u32) fails { Stop } {
+    j.host.x.held = NIL
+    if n == NIL || (!j.xfa_open(n) && !is_typed(j.host.x.dom.widget(n))) || j.host.x.dom.widget(n) == "signature" { return }
+    j.xfa_begin(n)?
+    j.host.x.held = n
+    j.xfa_tell(n, "mouseDown")?
+    j.xfa_update()?
+}
+
+/// The mouse button goes up over a field, which works it.
+fn Js.xfa_let_go(mut j: Js, n: u32) fails { Stop } {
+    let d = j.host.x.dom.widget(n)
+    if d == "checkButton" && j.xfa_open(n) { j.xfa_tick(n)? }
+    j.xfa_tell(n, "mouseUp")?
+    j.xfa_tell(n, "click")?
+    let p = j.host.x.dom.up(n)
+    if p != NIL && j.host.x.dom.is(p, "exclGroup") { j.xfa_tell(p, "click")? }
+    j.xfa_update()?
+}
+
+/// Takes a check box or radio button to its next state.
+fn Js.xfa_tick(mut j: Js, n: u32) fails { Stop } {
+    let g = j.host.x.dom.up(n)
+    let group = g != NIL && j.host.x.dom.is(g, "exclGroup")
+    let s = j.host.x.dom.check_state(n)
+    if group && s == 0 { return }
+    let states: u64 = 2
+    if !group && j.host.x.dom.child(n, "items") is .Some(_) { if j.host.x.dom.path(n, "ui/checkButton") is .Some(c) { if j.host.x.dom.attr(c, "allowNeutral") == "1" { states = 3 } } }
+    j.host.x.dom.set_check(n, if group { 0 } else { (s + 1) % states })
+    j.xfa_changed(n)
+    if group {
+        j.xfa_changed(g)
+        j.xfa_tell(g, "change")?
+    }
+    j.xfa_tell(n, "change")?
+}
+
+fn Js.xfa_wave(mut j: Js, n: u32) fails { Stop } {
+    let was = std.mem.replace(mut j.host.x.hover, n)
+    if was == n { return }
+    if was != NIL && j.host.x.dom.up(was) != NIL { j.xfa_tell(was, "mouseExit")? }
+    j.xfa_tell(n, "mouseEnter")?
+    j.xfa_update()?
+}
+
+/// Whether the pages come from the XFA form.
+pub fn Js.dynamic(j: Js) -> bool {
+    if !j.host.x.on { return false }
+    if j.host.form.len() == 0 { return true }
+    if j.host.x.dom.config == NIL { return false }
+    let n = j.host.x.dom.path(j.host.x.dom.config, "acrobat/acrobat7/dynamicRender") ?? return false
+    (j.host.x.dom.content(n) ?? "").trim() == "required"
+}
+
+/// The XFA field that a box of a plain field stands for, or `NIL`.
+fn Js.xfa_of(j: Js, f: u64, b: u64) -> u32 {
+    if !j.host.x.on { return NIL }
+    let n = j.xfa_named(j.host.form[f].name)
+    if n == NIL || !j.host.x.dom.is(n, "exclGroup") { return n }
+    let want = j.host.export_of(f, b)
+    for c in j.host.x.dom.kids(n) { if j.host.x.dom.is(c, "field") && j.host.x.dom.on_off(c).0 == want { return c } }
+    NIL
+}
+
+/// The fields of the form by their full names without `[0]`s.
+fn Js.xfa_names(j: Js) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    if j.host.x.dom.form == NIL { return out }
+    for n in j.host.x.dom.all(j.host.x.dom.form) { if j.host.x.dom.is(n, "field") || j.host.x.dom.is(n, "exclGroup") {
+        let k = j.xfa_full_name(n).replace("[0]", "")
+        if !out.contains(k) { let _ = out.insert(k, n) }
+    } }
+    out
+}
+
+/// An element of the form by its full name, such as `form1[0].page1[0].name[0]`, where `[0]` may be
+/// left out, or by the last part of it; `NIL` if there is none.
+pub fn Js.xfa_named(j: Js, name: str) -> u32 {
+    if name == "" || j.host.x.dom.form == NIL { return NIL }
+    if j.xfa_names().get_view(name.replace("[0]", "")) is .Some(n) { return n.to_owned() }
+    for n in j.host.x.dom.all(j.host.x.dom.form) { if j.host.x.dom.name(n) == name && (j.host.x.dom.is(n, "field") || j.host.x.dom.is(n, "exclGroup")) { return n } }
+    NIL
+}
+
+/// The full name of an element of the form.
+pub fn Js.xfa_full_name(j: Js, n: u32) -> str {
+    let s = j.host.x.dom.som_of(n)
+    if s.starts_with("xfa[0].form[0].") { s[15..].clone() } else { s }
+}
+
+/// Shows the values of the XFA form in the plain fields that stand for it.
+pub fn Js.xfa_sync(mut j: Js) {
+    if !j.host.x.on { return }
+    let names = j.xfa_names()
+    for f in 0..j.host.form.len() {
+        let .Some(v) = names.get_view(j.host.form[f].name.replace("[0]", "")) else { continue }
+        let n = v.to_owned()
+        let raw = j.host.x.dom.raw(n)
+        match j.host.form[f].kind {
+            .Checkbox | .Radio => {
+                let on: Option<u64> = .None
+                let any: Option<u64> = .None
+                for b in 0..j.host.form[f].widgets.len() {
+                    if j.host.export_of(f, b) == raw && raw != "" { on = .Some(b) }
+                    if j.host.is_on(f, b) { any = .Some(b) }
+                }
+                if j.host.form[f].kind is .Checkbox { on = if j.host.x.dom.check_state(n) == 0 { .Some(0) } else { .None } }
+                if on is .Some(b) { if !j.host.is_on(f, b) { j.host.store_check(f, b, true) } } else if any is .Some(b) { j.host.store_check(f, b, false) }
+            }
+            .List => {
+                let now: Vec<i32> = []
+                for p in j.host.x.dom.picked(n) { now.push(p.to_i32()) }
+                if now != j.host.picks(f) {
+                    j.host.store_picks(f, now)
+                    let shown: Vec<str> = []
+                    for p in now { if p.to_u64() < j.host.options(f).len() { shown.push(j.host.options(f)[p.to_u64()].1.clone()) } }
+                    j.draw(f, shown)
+                }
+            }
+            .Text | .Combo => if j.host.value(f) != raw {
+                j.host.store(f, raw)
+                j.draw(f, [j.host.x.dom.shown_value(n)])
+            }
+            _ => {}
+        }
+    }
+}
+
+// The mouse and keyboard, for either kind of form.
+
+/// The XFA field at a place in the page's own coordinates.
+fn Js.xfa_place(j: Js, page: u64, x: f64, y: f64) -> (u32, u64, f64, f64) {
+    if j.dynamic() {
+        if page >= j.host.x.laid.pages.len() { return (NIL, 0, 0.0, 0.0) }
+        let h = j.host.x.laid.pages[page].h
+        let (n, i) = j.xfa_under(page, x, h - y)
+        if n == NIL { return (NIL, 0, 0.0, 0.0) }
+        let b = j.host.x.laid.boxes[i]
+        return (n, i, x - b.ax, h - y - b.ay)
+    }
+    if j.host.widget_under(page, x, y) is .Some(p) { return (j.xfa_of(p.0, p.1), 0, -1.0, -1.0) }
+    (NIL, 0, 0.0, 0.0)
+}
+
+fn Js.xfa_mouse(mut j: Js, page: u64, x: f64, y: f64, what: u8, shift: bool) fails { Stop } {
+    j.host.page = .Some(page)
+    let (n, box, dx, dy) = j.xfa_place(page, x, y)
+    match what {
+        0 => j.xfa_wave(n)?
+        1 => {
+            if n == NIL { return j.xfa_leave()? }
+            j.xfa_hold(n)?
+        }
+        2 => {
+            let held = std.mem.replace(mut j.host.x.held, NIL)
+            if n == NIL || held != n || j.host.x.dom.up(n) == NIL { return }
+            if j.host.x.dom.widget(n) == "choiceList" && dy >= 0.0 && j.xfa_open(n) { if j.xfa_line_at(n, box, dx, dy) is .Some(i) {
+                let picks: Vec<u64> = [i]
+                if j.host.x.dom.is_multi(n) && shift {
+                    let have = j.host.x.dom.picked(n)
+                    if have.len() > 0 {
+                        picks = []
+                        for k in std.num.min(have[0], i)..std.num.max(have[0], i) + 1 { picks.push(k) }
+                    }
+                }
+                j.xfa_choose(n, picks)?
+            } }
+            j.xfa_let_go(n)?
+        }
+        _ => {
+            if n == NIL { return j.xfa_leave()? }
+            j.xfa_begin(n)?
+            j.xfa_update()?
+        }
+    }
+}
+
+/// The choice at a place in a list that shows them all.
+fn Js.xfa_line_at(mut j: Js, n: u32, box: u64, dx: f64, dy: f64) -> Option<u64> {
+    let u = j.host.x.dom.ui_of(n)
+    if u == NIL || !(j.host.x.dom.attr(u, "open") is "always" | "multiSelect") { return .None }
+    let b = j.host.x.laid.boxes[box]
+    let (r, step) = j.host.x.dom.list_lines(mut j.host.x.faces, n, b.w, b.h)
+    if dx < r[0] || dx > r[0] + r[2] || dy < r[1] || dy > r[1] + r[3] { return .None }
+    let i = ((dy - r[1]) / step).to_u64()
+    if i < j.host.x.dom.choices(n, false).len() { .Some(i) } else { .None }
+}
+
+/// The mouse moves (0), goes down (1) or up (2), or puts the focus somewhere (3).
+pub fn Js.mouse_here(mut j: Js, page: u64, x: f64, y: f64, what: u8, shift: bool) fails { Stop } {
+    if j.host.x.on {
+        let n = j.xfa_place(page, x, y).0
+        if n != NIL || j.dynamic() || j.host.widget_under(page, x, y) is .None {
+            j.leave_field()?
+            return j.xfa_mouse(page, x, y, what, shift)?
+        }
+        if what is 1 | 3 { j.xfa_leave()? }
+    }
+    match what {
+        0 => j.move_mouse(page, x, y)?
+        1 => j.push_mouse(page, x, y)?
+        2 => j.lift_mouse(page, x, y)?
+        _ => j.focus_at(page, x, y)?
+    }
+}
+
+pub fn Js.type_here(mut j: Js, code: u32) fails { Stop } { if j.host.x.on && j.host.active is .None { j.xfa_type(code)? } else { j.type_char(code)? } }
+
+pub fn Js.key_here(mut j: Js, code: u32, shift: bool) fails { Stop } { if j.host.x.on && j.host.active is .None { j.xfa_key(code, shift)? } else { j.press_key(code, shift)? } }
