@@ -243,3 +243,11 @@ test "damaged revocation data fails cleanly" {
         }
     }
 }
+
+test "the readme's signature example works" {
+    let d = open(unpack_data(FX_PDF_RL))?
+    let signed = d.sign("Signature1", Signer.read([unpack_data(FX_PEM_SIGNER)], "")?, SignInfo {})?
+    let f = open(signed)?
+    let o = TrustOptions { roots: [cert_of("Root")?], now: Date { year: 2026, month: 3 } }
+    for s in f.signatures() { assert f.check_trust(s, o).valid }
+}

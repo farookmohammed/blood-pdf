@@ -57,8 +57,28 @@ let bob = bloodpdf.Recipient { cert: bloodpdf.read_certificates(bob_pem)?[0].clo
 let o = bloodpdf.CertEncryptOptions { recipients: [ann, bob], entropy: random_32_bytes }
 let locked = d.save(bloodpdf.SaveOptions { encrypt_to: .Some(o) })?
 
-let e = bloodpdf.open_with_key(locked, bloodpdf.Signer.from_pem(bob_key_and_certificate)?)?
+let e = bloodpdf.open_with_key(locked, bloodpdf.Signer.read([bob_p12], "password of the key file")?)?
 ```
+
+`mac: true` in either kind of options adds an integrity code. A file whose code is wrong fails to
+open with `.Tampered`; `open_with_options` with `ignore_integrity: true` opens it anyway.
+
+Signing, and deciding whether a signature can be trusted:
+
+```blood
+let signed = d.sign("Signature1", bloodpdf.Signer.read([ann_p12], "password")?, bloodpdf.SignInfo {})?
+
+let f = bloodpdf.open(signed)?
+let o = bloodpdf.TrustOptions { roots: bloodpdf.read_certificates(root_pem)?, now: bloodpdf.Date { year: 2026, month: 3 } }
+for s in f.signatures() {
+    let r = f.check_trust(s, o)
+    // r.valid, r.problems, r.stamps, r.report
+}
+```
+
+The library knows neither the time nor the network. Pass the current date in `now`, and
+certificate revocation lists and OCSP answers in `crls` and `ocsps`. `ocsp_request` and
+`timestamp_request` write what to send to a certificate's issuer or a time stamp authority.
 
 ## Command line
 
@@ -72,7 +92,9 @@ blood build --release -o bpdf
 ./bpdf render in.pdf page 150
 ./bpdf merge out.pdf a.pdf b.pdf
 ./bpdf encryptto in.pdf out.pdf ann.pem bob.pem
-./bpdf text out.pdf key=bob-key.pem key=bob.pem
+./bpdf text out.pdf key=bob.p12 keypass=SECRET
+./bpdf sign in.pdf out.pdf ann.p12 keypass=SECRET tsa=http://tsa.example/
+./bpdf signatures out.pdf roots=roots.pem online=yes
 ./bpdf validate in.pdf 2b               # PDF/A; the level is optional
 ```
 
@@ -85,7 +107,7 @@ blood test
 The tests need nothing but the compiler. They check the code against published vectors and
 against files made by other programs (libjpeg, OpenJPEG, libtiff, jbig2enc, ReportLab, qpdf,
 PDFium, pyHanko, PDFBox, OpenSSL), which are stored in `bloodpdf/src/data/fixtures.blood` and
-`cert_fixtures.blood`. The PDF/A tests use files of the veraPDF corpus, in
+the other `*_fixtures.blood` there. The certificate chain tests are NIST's (PKITS). The PDF/A tests use files of the veraPDF corpus, in
 `pdfa_fixtures.blood`.
 
 GitHub Actions runs them on Linux (x86-64 and Arm) and macOS (Arm) for every push and pull
@@ -103,7 +125,9 @@ release, and creates the release first if there is none.
 | Files in `bloodpdf/src` | What they do |
 | --- | --- |
 | `obj` `lexer` `open` `save` `filters` `textstring` | Objects, parsing, repair, writing |
-| `cipher` `cipher_old` `crypt` `pubsec` `der` `sign` | Encryption, certificates, signatures |
+| `cipher` `cipher_old` `crypt` `pubsec` `mac` | Encryption, integrity codes |
+| `der` `secretnum` `keyfile` `cms` `sign` | Certificates, private keys, signatures |
+| `trust` `revocation` `proof` | Certificate chains, CRLs and OCSP, time stamps, stored validation data |
 | `page` `merge` | Page tree, import, split, overlay, merge |
 | `encoding` `cmap` `ttf` `cff` `font` `outfont` | Fonts, for reading and for writing |
 | `text` `bidi` | Text extraction and search |
@@ -113,8 +137,7 @@ release, and creates the release first if there is none.
 | `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |
 | `*_tests` | Tests |
 
-`tools/gen_data.py`, `tools/gen_fixtures.py`, `tools/gen_cert_fixtures.py` and
-`tools/gen_pdfa_fixtures.py` rebuild the tables in `src/data`. Their sources
+The `tools/gen_*.py` scripts rebuild the tables in `src/data`. Their sources
 and licenses are in [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## License

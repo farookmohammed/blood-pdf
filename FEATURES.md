@@ -11,7 +11,8 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Writing | Full rewrite, compressed object streams, incremental update, removal of unused objects |
 | Filters | Flate, LZW, ASCIIHex, ASCII85, RunLength (read and write), PNG and TIFF predictors |
 | Encryption | RC4 40 to 128 bit, AES-128, AES-256 (revisions 2 to 6), user and owner passwords, permissions, crypt filters, attachments-only encryption |
-| Encryption to certificates | RSA (PKCS#1 v1.5 and OAEP), P-256, P-384, P-521 and X25519 recipients; several per file, each with their own permissions; RC4, AES-128, AES-256; envelopes that older programs locked with RC2, DES or triple DES |
+| Encryption to certificates | RSA (PKCS#1 v1.5 and OAEP), P-256, P-384, P-521 and X25519 recipients; several per file, each with their own permissions; RC4, AES-128, AES-256; envelopes that older programs locked with RC2, DES or triple DES; attachments with recipients of their own; private keys from PEM, DER and PKCS#12 (.p12, .pfx) files, with or without a password; recipients can be checked for trust, expiry and intended use |
+| Integrity codes | The ISO/TS 32004 codes of AES-256 files, in the trailer or in a signature: checked on opening, renewed on saving, and added to new files on request. A file with a wrong code doesn't open unless asked to |
 | Pages | Add, move, remove, rotate, crop, import, extract, split, merge, overlay, several per sheet |
 | Merging | Carries over form fields, layers, links, bookmarks, named destinations, labels, attachments and structure |
 | Fonts, reading | Type 1, CFF, TrueType, Type 0 with embedded or predefined CMaps, Type 3, the standard 14 |
@@ -24,7 +25,8 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Creating | Text, wrapped and justified text, paths, gradients, patterns, spot colours, transparency, images, forms, tagged content |
 | Annotations | List, add, remove, flatten; appearances for markup, note, shape, line, ink, free text and stamp |
 | Forms | Read, fill, reset, create, flatten; text, checkbox, radio, choice, button, signature fields; FDF and XFDF in and out |
-| Signatures | Verify and create; RSA (PKCS#1 and PSS) and ECDSA P-256, P-384, P-521; PAdES and CMS; several per file |
+| Signatures | Verify and create; RSA (PKCS#1 and PSS) and ECDSA P-256, P-384, P-521; PAdES and CMS; several per file; signing keys from PEM, DER and PKCS#12 files, with or without a password |
+| Signature trust | Certificate chains to the roots you choose (RFC 5280: expiry, intended use, constraints, policies), CRLs and OCSP answers, RFC 3161 time stamps on signatures and on documents, and validation data stored in the file, so that a signature stays valid after its certificate expires |
 | PDF/A validation | ISO 19005 parts 1 to 4, levels 1a, 1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e and 4f. Reports each broken rule with its place, under veraPDF's rule numbers |
 | Document | Bookmarks, destinations, actions, page labels, properties, XMP, attachments, layers, structure tree |
 
@@ -32,10 +34,9 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 
 | Area | Limit |
 | --- | --- |
-| Signatures | Checks that the data is intact and matches the certificate's key. Does not decide if a certificate should be trusted, and does not check revocation or add timestamps |
-| Signing keys | PEM files without a password only. The private-key arithmetic isn't constant-time, so don't sign on a machine where others can measure timing |
-| Encryption to certificates | Private keys as PEM or DER without a password; no PKCS#12 (.p12, .pfx) files. One set of recipients per file. Doesn't check whether a certificate is expired, trusted or meant for encryption |
-| Integrity codes | The ISO 32004 code that some PDF 2.0 files carry isn't checked, and isn't renewed when such a file is changed |
+| Signature trust | The library has no network access, so it writes the requests and reads the answers, and you send them; the command line does so over plain HTTP. Brings no list of trusted roots. No DSA, and no choice of accepted certificate policies |
+| Private keys | The arithmetic with private keys takes the same steps whatever the key is, but Blood doesn't promise that compiled code keeps it that way. AES uses lookup tables, whose timing can tell something about the key to others on the same machine |
+| Encryption to certificates | Someone who may only open the attachments can't open a document whose pages are encrypted to others |
 | Colour | ICC profiles based on lookup tables use the alternate or device colour space |
 | New text | One glyph per character: no ligatures, Arabic joining or Indic shaping |
 | Substitute fonts | The standard 14 are built in. Chinese, Japanese, Korean and other text without an embedded font needs a font passed in `RenderOptions.fallbacks` |
@@ -65,6 +66,10 @@ files of pdf.js (1,134) and PDFium, on 2026-12-25:
 | Files encrypted here to RSA (1024 to 4096 bit), P-256, P-384, P-521 and X25519 certificates, alone and together, with all three ciphers; opened with every recipient's key in pyHanko, and with the RSA keys in PDFBox (2026-12-26) | All open with the right text. PDFBox doesn't support the other key types; PDFium doesn't support certificates at all |
 | Four certificate-encrypted files from PDFBox's own tests, AES-128 and AES-256, with and without readable metadata | All open with the right text |
 | Signatures checked with pyHanko, both ways | All valid; a tampered file is detected |
+| The chains of NIST's public key test suite (PKITS): 211 of its cases, with expired, revoked, misused and constrained certificates | The same verdict as NIST in all. 38 others were left out, which need DSA or a choice of policies |
+| Signatures with time stamps from OpenSSL's authority, stored revocation data and document time stamps, in plain files and files with integrity codes, checked with pyHanko (2026-12-30) | All valid and trusted |
+| Integrity codes checked with pyHanko, both ways, in files opened with a password (2026-12-30) | All right; changed files are refused |
+| 1,128 pdf.js test files, opened before and after integrity codes were added | No difference |
 
 ### PDF/A
 

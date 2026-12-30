@@ -35,6 +35,20 @@ for n in 1 2; do
   [ "$(head -c 4 "page-$n.png" | tail -c 3)" = PNG ] || die "page-$n.png is not a PNG"
 done
 
+"$bpdf" encrypt form.pdf sealed.pdf user owner aes256 mac=yes
+"$bpdf" info sealed.pdf pass=user > sealed.txt
+has sealed.txt "integrity code right"
+echo >> sealed.pdf
+if "$bpdf" info sealed.pdf pass=user > /dev/null 2>&1; then die "a changed file opened in spite of its integrity code"; fi
+
+if command -v openssl > /dev/null; then
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 30 -subj "/CN=Smoke test" 2> /dev/null
+  openssl pkcs12 -export -inkey key.pem -in cert.pem -out key.p12 -passout pass:secret
+  "$bpdf" sign form.pdf signed.pdf key.p12 keypass=secret
+  "$bpdf" signatures signed.pdf roots=cert.pem > signatures.txt
+  has signatures.txt "  trusted yes"
+fi
+
 if command -v qpdf > /dev/null; then
   for f in form filled merged; do qpdf --check "$f.pdf"; done
   qpdf --password=user --check locked.pdf
