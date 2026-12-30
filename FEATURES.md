@@ -9,7 +9,7 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | --- | --- |
 | Reading | Cross-reference tables and streams, hybrid files, object streams, incremental updates, rebuilding damaged files |
 | Writing | Full rewrite, compressed object streams, incremental update, removal of unused objects |
-| Filters | Flate, LZW, ASCIIHex, ASCII85, RunLength (read and write), PNG and TIFF predictors |
+| Filters | Flate, LZW, ASCIIHex, ASCII85, RunLength (read and write), Brotli (read), PNG and TIFF predictors |
 | Encryption | RC4 40 to 128 bit, AES-128, AES-256 (revisions 2 to 6), user and owner passwords, permissions, crypt filters, attachments-only encryption |
 | Encryption to certificates | RSA (PKCS#1 v1.5 and OAEP), P-256, P-384, P-521 and X25519 recipients; several per file, each with their own permissions; RC4, AES-128, AES-256; envelopes that older programs locked with RC2, DES or triple DES |
 | Pages | Add, move, remove, rotate, crop, import, extract, split, merge, overlay, several per sheet |
@@ -17,8 +17,8 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | Fonts, reading | Type 1, CFF, TrueType, Type 0 with embedded or predefined CMaps, Type 3, the standard 14 |
 | Fonts, writing | Standard 14; TrueType with subsetting and kerning; OpenType CFF, embedded whole |
 | Text | Extraction in content or position order, areas, words, search with boxes, web links, right-to-left text |
-| Images, reading | JPEG (baseline, progressive, CMYK), JPEG 2000, JBIG2, CCITT G3 and G4, PNG |
-| Images, writing | JPEG, PNG, CCITT G4; soft masks for transparency |
+| Images, reading | JPEG (baseline, progressive, arithmetic-coded, 12-bit, CMYK), JPEG 2000 with the high-throughput kind, JBIG2 (sequential and random-access files), CCITT G3 and G4, PNG |
+| Images, writing | JPEG, JPEG 2000 (with and without loss), JBIG2 (without loss; pages share repeated shapes), PNG, CCITT G4; soft masks for transparency |
 | Repair | Damaged cross-reference tables, page trees, catalogs, objects and streams; lost pages are found again |
 | Rendering | Paths, clipping, all blend modes, groups, soft masks, tiling patterns, shading types 1 to 7, all function types, annotations, layers. In one go, or in steps that can be paused, shown and stopped |
 | Printing | Page choice, copies, odd and even, reverse, scaling, several per sheet, booklets, two-sided, grey; print-only and screen-only layers and annotations; the document's print permissions. Output as PDF, PostScript (Level 2 or 3) or PWG Raster; to files, and to network printers over IPP or a raw socket |
@@ -43,17 +43,17 @@ other programs at the end of this page. "Partial" and "Missing" are the known ga
 | New text | One glyph per character: no ligatures, Arabic joining or Indic shaping |
 | Substitute fonts | The standard 14 are built in. Chinese, Japanese, Korean and other text without an embedded font needs a font passed in `RenderOptions.fallbacks` |
 | PDF/A | Validates, but doesn't convert files to PDF/A. What a machine can't judge, such as whether tags describe the content well, isn't checked |
+| Images | Samples of more than 8 bits are reduced to 8. An image made from a JBIG2 file shows its first page. Our JBIG2 files hold no approximated (lossy) shapes, by design |
 
 ## Missing
 
 - Running JavaScript, and XFA forms (PDFium has both as options)
 - Embedding Type 1 fonts in new documents
-- Brotli filter, arithmetic-coded and 12-bit JPEG, high-throughput JPEG 2000, random-access JBIG2 files
-- Writing JPEG 2000 or JBIG2
+- Lossless and hierarchical JPEG, which PDF doesn't allow, and JPEG 2000 that mixes both kinds of block coding in one block
 
 ## How it was checked
 
-`blood test` runs 118 tests. Besides those, the command line tool was run against the public test
+`blood test` runs 135 tests. Besides those, the command line tool was run against the public test
 files of pdf.js (1,134) and PDFium, on 2026-12-25:
 
 | Check | Result |
@@ -70,6 +70,11 @@ files of pdf.js (1,134) and PDFium, on 2026-12-25:
 | Images of random colours in four real ICC table profiles, compared with PDFium (2026-12-30) | No value more than 2 of 255 apart |
 | First pages of the pdf.js and PDFium files printed as PDF, PostScript and PWG Raster (2026-12-30) | Of 1,437 files, 1,393 print; the rest are encrypted, have no pages or forbid printing. PDFium shows the printed PDF like the original in 94%, and the larger differences that were looked at are form fields, which this check didn't have PDFium draw in the original, annotations not marked for printing and print-only layers. Ghostscript reads every PostScript file without an error. `issue16263.pdf`, which has a soft mask of 151 million pixels, takes minutes or fails as PostScript or raster |
 | Jobs sent to CUPS's printer simulator, `ippeveprinter`, as PDF, PostScript and PWG Raster; the raster read back with CUPS's own library (2026-12-30) | All accepted, with the paper and sides asked for. No physical printer was tried |
+| Brotli: 660 streams from the reference encoder, all qualities and several window sizes (2026-12-30) | All exact |
+| 144 JPEGs from libjpeg-turbo 3: 8 and 12 bits, Huffman and arithmetic coding, sequential and progressive (2026-12-30) | 8-bit pixels identical; 12-bit ones within 1 of 255 in grey and 4 in colour |
+| About 115 high-throughput JPEG 2000 files, from OpenJPH and public test sets, compared with OpenJPEG (2026-12-30) | Lossless ones exact, the others within 3 of 255. One needs Part 2 of the standard, which neither supports |
+| SerenityOS's 120 JBIG2 files, as they are and turned into random-access files (2026-12-30) | All show the right picture |
+| Our JPEG 2000 files read by OpenJPEG and PDFium, our JBIG2 files by jbig2dec and PDFium (2026-12-30) | Exact where they should be without loss |
 | Signatures checked with pyHanko, both ways | All valid; a tampered file is detected |
 
 ### PDF/A

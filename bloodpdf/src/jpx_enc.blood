@@ -1,0 +1,484 @@
+/// The JPEG 2000 encoder: lossless with the 5/3 wavelet or lossy with the 9/7 one, as JP2 files.
+namespace bloodpdf
+
+pub struct JpxOptions {
+    /// Keeps every sample exactly. `quality` doesn't apply then.
+    pub lossless: bool = false
+    /// 1 to 100, on much the same scale as `encode_jpeg`.
+    pub quality: i64 = 85
+}
+
+/// How strongly one unit in a band of wavelet level 1 to 7 shows in the picture: for the low and
+/// the high half of a line. A band's weight is the product for its two directions.
+const JPX_LOW_NORM: [f64; 7] = [1.4021, 2.0304, 2.9012, 4.1153, 5.8245, 8.2388, 11.652]
+const JPX_HIGH_NORM: [f64; 7] = [0.7213, 0.9835, 1.442, 2.0738, 2.9473, 4.1736, 5.9043]
+
+const JPX_LEVELS: u64 = 5
+/// Images larger than twice this are cut into tiles of this size.
+const JPX_TILE: u64 = 4096
+
+/// Bits of packet headers: after 0xFF only seven go into a byte.
+priv struct PacketSink { out: Vec<u8>, cur: u32, n: u32 }
+
+priv fn PacketSink.bit(mut b: PacketSink, v: u32) {
+    b.n -= 1
+    b.cur |= v << b.n
+    if b.n == 0 {
+        b.out.push(b.cur.to_u8())
+        b.n = if b.cur == 255 { 7 } else { 8 }
+        b.cur = 0
+    }
+}
+
+priv fn PacketSink.bits(mut b: PacketSink, v: u64, n: u32) { for i in 0..n { b.bit(((v >> (n - 1 - i)) & 1).to_u32()) } }
+
+priv fn PacketSink.finish(mut b: PacketSink) {
+    // Never empty after 0xFF, as a header may not end in one.
+    if b.n < 8 { b.out.push(b.cur.to_u8()) }
+}
+
+/// A tag tree to be written. `levels` holds `(first node, width)`, leaves first.
+priv struct TreeOut { levels: Vec<(u64, u64)>, value: Vec<u32>, low: Vec<u32>, known: Vec<bool> }
+
+priv fn new_tree(w: u64, h: u64, leaves: [u32]) -> TreeOut {
+    let t = TreeOut { levels: [], value: leaves.to_vec(), low: [], known: [] }
+    let (x, y) = (w, h)
+    let from: u64 = 0
+    while x > 0 && y > 0 {
+        t.levels.push((from, x))
+        if x * y == 1 { break }
+        let (nx, ny) = ((x + 1) / 2, (y + 1) / 2)
+        for j in 0..ny {
+            for i in 0..nx {
+                let least = t.value[from + j * 2 * x + i * 2]
+                for (a, b) in [(1u64, 0u64), (0u64, 1u64), (1u64, 1u64)] {
+                    if i * 2 + a < x && j * 2 + b < y { least = std.num.min(least, t.value[from + (j * 2 + b) * x + i * 2 + a]) }
+                }
+                t.value.push(least)
+            }
+        }
+        from += x * y
+        x = nx
+        y = ny
+    }
+    t.low = Vec.filled(t.value.len(), 0)
+    t.known = Vec.filled(t.value.len(), false)
+    t
+}
+
+/// Writes what is needed to tell whether a leaf's value is below `limit`.
+priv fn TreeOut.put(mut t: TreeOut, mut b: PacketSink, x: u64, y: u64, limit: u32) {
+    let low: u32 = 0
+    let k = t.levels.len()
+    while k > 0 {
+        k -= 1
+        let s = k.to_u32()
+        let n = t.levels[k].0 + (y >> s) * t.levels[k].1 + (x >> s)
+        if low < t.low[n] { low = t.low[n] }
+        while low < limit {
+            if low >= t.value[n] {
+                if !t.known[n] {
+                    b.bit(1)
+                    t.known[n] = true
+                }
+                break
+            }
+            b.bit(0)
+            low += 1
+        }
+        t.low[n] = low
+    }
+}
+
+// Block encoding.
+
+priv struct BlockOut { planes: u64, data: Vec<u8> }
+
+/// Encodes a block whose magnitudes are `mag`; `f` holds the signs, with a border of one.
+priv fn encode_block(w: u64, h: u64, orient: u64, mag: [u32], mut f: Vec<u8>) -> BlockOut {
+    let top: u32 = 0
+    for m in mag { top |= m }
+    let planes: u32 = 0
+    while top >> planes != 0 { planes += 1 }
+    if planes == 0 { return BlockOut { planes: 0, data: [] } }
+    let cx = fresh_contexts()
+    let mq = MqOut.new()
+    let plane = planes
+    while plane > 0 {
+        plane -= 1
+        if plane + 1 < planes {
+            encode_pass(w, h, orient, mag, mut f, mut cx, mut mq, 0, plane)
+            encode_pass(w, h, orient, mag, mut f, mut cx, mut mq, 1, plane)
+        }
+        encode_pass(w, h, orient, mag, mut f, mut cx, mut mq, 2, plane)
+        for i in 0..f.len() { f[i] = f[i] & ~VISITED }
+    }
+    BlockOut { planes: planes.to_u64(), data: mq.finish() }
+}
+
+/// The counterpart of `Tier.pass`: 0 significance propagation, 1 refinement, 2 cleanup. A sample
+/// that isn't significant yet has only its `NEG` flag, which the neighbour counts ignore.
+priv fn encode_pass(w: u64, h: u64, orient: u64, mag: [u32], mut f: Vec<u8>, mut cx: Vec<u8>, mut mq: MqOut, kind: u64, plane: u32) {
+    let s = w + 2
+    let top: u64 = 0
+    while top < h {
+        let bottom = std.num.min(top + 4, h)
+        for x in 0..w {
+            let y = top
+            if kind == 2 && bottom - top == 4 {
+                let quiet = true
+                for q in top..bottom {
+                    let i = (q + 1) * s + x + 1
+                    if f[i] & (SIG | VISITED) != 0 { quiet = false } else {
+                        let n = near_counts(f, s, i, false)
+                        if n.0 + n.1 + n.2 != 0 { quiet = false }
+                    }
+                    if !quiet { break }
+                }
+                if quiet {
+                    let r: u64 = 0
+                    while r < 4 && (mag[(top + r) * w + x] >> plane) & 1 == 0 { r += 1 }
+                    mq.bit(mut cx, 17, if r < 4 { 1 } else { 0 })
+                    if r == 4 { continue }
+                    mq.bit(mut cx, 18, (r >> 1).to_u8())
+                    mq.bit(mut cx, 18, (r & 1).to_u8())
+                    y = top + r
+                    encode_sign(s, (y + 1) * s + x + 1, mut f, mut cx, mut mq)
+                    y += 1
+                }
+            }
+            while y < bottom {
+                let i = (y + 1) * s + x + 1
+                let v = ((mag[y * w + x] >> plane) & 1).to_u8()
+                if kind == 1 {
+                    if f[i] & (SIG | VISITED) == SIG {
+                        let c: u64 = 16
+                        if f[i] & REFINED == 0 {
+                            let n = near_counts(f, s, i, false)
+                            c = if n.0 + n.1 + n.2 != 0 { 15 } else { 14 }
+                        }
+                        mq.bit(mut cx, c, v)
+                        f[i] = f[i] | REFINED
+                    }
+                } else if f[i] & (SIG | VISITED) == 0 {
+                    let n = near_counts(f, s, i, false)
+                    if kind == 2 || n.0 + n.1 + n.2 != 0 {
+                        mq.bit(mut cx, zero_context(orient, n), v)
+                        if v == 1 { encode_sign(s, i, mut f, mut cx, mut mq) }
+                        if kind == 0 { f[i] = f[i] | VISITED }
+                    }
+                }
+                y += 1
+            }
+        }
+        top = bottom
+    }
+}
+
+priv fn encode_sign(s: u64, i: u64, mut f: Vec<u8>, mut cx: Vec<u8>, mut mq: MqOut) {
+    let (c, flip) = sign_context(f, s, i, false)
+    let neg = f[i] & NEG != 0
+    mq.bit(mut cx, c, if neg != flip { 1 } else { 0 })
+    f[i] = f[i] | SIG
+}
+
+// Wavelets.
+
+/// One forward step on `a[0..n]`: afterwards the low half comes first.
+priv fn split_line(mut a: Vec<f32>, mut t: Vec<f32>, n: u64, reversible: bool) {
+    if n < 2 { return }
+    // Padding of four on both sides, by reflection.
+    for i in 0..n { t[4 + i] = a[i] }
+    let p = 2 * (n - 1)
+    for i in 1..5u64 {
+        let l = i % p
+        t[4 - i] = t[4 + (if l < n { l } else { p - l })]
+        let r = (n - 1 + i) % p
+        t[4 + n - 1 + i] = t[4 + (if r < n { r } else { p - r })]
+    }
+    if reversible {
+        let i: u64 = 3
+        while i < n + 5 {
+            t[i] = t[i] - std.f32.floor((t[i - 1] + t[i + 1]) * 0.5)
+            i += 2
+        }
+        i = 4
+        while i < n + 4 {
+            t[i] = t[i] + std.f32.floor((t[i - 1] + t[i + 1] + 2.0) * 0.25)
+            i += 2
+        }
+    } else {
+        split_step(mut t, 1, n + 7, -1.586134342)
+        split_step(mut t, 2, n + 6, -0.052980118)
+        split_step(mut t, 3, n + 5, 0.882911076)
+        split_step(mut t, 4, n + 4, 0.443506852)
+    }
+    let nl = (n + 1) / 2
+    let (low, high): (f32, f32) = if reversible { (1.0, 1.0) } else { (0.8128930661, 1.230174105) }
+    for i in 0..nl { a[i] = t[4 + 2 * i] * low }
+    for i in 0..n - nl { a[nl + i] = t[5 + 2 * i] * high }
+}
+
+priv fn split_step(mut t: Vec<f32>, from: u64, to: u64, k: f32) {
+    let i = from
+    while i < to {
+        t[i] = t[i] + k * (t[i - 1] + t[i + 1])
+        i += 2
+    }
+}
+
+/// Transforms a component in place, `levels` times.
+priv fn analyse(mut px: Vec<f32>, w: u64, h: u64, levels: u64, reversible: bool) {
+    let size = std.num.max(w, h) + 10
+    let line: Vec<f32> = Vec.filled(size, 0.0)
+    let tmp: Vec<f32> = Vec.filled(size, 0.0)
+    for r in 0..levels {
+        let (lw, lh) = (up(w, 1u64 << r), up(h, 1u64 << r))
+        for x in 0..lw {
+            for y in 0..lh { line[y] = px[y * w + x] }
+            split_line(mut line, mut tmp, lh, reversible)
+            for y in 0..lh { px[y * w + x] = line[y] }
+        }
+        for y in 0..lh {
+            for x in 0..lw { line[x] = px[y * w + x] }
+            split_line(mut line, mut tmp, lw, reversible)
+            for x in 0..lw { px[y * w + x] = line[x] }
+        }
+    }
+}
+
+// Quantisation.
+
+/// The step of each band, as `exponent << 11 | mantissa`, for an error of about `base` in the picture.
+/// Samples have eight bits.
+priv fn band_steps(base: f64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for r in 0..JPX_LEVELS + 1 {
+        let k = (if r == 0 { JPX_LEVELS } else { JPX_LEVELS - r + 1 }) - 1
+        for o in if r == 0 { 0..1u64 } else { 1..4u64 } {
+            let weight = (if o & 1 == 0 { JPX_LOW_NORM[k] } else { JPX_HIGH_NORM[k] }) * (if o & 2 == 0 { JPX_LOW_NORM[k] } else { JPX_HIGH_NORM[k] })
+            // A step is 2^(range - exponent) * (1 + mantissa / 2048).
+            let range: u64 = 8 + (if o == 0 { 0 } else if o == 3 { 2 } else { 1 })
+            let step = base / weight
+            let e = range
+            while step >= 2.0 && e > 1 {
+                step /= 2.0
+                e -= 1
+            }
+            while step < 1.0 && e < 31 {
+                step *= 2.0
+                e += 1
+            }
+            v.push((e << 11) | std.num.clamp(((step - 1.0) * 2048.0).to_i64(), 0, 2047).to_u64())
+        }
+    }
+    v
+}
+
+priv fn step_size(code: u64, orient: u64) -> f64 {
+    let range: u64 = 8 + (if orient == 0 { 0 } else if orient == 3 { 2 } else { 1 })
+    std.f64.pow(2.0, range.to_f64() - (code >> 11).to_f64()) * (1.0 + (code & 2047).to_f64() / 2048.0)
+}
+
+// The codestream.
+
+/// Codes one band and adds its blocks to a packet: their headers to `b`, their data to `body`.
+priv fn encode_band(px: [f32], stride: u64, x0: u64, y0: u64, bw: u64, bh: u64, orient: u64, step: f64, planes: u64, mut b: PacketSink, mut body: Vec<u8>) fails { Error } {
+    if bw == 0 || bh == 0 { return }
+    let (nx, ny) = (up(bw, 64), up(bh, 64))
+    let blocks: Vec<BlockOut> = []
+    let absent: Vec<u32> = []
+    let zeros: Vec<u32> = []
+    let inv = 1.0 / step
+    for j in 0..ny {
+        for i in 0..nx {
+            let w = std.num.min(64, bw - i * 64)
+            let h = std.num.min(64, bh - j * 64)
+            let mag: Vec<u32> = Vec.filled(w * h, 0)
+            let f: Vec<u8> = Vec.filled((w + 2) * (h + 2), 0)
+            for y in 0..h {
+                for x in 0..w {
+                    let v = px[(y0 + j * 64 + y) * stride + x0 + i * 64 + x].to_f64() * inv
+                    if v < 0.0 {
+                        v = -v
+                        f[(y + 1) * (w + 2) + x + 1] = NEG
+                    }
+                    mag[y * w + x] = v.to_u32()
+                }
+            }
+            let o = encode_block(w, h, orient, mag, mut f)
+            if o.planes > planes { fail .Invalid("JPEG 2000 coefficient out of range") }
+            absent.push(if o.planes == 0 { 1 } else { 0 })
+            zeros.push((planes - o.planes).to_u32())
+            blocks.push(o)
+        }
+    }
+    let incl = new_tree(nx, ny, absent)
+    let zt = new_tree(nx, ny, zeros)
+    for k in 0..blocks.len() {
+        let (x, y) = (k % nx, k / nx)
+        incl.put(mut b, x, y, 1)
+        if blocks[k].planes == 0 { continue }
+        zt.put(mut b, x, y, zeros[k] + 1)
+        let n = blocks[k].planes * 3 - 2
+        if n == 1 { b.bit(0) } else if n == 2 { b.bits(2, 2) } else if n < 6 { b.bits(0xC + n - 3, 4) }
+        else if n < 37 { b.bits(0x1E0 + n - 6, 9) } else { b.bits(0xFF80 + n - 37, 16) }
+        // The length takes 3 bits, more as announced, and more for more passes.
+        let more: u32 = 0
+        while (2u64 << more) <= n { more += 1 }
+        let bits = 3 + more
+        while blocks[k].data.len() >> bits != 0 {
+            b.bit(1)
+            bits += 1
+        }
+        b.bit(0)
+        b.bits(blocks[k].data.len(), bits)
+        body.push_bytes(blocks[k].data)
+    }
+}
+
+/// Encodes 1 (grey), 3 (RGB) or 4 (CMYK) components as a JP2 file; opacity becomes one more channel.
+pub fn encode_jpx(r: Raster, o: JpxOptions) -> Vec<u8> fails { Error } {
+    if r.w == 0 || r.h == 0 || r.w > 0x7FFF_FFFF || r.h > 0x7FFF_FFFF { fail .Invalid("image size not possible in JPEG 2000") }
+    let px = r.w * r.h
+    let has_alpha = r.alpha.len() > 0
+    if r.data.len() < px * r.n || (r.n != 1 && r.n != 3 && r.n != 4) || (has_alpha && r.alpha.len() < px) { fail .Invalid("bad image data") }
+    let n = r.n + (if has_alpha { 1 } else { 0 })
+    let (tw, th) = if r.w > 2 * JPX_TILE || r.h > 2 * JPX_TILE { (JPX_TILE, JPX_TILE) } else { (r.w, r.h) }
+    let (nx, ny) = (up(r.w, tw), up(r.h, th))
+    if nx * ny > 65535 { fail .Limit("too many JPEG 2000 tiles") }
+    let color = r.n == 3
+    let q = std.num.clamp(o.quality, 1, 100).to_f64()
+    let base = std.num.max(if q < 50.0 { 800.0 / q } else { 32.0 - q * 0.32 }, 0.25)
+    let c: Vec<u8> = hex_bytes("ff4fff51")
+    c.push_u16_be((38 + 3 * n).to_u16())
+    c.push_u16_be(0)
+    for v in [r.w, r.h, 0u64, 0u64, tw, th, 0u64, 0u64] { c.push_u32_be(v.to_u32()) }
+    c.push_u16_be(n.to_u16())
+    for _ in 0..n { c.push_bytes([7, 1, 1]) }
+    // One layer, resolutions first within it, blocks of 64 by 64.
+    c.push_bytes(hex_bytes("ff52000c00000001"))
+    c.push_bytes([if color { 1 } else { 0 }, JPX_LEVELS.to_u8(), 4, 4, 0, if o.lossless { 1 } else { 0 }])
+    // Guard bits leave room for what the transforms may add.
+    let guard: u64 = 3
+    let steps: Vec<Vec<u64>> = []
+    for k in 0..n {
+        // Colour differences may be coarser; opacity is kept finer.
+        let v: Vec<u64> = if o.lossless { [] } else { band_steps(if color && k > 0 && k < 3 { base * 1.7 } else if k == r.n { base * 0.5 } else { base }) }
+        if o.lossless {
+            for i in 0..3 * JPX_LEVELS + 1 { v.push((8 + (if i == 0 { 0u64 } else if i % 3 == 0 { 2 } else { 1 })) << 11) }
+        }
+        if k == 0 || (!o.lossless && v != steps[0]) {
+            let size = v.len() * (if o.lossless { 1 } else { 2 }) + 3
+            if k == 0 {
+                c.push_bytes([0xFF, 0x5C])
+                c.push_u16_be(size.to_u16())
+            } else {
+                c.push_bytes([0xFF, 0x5D])
+                c.push_u16_be((size + 1).to_u16())
+                c.push(k.to_u8())
+            }
+            c.push(((guard << 5) | (if o.lossless { 0 } else { 2 })).to_u8())
+            for s in v { if o.lossless { c.push((s >> 11 << 3).to_u8()) } else { c.push_u16_be(s.to_u16()) } }
+        }
+        steps.push(v)
+    }
+    for t in 0..nx * ny {
+        let (x0, y0) = (t % nx * tw, t / nx * th)
+        let (w, h) = (std.num.min(tw, r.w - x0), std.num.min(th, r.h - y0))
+        let planes = tile_planes(r, x0, y0, w, h, o.lossless)
+        for k in 0..n { analyse(mut planes[k], w, h, JPX_LEVELS, o.lossless) }
+        let body: Vec<u8> = []
+        for l in 0..JPX_LEVELS + 1 {
+            for k in 0..n {
+                let b = PacketSink { out: [], cur: 0, n: 8 }
+                let data: Vec<u8> = []
+                b.bit(1)
+                for i in if l == 0 { 0..1u64 } else { 1..4u64 } {
+                    let full = 1u64 << (if l == 0 { JPX_LEVELS } else { JPX_LEVELS - l + 1 })
+                    // The low half of each direction takes the odd sample.
+                    let (lw, lh) = (up(w, full), up(h, full))
+                    let (bx, bw) = if i & 1 == 0 { (0u64, lw) } else { (lw, up(w, full / 2) - lw) }
+                    let (by, bh) = if i & 2 == 0 { (0u64, lh) } else { (lh, up(h, full / 2) - lh) }
+                    let code = steps[k][if l == 0 { 0 } else { 3 * (l - 1) + i }]
+                    encode_band(planes[k], w, bx, by, bw, bh, i, if o.lossless { 1.0 } else { step_size(code, i) }, guard + (code >> 11) - 1, mut b, mut data)?
+                }
+                b.finish()
+                body.push_bytes(b.out)
+                body.push_bytes(data)
+            }
+        }
+        c.push_bytes(hex_bytes("ff90000a"))
+        c.push_u16_be(t.to_u16())
+        if body.len() > 0xFFFF_0000 { fail .Limit("JPEG 2000 tile size") }
+        c.push_u32_be((body.len() + 14).to_u32())
+        c.push_bytes(hex_bytes("0001ff93"))
+        c.push_bytes(body)
+    }
+    c.push_bytes([0xFF, 0xD9])
+    jp2_file(r, n, c)?
+}
+
+/// The components of a tile, centred on zero and with colours split into brightness and differences.
+priv fn tile_planes(r: Raster, x0: u64, y0: u64, w: u64, h: u64, reversible: bool) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for k in 0..r.n + (if r.alpha.len() > 0 { 1 } else { 0 }) {
+        let p: Vec<f32> = Vec.filled(w * h, 0.0)
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y0 + y) * r.w + x0 + x
+                p[y * w + x] = (if k == r.n { r.alpha[i] } else { r.data[i * r.n + k] }).to_f32() - 128.0
+            }
+        }
+        out.push(p)
+    }
+    if r.n == 3 {
+        for i in 0..w * h {
+            let (a, g, b) = (out[0][i], out[1][i], out[2][i])
+            if reversible {
+                out[0][i] = std.f32.floor((a + 2.0 * g + b) * 0.25)
+                out[1][i] = b - g
+                out[2][i] = a - g
+            } else {
+                out[0][i] = 0.299 * a + 0.587 * g + 0.114 * b
+                out[1][i] = -0.168736 * a - 0.331264 * g + 0.5 * b
+                out[2][i] = 0.5 * a - 0.418688 * g - 0.081312 * b
+            }
+        }
+    }
+    out
+}
+
+/// Wraps a codestream in the boxes of a JP2 file.
+priv fn jp2_file(r: Raster, n: u64, c: [u8]) -> Vec<u8> fails { Error } {
+    let f = hex_bytes("0000000c6a5020200d0a870a00000014667479706a703220000000006a703220")
+    let head: Vec<u8> = []
+    head.push_u32_be(22)
+    head.push_str("ihdr")
+    head.push_u32_be(r.h.to_u32())
+    head.push_u32_be(r.w.to_u32())
+    head.push_u16_be(n.to_u16())
+    head.push_bytes([7, 7, 0, 0])
+    head.push_u32_be(15)
+    head.push_str("colr")
+    head.push_bytes([1, 0, 0])
+    head.push_u32_be(if r.n == 1 { 17 } else if r.n == 3 { 16 } else { 12 })
+    if n > r.n {
+        head.push_u32_be((10 + 6 * n).to_u32())
+        head.push_str("cdef")
+        head.push_u16_be(n.to_u16())
+        for k in 0..n {
+            head.push_u16_be(k.to_u16())
+            head.push_u16_be(if k == r.n { 1 } else { 0 })
+            head.push_u16_be(if k == r.n { 0 } else { (k + 1).to_u16() })
+        }
+    }
+    f.push_u32_be((head.len() + 8).to_u32())
+    f.push_str("jp2h")
+    f.push_bytes(head)
+    if c.len() > 0xFFFF_0000 { fail .Limit("JPEG 2000 file size") }
+    f.push_u32_be((c.len() + 8).to_u32())
+    f.push_str("jp2c")
+    f.push_bytes(c)
+    f
+}

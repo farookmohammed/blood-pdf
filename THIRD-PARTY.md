@@ -1,7 +1,7 @@
 # Third-party data
 
 The code in this repository is written in Blood and uses only Blood's standard library. The
-tables in `bloodpdf/src/data` were made by `tools/gen_data.py` from the sources below, and they
+tables in `bloodpdf/src/data` were made by `tools/gen_data.py` and `tools/gen_codec_data.py` from the sources below, and they
 end up in every program that uses the package. Keep these notices when you distribute it.
 
 | Data | Source | License |
@@ -12,6 +12,8 @@ end up in every program that uses the package. Keep these notices when you distr
 | Glyph names (`glyphs.blood`) | Adobe Glyph List, as shipped in PDFBox | Adobe's notice, below |
 | Encoding vectors (`encodings.blood`) | fontTools tables; the MacExpert names from PDFium | MIT; BSD-3-Clause, below |
 | Presentation forms (`forms.blood`) | Unicode Character Database | Unicode License v3, https://www.unicode.org/license.txt |
+| Brotli's dictionary, word transforms and context table (`brotli.blood`) | google/brotli | MIT, below |
+| High-throughput JPEG 2000 code tables (`htj2k.blood`) | OpenJPH | BSD-2-Clause, below |
 | CMYK conversion coefficients (`color.blood`) | pdf.js, Mozilla Foundation | Apache-2.0, https://www.apache.org/licenses/LICENSE-2.0 |
 
 `pdfa_fixtures.blood`, used only by the tests, holds unchanged files of the
@@ -22,6 +24,11 @@ veraPDF code is used.
 
 `fixtures.blood` holds files made for the tests by `tools/gen_fixtures.py`. The fonts in it were
 drawn for this purpose, and its private keys are throwaway test keys.
+
+`codec_fixtures.blood`, also only for the tests, holds files made by `tools/gen_codec_fixtures.py`
+and one, `simple_dec_irv97_64x64_yuv.jph`, from
+[jp2k_test_codestreams](https://github.com/aous72/jp2k_test_codestreams), copyright 2022 Aous Naman,
+under the same BSD-2-Clause terms as OpenJPH below.
 
 ## PDFium
 
@@ -131,4 +138,60 @@ Glyphlist (http://www.adobe.com/devnet/opentype/archives/glyph.html)
    those concerning merchantability or fitness for a particular purpose or
    non-infringement of any third party rights regarding the Adobe
    materials.
+```
+
+## Brotli
+
+```
+Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+## OpenJPH
+
+```
+BSD 2-Clause License
+
+Copyright (c) 2019, Aous Naman
+Copyright (c) 2019, Kakadu Software Pty Ltd, Australia
+Copyright (c) 2019, The University of New South Wales, Sydney, Australia
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

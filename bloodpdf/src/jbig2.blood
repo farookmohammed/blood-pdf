@@ -357,7 +357,8 @@ priv fn log2_up(n: u64) -> u32 {
 
 // Segments.
 
-priv struct JbSegment { num: u32, kind: u64, refs: Vec<u32>, from: u64, end: u64 }
+/// `page` is the page it belongs to, 0 for all of them.
+priv struct JbSegment { num: u32, kind: u64, refs: Vec<u32>, page: u64, len: u64, from: u64, end: u64 }
 
 priv enum JbResult { Symbols(Vec<Bitmap>), Patterns(Vec<Bitmap>), Table(JbTable), Region(Bitmap) }
 
@@ -383,6 +384,7 @@ priv fn read_at_pixels(d: [u8], mut p: u64, n: u64) -> Vec<(i64, i64)> {
     v
 }
 
+/// Reads a segment header; `locate_data` finds the data that belongs to it.
 priv fn read_segment(d: [u8], mut at: u64) -> Option<JbSegment> {
     if at + 11 > d.len() { return .None }
     let num = be32(d, at)
@@ -407,30 +409,51 @@ priv fn read_segment(d: [u8], mut at: u64) -> Option<JbSegment> {
             p += 4
         }
     }
+    let page = if flags & 64 != 0 { be32(d, p) } else { byte_at(d, p) }
     p += if flags & 64 != 0 { 4 } else { 1 }
     let len = be32(d, p)
     p += 4
     if p > d.len() { return .None }
-    let kind = flags & 63
-    let end = std.num.min(p + len, d.len())
-    if len == 0xFFFF_FFFF {
+    at = p
+    .Some(JbSegment { num: num.to_u32(), kind: flags & 63, refs, page, len, from: p, end: p })
+}
+
+/// Sets where a segment's data is, `at` being its start, and moves on to what follows it.
+priv fn locate_data(mut s: JbSegment, d: [u8], mut at: u64) {
+    let p = std.num.min(at, d.len())
+    s.from = p
+    s.end = std.num.min(p + s.len, d.len())
+    if s.len == 0xFFFF_FFFF {
         // A generic region of unknown length: look for its end mark and row count.
         let mmr = byte_at(d, p + 17) & 1 == 1
         let i = p + 18
         while i + 6 <= d.len() && !(if mmr { d[i] == 0 && d[i + 1] == 0 } else { d[i] == 0xFF && d[i + 1] == 0xAC }) { i += 1 }
-        end = std.num.min(i + 6, d.len())
+        s.end = std.num.min(i + 6, d.len())
     }
-    at = end
-    .Some(JbSegment { num: num.to_u32(), kind, refs, from: p, end })
+    at = s.end
 }
 
-priv fn Jbig2.run(mut j: Jbig2, d: [u8], from: u64) fails { Error } {
+/// Reads the segments from `from` on, each followed by its data, or in random-access order all
+/// headers first. `one_page` leaves out the pages after the first.
+priv fn Jbig2.run(mut j: Jbig2, d: [u8], from: u64, random: bool, one_page: bool) fails { Error } {
     let at = from
     let first: Option<Error> = .None
+    let all: Vec<JbSegment> = []
     while true {
         let .Some(s) = read_segment(d, mut at) else { break }
-        if s.kind == 51 { break }
-        let r = try j.segment(d, s)
+        if !random { locate_data(mut s, d, mut at) }
+        let last = s.kind == 51
+        all.push(s)
+        if last { break }
+    }
+    let page: u64 = 0
+    for i in 0..all.len() {
+        if random { locate_data(mut all[i], d, mut at) }
+        if one_page {
+            if page == 0 { page = all[i].page }
+            if all[i].page != 0 && all[i].page != page { continue }
+        }
+        let r = try j.segment(d, all[i])
         // One bad segment shouldn't lose the rest of the page.
         if r is .Err(e) { if first is .None { first = .Some(e.clone()) } }
     }
@@ -685,7 +708,7 @@ priv fn Jbig2.symbol_dict(mut j: Jbig2, d: [u8], s: JbSegment) -> Vec<Bitmap> fa
             let from = c.bits.at / 8
             let all: Bitmap = Bitmap.new(0, 0)
             if total > 0 && h > 0 {
-                check_size(total, h, 1)?
+                if total * h > MAX_PIXELS { fail .Limit("JBIG2 symbols of $total x $h pixels") }
                 if size == 0 {
                     size = (total + 7) / 8 * h
                     all = Bitmap.unpack(d[std.num.min(from, d.len())..std.num.min(from + size, d.len())], total, h, false)
@@ -698,7 +721,7 @@ priv fn Jbig2.symbol_dict(mut j: Jbig2, d: [u8], s: JbSegment) -> Vec<Bitmap> fa
             let x: u64 = 0
             for w in widths {
                 let b = Bitmap.new(w, h)
-                if h > 0 { combine(mut b, all, -(x.to_i64()), 0, 4) }
+                if all.w > 0 { for r in 0..h { for q in 0..w { b.px[r * w + q] = all.px[r * all.w + x + q] } } }
                 syms.push(b)
                 x += w
             }
@@ -867,8 +890,8 @@ priv fn Jbig2.halftone(j: Jbig2, d: [u8], s: JbSegment) -> Bitmap fails { Error 
 /// Decodes the segments of a PDF's JBIG2 stream, after its shared ones.
 pub fn decode_jbig2(d: [u8], globals: [u8]) -> Bitmap fails { Error } {
     let j = Jbig2 { page: Bitmap.new(0, 0), open_height: false, fill: 0, done: [], kept: [] }
-    j.run(globals, 0) catch { _ => {} }
-    j.run(d, 0)?
+    j.run(globals, 0, false, false) catch { _ => {} }
+    j.run(d, 0, false, false)?
     if j.page.w == 0 { fail .Invalid("JBIG2 data without a page") }
     j.page
 }
@@ -877,9 +900,8 @@ pub fn decode_jbig2(d: [u8], globals: [u8]) -> Bitmap fails { Error } {
 pub fn decode_jbig2_file(d: [u8]) -> Bitmap fails { Error } {
     if d.len() < 13 || d[1] != 'J' || d[2] != 'B' || d[3] != '2' { fail .Invalid("not a JBIG2 file") }
     let from: u64 = if d[8] & 2 == 0 { 13 } else { 9 }
-    if d[8] & 1 == 0 { fail .Unsupported("JBIG2 file in random-access order") }
     let j = Jbig2 { page: Bitmap.new(0, 0), open_height: false, fill: 0, done: [], kept: [] }
-    j.run(d, from)?
+    j.run(d, from, d[8] & 1 == 0, true)?
     if j.page.w == 0 { fail .Invalid("JBIG2 data without a page") }
     j.page
 }
