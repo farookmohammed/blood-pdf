@@ -45,6 +45,9 @@ n.draw(p, c, false)
 let file = n.save(bloodpdf.SaveOptions {})?
 ```
 
+Images can be added as JPEG 2000 with `add_raster_jpx`, and black and white pages as JBIG2 with
+`add_bitmaps_jbig2`, which stores letters that repeat only once for all the pages.
+
 Encrypting needs unpredictable bytes. The library has no random source of its own, so pass 32
 of them in `EncryptOptions.entropy`, for example from `std.sys.Random`.
 
@@ -91,6 +94,7 @@ blood build --release -o bpdf
 ./bpdf text in.pdf
 ./bpdf render in.pdf page 150
 ./bpdf merge out.pdf a.pdf b.pdf
+./bpdf fromimages scan.pdf 1.png 2.png jbig2   # black and white pages, small
 ./bpdf encryptto in.pdf out.pdf ann.pem bob.pem
 ./bpdf text out.pdf key=bob.p12 keypass=SECRET
 ./bpdf sign in.pdf out.pdf ann.p12 keypass=SECRET tsa=http://tsa.example/
@@ -105,9 +109,10 @@ blood test
 ```
 
 The tests need nothing but the compiler. They check the code against published vectors and
-against files made by other programs (libjpeg, OpenJPEG, libtiff, jbig2enc, ReportLab, qpdf,
-PDFium, pyHanko, PDFBox, OpenSSL), which are stored in `bloodpdf/src/data/fixtures.blood` and
-the other `*_fixtures.blood` there. The certificate chain tests are NIST's (PKITS). The PDF/A tests use files of the veraPDF corpus, in
+against files made by other programs (libjpeg, OpenJPEG, OpenJPH, libtiff, jbig2enc, Brotli,
+ReportLab, qpdf, PDFium, pyHanko, PDFBox, OpenSSL), which are stored in the `*_fixtures.blood`
+files of `bloodpdf/src/data`. The certificate chain tests are NIST's (PKITS). The PDF/A tests use
+files of the veraPDF corpus, in
 `pdfa_fixtures.blood`.
 
 GitHub Actions runs them on Linux (x86-64 and Arm) and macOS (Arm) for every push and pull
@@ -131,7 +136,8 @@ release, and creates the release first if there is none.
 | `page` `merge` | Page tree, import, split, overlay, merge |
 | `encoding` `cmap` `ttf` `cff` `font` `outfont` | Fonts, for reading and for writing |
 | `text` `bidi` | Text extraction and search |
-| `jpeg` `jpx` `jbig2` `mq` `ccitt` `png` `raster` `image` | Images |
+| `jpeg` `jpeg_arith` `jpx` `jpx_ht` `jpx_enc` `jbig2` `jbig2_enc` `mq` `ccitt` `png` `raster` `image` | Images |
+| `brotli` | The Brotli filter |
 | `path` `function` `color` `content` `interp` `scan` `shading` `render` | Content streams and rendering |
 | `canvas` `annot` `annot_draw` `forms` `nav` `docinfo` `xml` | Drawing, annotations, forms, bookmarks, metadata |
 | `pdfa` `pdfa_file` `pdfa_doc` `pdfa_page` `pdfa_font` `pdfa_xmp` `xmp_model` | PDF/A validation |

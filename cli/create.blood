@@ -21,10 +21,19 @@ priv fn text_to_pdf(s: str, font: Vec<u8>) -> bloodpdf.Doc fails { bloodpdf.Erro
 }
 
 /// One page per image, at `dpi`.
-priv fn images_to_pdf(files: Vec<Vec<u8>>, dpi: f64) -> bloodpdf.Doc fails { bloodpdf.Error } {
+priv fn images_to_pdf(files: Vec<Vec<u8>>, dpi: f64, how: str) -> bloodpdf.Doc fails { bloodpdf.Error } {
     let d = bloodpdf.Doc.new()
-    for x in files {
-        let id = d.add_image(x)?
+    let ids: Vec<bloodpdf.Id> = []
+    if how == "jbig2" {
+        let pages: Vec<bloodpdf.Bitmap> = []
+        for x in files { pages.push(bloodpdf.decode_image(x)?.threshold(128)) }
+        ids = d.add_bitmaps_jbig2(pages)?
+    } else {
+        for x in files {
+            ids.push(if how == "" { d.add_image(x)? } else { d.add_raster_jpx(bloodpdf.decode_image(x)?, jpx_options(if how.len() > 4 { how[4..] } else { "" }))? })
+        }
+    }
+    for id in ids {
         let (w, h): (i64, i64) = (1, 1)
         if d.dict_at(id) is .Some(m) {
             w = m.num_or("Width", 1)

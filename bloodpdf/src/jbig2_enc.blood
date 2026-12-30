@@ -1,0 +1,372 @@
+/// The JBIG2 encoder. It's lossless: a shape is only stored once if its copies are exactly alike.
+namespace bloodpdf
+
+/// JBIG2 data for a PDF: `globals` is the `/JBIG2Globals` stream, empty when nothing is shared, and
+/// `pages` has one stream per image.
+pub struct Jbig2Data { pub globals: Vec<u8>, pub pages: Vec<Vec<u8>> }
+
+/// The arithmetic coder and its contexts, as in `Coder`.
+priv struct JbOut { mq: MqOut, ints: Vec<Vec<u8>>, ids: Vec<u8>, generic: Vec<u8> }
+
+priv fn new_jb_out(id_len: u32) -> JbOut {
+    let ints: Vec<Vec<u8>> = []
+    for _ in 0..13 { ints.push(Vec.filled(512, 0)) }
+    JbOut { mq: MqOut.new(), ints, ids: Vec.filled(1u64 << (id_len + 1), 0), generic: Vec.filled(65536, 0) }
+}
+
+priv fn JbOut.end(mut c: JbOut) -> Vec<u8> {
+    let v = c.mq.finish()
+    v.push_bytes([0xFF, 0xAC])
+    v
+}
+
+priv fn JbOut.int_bits(mut c: JbOut, which: u64, mut prev: u64, v: u64, n: u32) {
+    for i in 0..n {
+        let b = (v >> (n - 1 - i)) & 1
+        c.mq.bit(mut c.ints[which], prev, b.to_u8())
+        prev = if prev < 256 { (prev << 1) | b } else { (((prev << 1) | b) & 511) | 256 }
+    }
+}
+
+/// Encodes a number, or `None` for out of band.
+priv fn JbOut.int(mut c: JbOut, which: u64, v: Option<i64>) {
+    let prev: u64 = 1
+    let x = v ?? 0
+    c.int_bits(which, mut prev, if v is .None || x < 0 { 1 } else { 0 }, 1)
+    let a = (if x < 0 { -x } else { x }).to_u64()
+    // The size class in unary, then the rest in that many bits.
+    if a < 4 {
+        c.int_bits(which, mut prev, 0, 1)
+        c.int_bits(which, mut prev, a, 2)
+    } else if a < 20 {
+        c.int_bits(which, mut prev, 2, 2)
+        c.int_bits(which, mut prev, a - 4, 4)
+    } else if a < 84 {
+        c.int_bits(which, mut prev, 6, 3)
+        c.int_bits(which, mut prev, a - 20, 6)
+    } else if a < 340 {
+        c.int_bits(which, mut prev, 14, 4)
+        c.int_bits(which, mut prev, a - 84, 8)
+    } else if a < 4436 {
+        c.int_bits(which, mut prev, 30, 5)
+        c.int_bits(which, mut prev, a - 340, 12)
+    } else {
+        c.int_bits(which, mut prev, 31, 5)
+        c.int_bits(which, mut prev, a - 4436, 32)
+    }
+}
+
+priv fn JbOut.id(mut c: JbOut, v: u64, len: u32) {
+    let prev: u64 = 1
+    for i in 0..len {
+        let b = (v >> (len - 1 - i)) & 1
+        c.mq.bit(mut c.ids, prev, b.to_u8())
+        prev = (prev << 1) | b
+    }
+}
+
+/// The usual places of the adaptive pixels of template 0.
+const JB_AT: [u8; 8] = [3, 255, 253, 255, 2, 254, 254, 254]
+
+/// Encodes a bitmap with template 0. `tpgd` marks rows that repeat the one above.
+priv fn JbOut.bitmap(mut c: JbOut, b: Bitmap, tpgd: bool) {
+    let (w, h) = (b.w, b.h)
+    let same = false
+    for y in 0..h {
+        if tpgd {
+            let now = true
+            for x in 0..w {
+                if b.px[y * w + x] != (if y > 0 { b.px[(y - 1) * w + x] } else { 0 }) {
+                    now = false
+                    break
+                }
+            }
+            c.mq.bit(mut c.generic, 0x9B25, if now != same { 1 } else { 0 })
+            same = now
+            if now { continue }
+        }
+        // Three windows slide along: four pixels of this row, seven of the last, five before that.
+        let (one, two): (u64, u64) = (0, 0)
+        let iy = y.to_i64()
+        for x in 0..3i64 { one = (one << 1) | b.at(x, iy - 1).to_u64() }
+        for x in 0..2i64 { two = (two << 1) | b.at(x, iy - 2).to_u64() }
+        let row: u64 = 0
+        for x in 0..w {
+            let ix = x.to_i64()
+            one = ((one << 1) | b.at(ix + 3, iy - 1).to_u64()) & 127
+            two = ((two << 1) | b.at(ix + 2, iy - 2).to_u64()) & 31
+            let v = b.px[y * w + x]
+            // In the order of `generic_pixels`: the pixel three to the right sits among this row's,
+            // and the one three to the left after those of the row above.
+            c.mq.bit(mut c.generic, row | ((one & 1) << 4) | ((one >> 1) << 5) | (two << 11), v)
+            row = ((row << 1) | v.to_u64()) & 15
+        }
+    }
+}
+
+// Shapes.
+
+/// A connected shape and where it is: its left column and bottom row.
+priv struct JbShape { b: Bitmap, x: u64, bottom: u64 }
+
+/// The largest side of a shape that is worth looking for elsewhere.
+const JB_SHAPE: u64 = 200
+
+/// Cuts a page into connected shapes. What is too large to be a letter is left out.
+priv fn find_shapes(p: Bitmap) -> Vec<JbShape> {
+    let out: Vec<JbShape> = []
+    let seen: Vec<bool> = Vec.filled(p.w * p.h, false)
+    let stack: Vec<u64> = []
+    for start in 0..p.w * p.h {
+        if p.px[start] == 0 || seen[start] { continue }
+        seen[start] = true
+        stack.clear()
+        stack.push(start)
+        let k: u64 = 0
+        let (x0, x1, y0, y1) = (start % p.w, start % p.w, start / p.w, start / p.w)
+        while k < stack.len() {
+            let (x, y) = (stack[k] % p.w, stack[k] / p.w)
+            k += 1
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x)
+            y0 = std.num.min(y0, y)
+            y1 = std.num.max(y1, y)
+            for ny in std.num.max(y, 1) - 1..std.num.min(y + 2, p.h) {
+                for nx in std.num.max(x, 1) - 1..std.num.min(x + 2, p.w) {
+                    let i = ny * p.w + nx
+                    if p.px[i] != 0 && !seen[i] {
+                        seen[i] = true
+                        stack.push(i)
+                    }
+                }
+            }
+        }
+        if x1 - x0 >= JB_SHAPE || y1 - y0 >= JB_SHAPE || stack.len() < 4 { continue }
+        let b = Bitmap.new(x1 - x0 + 1, y1 - y0 + 1)
+        for i in stack { b.px[(i / p.w - y0) * b.w + i % p.w - x0] = 1 }
+        out.push(JbShape { b, x: x0, bottom: y1 })
+    }
+    out
+}
+
+priv fn shape_key(b: Bitmap) -> Vec<u8> {
+    let k: Vec<u8> = []
+    k.push_u16_be(b.w.to_u16())
+    k.push_bytes(b.packed(false))
+    k
+}
+
+// Segments.
+
+priv fn jb_segment(mut out: Vec<u8>, num: u64, kind: u8, refs: [u8], page: u64, data: [u8]) {
+    out.push_u32_be(num.to_u32())
+    out.push(if page > 255 { kind | 64 } else { kind })
+    // Fewer than five references; none of the segments they name may be forgotten.
+    out.push(((refs.len() << 5) | ((1u64 << refs.len()) - 1)).to_u8())
+    // A number is as wide as this segment's own needs. The shared segment is number 0.
+    for r in refs { if num <= 256 { out.push(r) } else if num <= 65536 { out.push_u16_be(r.to_u16()) } else { out.push_u32_be(r.to_u32()) } }
+    if page > 255 { out.push_u32_be(page.to_u32()) } else { out.push(page.to_u8()) }
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn region_info(w: u64, h: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_be(w.to_u32())
+    d.push_u32_be(h.to_u32())
+    // At the page's corner, combined by OR.
+    d.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0])
+    d
+}
+
+priv fn page_segment(mut out: Vec<u8>, num: u64, page: u64, b: Bitmap) {
+    let d: Vec<u8> = []
+    d.push_u32_be(b.w.to_u32())
+    d.push_u32_be(b.h.to_u32())
+    // No resolution, lossless, white, no stripes.
+    d.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0])
+    jb_segment(mut out, num, 48, [], page, d)
+}
+
+priv fn generic_segment(mut out: Vec<u8>, num: u64, page: u64, b: Bitmap) {
+    let d = region_info(b.w, b.h)
+    d.push(8)
+    d.push_bytes(JB_AT)
+    let c = new_jb_out(0)
+    c.bitmap(b, true)
+    d.push_bytes(c.end())
+    jb_segment(mut out, num, 39, [], page, d)
+}
+
+/// A dictionary of `syms`, which are in order of height.
+priv fn dictionary_data(syms: [Bitmap]) -> Vec<u8> {
+    let d: Vec<u8> = [0, 0]
+    d.push_bytes(JB_AT)
+    d.push_u32_be(syms.len().to_u32())
+    d.push_u32_be(syms.len().to_u32())
+    let c = new_jb_out(0)
+    let height: u64 = 0
+    let i: u64 = 0
+    while i < syms.len() {
+        c.int(DH, .Some(syms[i].h.to_i64() - height.to_i64()))
+        height = syms[i].h
+        let width: i64 = 0
+        while i < syms.len() && syms[i].h == height {
+            c.int(DW, .Some(syms[i].w.to_i64() - width))
+            width = syms[i].w.to_i64()
+            c.bitmap(syms[i], false)
+            i += 1
+        }
+        c.int(DW, .None)
+    }
+    // All of them are exported.
+    c.int(EX, .Some(0))
+    c.int(EX, .Some(syms.len().to_i64()))
+    d.push_bytes(c.end())
+    d
+}
+
+/// Places symbols: `(bottom row, left column, symbol)`, sorted.
+priv fn text_data(b: Bitmap, syms: [Bitmap], at: [(u64, u64, u64)]) -> Vec<u8> {
+    let d = region_info(b.w, b.h)
+    // Arithmetic coding, strips of one row, placed by the bottom left corner.
+    d.push_bytes([0, 0])
+    d.push_u32_be(at.len().to_u32())
+    let len = log2_up(syms.len())
+    let c = new_jb_out(len)
+    c.int(DT, .Some(0))
+    let (row, first): (i64, i64) = (0, 0)
+    let i: u64 = 0
+    while i < at.len() {
+        let y = at[i].0.to_i64()
+        c.int(DT, .Some(y - row))
+        row = y
+        let start = at[i].1.to_i64()
+        c.int(FS, .Some(start - first))
+        first = start
+        let s = start
+        while true {
+            c.id(at[i].2, len)
+            s += syms[at[i].2].w.to_i64() - 1
+            i += 1
+            if i >= at.len() { break }
+            if at[i].0.to_i64() != y { break }
+            c.int(DS, .Some(at[i].1.to_i64() - s))
+            s = at[i].1.to_i64()
+        }
+        c.int(DS, .None)
+    }
+    d.push_bytes(c.end())
+    d
+}
+
+/// Encodes images without loss. Shapes that occur more than once, on whichever page, go to a shared
+/// dictionary when that makes the whole smaller.
+pub fn encode_jbig2(pages: [Bitmap]) -> Jbig2Data fails { Error } {
+    let plain = Jbig2Data { globals: [], pages: [] }
+    let plain_size: u64 = 0
+    let shapes: Vec<Vec<JbShape>> = []
+    // The number of each shape, and how often and as which symbol it is used.
+    let ids: Map<Vec<u8>, u64> = Map.new()
+    let uses: Vec<(u64, u64)> = []
+    let which: Vec<Vec<u64>> = []
+    for n in 0..pages.len() {
+        let p: view Bitmap = pages[n]
+        check_size(p.w, p.h, 1)?
+        if p.px.len() < p.w * p.h { fail .Invalid("bad image data") }
+        let v: Vec<u8> = []
+        page_segment(mut v, 1, 1, p)
+        generic_segment(mut v, 2, 1, p)
+        plain_size += v.len()
+        plain.pages.push(v)
+        let found = find_shapes(p)
+        let mine: Vec<u64> = []
+        for s in found {
+            let k = shape_key(s.b)
+            let id = ids.lookup(k) ?? uses.len()
+            if id == uses.len() {
+                uses.push((0, 0))
+                ids.insert(k, id)
+            }
+            uses[id].0 += 1
+            mine.push(id)
+        }
+        shapes.push(found)
+        which.push(mine)
+    }
+    // The symbols, by height and then width.
+    let order: Vec<(u64, u64, u64)> = []
+    let source: Vec<Option<(u64, u64)>> = Vec.filled(uses.len(), .None)
+    for n in 0..shapes.len() {
+        for k in 0..shapes[n].len() {
+            let id = which[n][k]
+            if uses[id].0 > 1 && source[id] is .None {
+                source[id] = .Some((n, k))
+                order.push((shapes[n][k].b.h, shapes[n][k].b.w, id))
+            }
+        }
+    }
+    if order.len() == 0 { return plain }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let syms: Vec<Bitmap> = []
+    for e in order {
+        uses[e.2].1 = syms.len()
+        if source[e.2] is .Some(q) { syms.push(shapes[q.0][q.1].b.clone()) }
+    }
+    let shared = Jbig2Data { globals: [], pages: [] }
+    jb_segment(mut shared.globals, 0, 0, [], 0, dictionary_data(syms))
+    let size = shared.globals.len()
+    for n in 0..pages.len() {
+        let rest = pages[n].clone()
+        let at: Vec<(u64, u64, u64)> = []
+        for k in 0..shapes[n].len() {
+            let u = uses[which[n][k]]
+            if u.0 < 2 { continue }
+            let s: view JbShape = shapes[n][k]
+            at.push((s.bottom, s.x, u.1))
+            let top = s.bottom + 1 - s.b.h
+            for y in 0..s.b.h { for x in 0..s.b.w { if s.b.px[y * s.b.w + x] != 0 { rest.px[(top + y) * rest.w + s.x + x] = 0 } } }
+        }
+        at.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+        let v: Vec<u8> = []
+        page_segment(mut v, 1, 1, rest)
+        if at.len() > 0 { jb_segment(mut v, 2, 7, [0], 1, text_data(rest, syms, at)) }
+        let any = false
+        for q in rest.px {
+            if q != 0 {
+                any = true
+                break
+            }
+        }
+        if any { generic_segment(mut v, 3, 1, rest) }
+        size += v.len()
+        shared.pages.push(v)
+    }
+    if size < plain_size { shared } else { plain }
+}
+
+/// Encodes images as the pages of a stand-alone JBIG2 file.
+pub fn encode_jbig2_file(pages: [Bitmap]) -> Vec<u8> fails { Error } {
+    let e = encode_jbig2(pages)?
+    let out = hex_bytes("974a42320d0a1a0a01")
+    out.push_u32_be(pages.len().to_u32())
+    out.push_bytes(e.globals)
+    let num: u64 = 1
+    for n in 0..e.pages.len() {
+        // The same segments, numbered on and given their page.
+        let d = e.pages[n].clone()
+        let at: u64 = 0
+        while at < d.len() {
+            let .Some(s) = read_segment(d, mut at) else { break }
+            locate_data(mut s, d, mut at)
+            let refs: Vec<u8> = []
+            for r in s.refs { refs.push(r.to_u8()) }
+            jb_segment(mut out, num, s.kind.to_u8(), refs, n + 1, d[s.from..s.end])
+            num += 1
+        }
+        jb_segment(mut out, num, 49, [], n + 1, [])
+        num += 1
+    }
+    jb_segment(mut out, num, 51, [], 0, [])
+    out
+}

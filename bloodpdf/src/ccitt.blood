@@ -139,8 +139,9 @@ pub struct FaxOptions {
 
 /// Decodes fax data. `at` is moved past what was read. Damaged rows repeat the row above.
 pub fn fax_decode(f: FaxCodes, d: [u8], mut at: u64, o: FaxOptions) -> Bitmap fails { Error } {
-    if o.cols == 0 || o.cols > 100_000 { fail .Invalid("bad fax width ${o.cols}") }
-    if o.rows > 0 { check_size(o.cols, o.rows, 1)? }
+    // Rows of JBIG2 symbols can be very long, so a known height allows more.
+    if o.cols == 0 || o.cols > (if o.rows > 0 { 10_000_000 } else { 100_000 }) { fail .Invalid("bad fax width ${o.cols}") }
+    if o.rows > MAX_PIXELS / o.cols { fail .Limit("fax image of ${o.cols} x ${o.rows} pixels") }
     let end = d.len() * 8
     let px: Vec<u8> = []
     let h: u64 = 0

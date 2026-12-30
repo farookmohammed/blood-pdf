@@ -21,7 +21,8 @@ and keypass=SECRET if that is locked; integrity=ignore opens files whose integri
   render IN PREFIX [DPI] [LIST] draw pages as PREFIX-N.png
   images IN PREFIX             save every image as PREFIX-N.png
   fromtext IN.txt OUT [FONT]   plain text to A4 pages, with an embedded font if given
-  fromimages OUT IMAGE...      one page per JPEG or PNG
+  fromimages OUT IMAGE... [jpx|jpx=QUALITY|jbig2]   one page per image file; jpx stores them as
+                               JPEG 2000 (without loss if no quality is given), jbig2 in black and white
   demo OUT FONT IMAGE          a page that shows the drawing functions
   formdemo OUT                 a form with every kind of field, annotations and bookmarks
   fields IN                    form fields and their values
@@ -45,7 +46,8 @@ and keypass=SECRET if that is locked; integrity=ignore opens files whose integri
                                .pem or .p12 file (keypass=SECRET); tsa=http://... adds a time
                                stamp, keep=yes stores proof= and online=yes revocation data
   stamp IN OUT tsa=http://...  add a time stamp for the whole file, after keep=yes data
-  convert IN OUT               image to .png, .jpg, .ppm or .g4 (raw fax rows)
+  convert IN OUT               image to .png, .jpg, .jp2, .jb2, .ppm or .g4 (raw fax rows);
+                               a quality from 1 to 100 may follow for .jpg and .jp2
 "#
 
 priv struct Usage {}
@@ -57,6 +59,12 @@ priv fn write(path: str, d: bloodpdf.Doc, packed: bool) needs { std.sys.Fs } fai
 }
 
 priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+/// JPEG 2000 options for a quality, or without loss if there's none.
+priv fn jpx_options(q: str) -> bloodpdf.JpxOptions {
+    let v = std.num.parse_i64(q) ?? 0
+    bloodpdf.JpxOptions { lossless: v < 1, quality: v }
+}
 
 priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, bloodpdf.Error, Usage } {
     let a: Vec<str> = []
@@ -77,6 +85,8 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, st
         let out: Vec<u8> = []
         if a[2].ends_with(".jpg") { out = bloodpdf.encode_jpeg(r, if n > 3 { std.num.parse_i64(a[3]) ?? 85 } else { 85 })? }
         else if a[2].ends_with(".png") { out = bloodpdf.encode_png(r, 0.0) }
+        else if a[2].ends_with(".jp2") { out = bloodpdf.encode_jpx(r, jpx_options(if n > 3 { a[3] } else { "" }))? }
+        else if a[2].ends_with(".jb2") { out = bloodpdf.encode_jbig2_file([r.threshold(128)])? }
         else if a[2].ends_with(".g4") { out = bloodpdf.fax_encode(r.threshold(128)) }
         else { out = bloodpdf.encode_pnm(r) }
         std.sys.Fs.write(a[2], out)?
@@ -89,8 +99,11 @@ priv fn run(all: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, st
     }
     if cmd == "fromimages" && n >= 3 {
         let files: Vec<Vec<u8>> = []
-        for i in 2..n { files.push(std.sys.Fs.read(a[i])?) }
-        write(a[1], images_to_pdf(files, 96.0)?, false)?
+        let how = ""
+        for i in 2..n {
+            if a[i] == "jbig2" || a[i] == "jpx" || a[i].starts_with("jpx=") { how = a[i].clone() } else { files.push(std.sys.Fs.read(a[i])?) }
+        }
+        write(a[1], images_to_pdf(files, 96.0, how)?, false)?
         return
     }
     if cmd == "formdemo" {

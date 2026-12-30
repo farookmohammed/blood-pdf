@@ -1,0 +1,240 @@
+/// Tests of Brotli, the rarer kinds of JPEG, JPEG 2000 and JBIG2, and of the encoders.
+namespace bloodpdf
+
+priv fn hostile(d: [u8]) {
+    for part in [1u64, 3, 5, 7] {
+        let cut = d.to_vec()
+        cut.truncate(d.len() * part / 8)
+        let _ = try decode_image(cut)
+        let _ = try brotli_decode(cut, 1 << 20)
+        for step in [11u64, 41] {
+            let bad = d.to_vec()
+            for i in 0..bad.len() { if i % step == part { bad[i] = bad[i] ^ 0x55 } }
+            let _ = try decode_image(bad)
+            let _ = try brotli_decode(bad, 1 << 20)
+        }
+    }
+}
+
+test "brotli agrees with the reference program" {
+    let want = unpack_data(FX_BR_TEXT)
+    for file in [FX_BR_11, FX_BR_1, FX_BR_LARGE] {
+        assert brotli_decode(unpack_data(file), 1 << 20)? == want
+    }
+    // The empty stream.
+    assert brotli_decode([0x3B], 100)?.len() == 0
+}
+
+test "brotli keeps to the size limit" {
+    let short = try brotli_decode(unpack_data(FX_BR_11), 50)
+    if short is .Ok(v) { assert v.len() <= 50 }
+}
+
+test "a stream with the brotli filter, with and without a predictor" {
+    let d = Doc.new()
+    let m = Dict.new()
+    m.set("Filter", name("BrotliDecode"))
+    assert d.decode(Stream { dict: m.clone(), data: unpack_data(FX_BR_11) })? == unpack_data(FX_BR_TEXT)
+    // The predictor does what it does after the Flate filter.
+    let p = Dict.new()
+    p.set("Predictor", .Int(2))
+    p.set("Columns", .Int(9))
+    m.set("DecodeParms", .Dict(p))
+    let f = m.clone()
+    f.set("Filter", name("FlateDecode"))
+    let got = d.decode(Stream { dict: m, data: unpack_data(FX_BR_11) })?
+    assert got == d.decode(Stream { dict: f, data: deflate(unpack_data(FX_BR_TEXT)) })?
+    assert got != unpack_data(FX_BR_TEXT)
+}
+
+test "arithmetic-coded and twelve bit jpeg agree with libjpeg-turbo" {
+    let all = [(FX_JPEG_ARITH, FX_JPEG_ARITH_RGB, 2u64), (FX_JPEG_ARITH_PROG, FX_JPEG_ARITH_PROG_RGB, 2),
+        (FX_JPEG_DEEP, FX_JPEG_DEEP_RGB, 4), (FX_JPEG_DEEP_ARITH, FX_JPEG_DEEP_ARITH_RGB, 4)]
+    for (file, want, limit) in all {
+        let r = decode_image(unpack_data(file))?
+        assert r.w == 37 && r.h == 23 && r.n == 3
+        assert worst(r.data, unpack_data(want)) <= limit
+    }
+}
+
+test "a jpeg that pdf doesn't allow is stored another way" {
+    for (file, keep) in [(FX_JPEG_BASE, true), (FX_JPEG_ARITH, false), (FX_JPEG_DEEP, false)] {
+        let d = Doc.new()
+        let id = d.add_image(unpack_data(file))?
+        if d.dict_at(id) is .Some(m) { assert (d.get(m, "Filter") is .Name(_)) == keep } else { assert false }
+    }
+}
+
+test "high-throughput jpeg 2000" {
+    let r = decode_image(unpack_data(FX_HT))?
+    assert r.w == 37 && r.h == 23 && r.n == 3
+    assert r.data == unpack_data(FX_RGB)
+    assert worst(decode_image(unpack_data(FX_HT_LOSSY))?.data, unpack_data(FX_HT_LOSSY_RGB)) <= 1
+}
+
+test "high-throughput jpeg 2000 with refinement passes" {
+    let r = decode_image(unpack_data(FX_HT_REFINED))?
+    assert r.w == 352 && r.h == 288 && r.n == 3
+    let want = unpack_data(FX_HT_REFINED_RGB)
+    let some: Vec<u8> = []
+    for y in 0..36u64 { for x in 0..44u64 { for c in 0..3u64 { some.push(r.data[(y * 352 + x) * 8 * 3 + c]) } } }
+    assert worst(some, want) <= 2
+}
+
+test "jpeg 2000 with its packet headers elsewhere" {
+    for file in [FX_JPX_PPM, FX_JPX_PPT] {
+        assert decode_image(unpack_data(file))?.data == unpack_data(FX_RGB)
+    }
+}
+
+test "a random-access jbig2 file shows its first page" {
+    let b = decode_jbig2_file(unpack_data(FX_JB_RANDOM))?
+    assert b.w == 90 && b.h == 40
+    let want = unpack_data(FX_JB_BITS)
+    assert b.px == want
+}
+
+test "damaged files in these formats don't trap" {
+    for file in [FX_BR_11, FX_BR_1, FX_BR_LARGE, FX_JPEG_ARITH, FX_JPEG_ARITH_PROG, FX_JPEG_DEEP, FX_JPEG_DEEP_ARITH, FX_HT, FX_HT_LOSSY, FX_HT_REFINED, FX_JPX_PPM, FX_JPX_PPT, FX_JB_RANDOM] {
+        hostile(unpack_data(file))
+    }
+}
+
+/// A picture with smooth parts, edges and noise.
+priv fn picture(w: u64, h: u64, n: u64) -> Raster {
+    let r = Raster.new(w, h, n)
+    let s: u64 = 12345
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..n {
+                s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+                r.data[(y * w + x) * n + c] = (if x / 9 % 3 == 2 { 250 } else if y % 16 > 12 { (s >> 16) & 255 } else { (x * 3 + y * 2 + c * 40) & 255 }).to_u8()
+            }
+        }
+    }
+    r
+}
+
+test "our jpeg 2000 files without loss" {
+    for (w, h, n) in [(1u64, 1u64, 1u64), (1, 7, 3), (5, 1, 1), (37, 23, 3), (64, 65, 4), (130, 71, 3), (200, 3, 1)] {
+        let r = picture(w, h, n)
+        let back = decode_jpx(encode_jpx(r, JpxOptions { lossless: true })?)?
+        assert back.w == w && back.h == h && back.n == n
+        assert back.data == r.data
+    }
+    let r = picture(40, 30, 3)
+    r.alpha = Vec.filled(1200, 0)
+    for i in 0..1200 { r.alpha[i] = (i % 256).to_u8() }
+    let back = decode_jpx(encode_jpx(r, JpxOptions { lossless: true })?)?
+    assert back.data == r.data && back.alpha == r.alpha
+}
+
+test "our jpeg 2000 files with loss: smaller and worse with less quality" {
+    let r = picture(130, 71, 3)
+    let size: u64 = 0
+    let error: u64 = 1 << 40
+    for q in [10i64, 50, 85, 100] {
+        let file = encode_jpx(r, JpxOptions { quality: q })?
+        let back = decode_jpx(file)?
+        assert back.data.len() == r.data.len()
+        let sum: u64 = 0
+        for i in 0..r.data.len() {
+            let e = r.data[i].to_i64() - back.data[i].to_i64()
+            sum += (e * e).to_u64()
+        }
+        assert file.len() > size && sum < error
+        size = file.len()
+        error = sum
+    }
+    assert error / r.data.len() <= 1
+    let none = try encode_jpx(Raster.new(0, 5, 1), JpxOptions {})
+    assert none is .Err(_)
+}
+
+/// A page of a few marks that repeat, lines and dots.
+priv fn marks(w: u64, h: u64, from: u64) -> Bitmap {
+    let b = Bitmap.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let (cell, u, v) = (x / 12 + y / 14 * 5 + from, x % 12, y % 14)
+            let on = if u > 8 || v > 10 { false } else if cell % 4 == 0 { u == 4 || v == 5 } else if cell % 4 == 1 { u == v } else if cell % 4 == 2 { u == 0 || v == 0 || v == 10 } else { (u * 7 + v * 3 + cell) % 5 == 0 }
+            if on { b.px[y * w + x] = 1 }
+        }
+    }
+    b
+}
+
+test "our jbig2 files" {
+    let want = unpack_data(FX_BITS)
+    for b in [Bitmap { w: 61, h: 40, px: want }, Bitmap.new(1, 1), Bitmap.new(70, 9), marks(8, 8, 0), marks(301, 203, 1), Bitmap { w: 33, h: 5, px: Vec.filled(165, 1) }] {
+        let back = decode_jbig2_file(encode_jbig2_file([b.clone()])?)?
+        assert back.w == b.w && back.h == b.h
+        assert back.px == b.px
+    }
+    let none = try encode_jbig2([Bitmap.new(0, 0)])
+    assert none is .Err(_)
+}
+
+test "jbig2 pages share their shapes, and are smaller than fax" {
+    let pages = [marks(600, 400, 0), marks(500, 440, 1), marks(600, 100, 2)]
+    let e = encode_jbig2(pages)?
+    assert e.globals.len() > 0 && e.pages.len() == 3
+    let (size, fax): (u64, u64) = (e.globals.len(), 0)
+    for i in 0..3u64 {
+        assert decode_jbig2(e.pages[i], e.globals)?.px == pages[i].px
+        size += e.pages[i].len()
+        fax += fax_encode(pages[i]).len()
+    }
+    assert size * 3 < fax
+}
+
+test "a jbig2 dictionary with thousands of symbols of one height" {
+    let syms: Vec<Bitmap> = []
+    for i in 0..3000u64 {
+        let b = Bitmap.new(24, 3)
+        for k in 0..12 { b.px[k * 6] = ((i >> k) & 1).to_u8() }
+        syms.push(b)
+    }
+    let globals: Vec<u8> = []
+    jb_segment(mut globals, 0, 0, [], 0, dictionary_data(syms))
+    let page = Bitmap.new(24, 3)
+    let d: Vec<u8> = []
+    page_segment(mut d, 1, 1, page)
+    jb_segment(mut d, 2, 7, [0], 1, text_data(page, syms, [(2, 0, 2741)]))
+    assert decode_jbig2(d, globals)?.px == syms[2741].px
+}
+
+test "images in a pdf as jpeg 2000 and jbig2" {
+    let d = Doc.new()
+    let r = picture(40, 30, 3)
+    r.alpha = Vec.filled(1200, 128)
+    let ids: Vec<Id> = [d.add_raster_jpx(r, JpxOptions { lossless: true })?]
+    let pages = [marks(301, 203, 0), marks(301, 203, 1)]
+    for id in d.add_bitmaps_jbig2(pages)? { ids.push(id) }
+    for i in 0..3u64 {
+        let (w, h) = if i == 0 { (40.0f64, 30.0f64) } else { (301.0f64, 203.0f64) }
+        let page = d.add_page(w, h)
+        let c = Canvas.new()
+        c.image(ids[i], 0.0, 0.0, w, h)
+        d.draw(page, c, false)
+    }
+    let back = open(d.save(SaveOptions {})?)?
+    let all = back.pages()
+    let first = back.render(all[0], RenderOptions {})?
+    assert first.w == 40 && first.h == 30
+    // Half see-through over white.
+    let v = first.data[(5 * 40 + 3) * 3].to_i64()
+    let ink = r.data[(5 * 40 + 3) * 3].to_i64()
+    let gap = v - (ink * 128 + 255 * 127) / 255
+    assert gap >= -2 && gap <= 2
+    for i in 0..2u64 {
+        assert back.render(all[i + 1], RenderOptions {})?.threshold(128).px == pages[i].px
+    }
+}
+
+test "cmyk ink values survive a jpeg of our own" {
+    let r = Raster.new(16, 16, 4)
+    for i in 0..256 { r.data[i * 4] = 200 }
+    let back = decode_image(encode_jpeg(r, 95)?)?
+    assert back.n == 4 && worst(back.data, r.data) <= 3
+}
