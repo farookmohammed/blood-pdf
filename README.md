@@ -16,7 +16,7 @@ package asks for no capabilities: it works on bytes and never touches files or t
 Tested with Blood 0.0.22. In your package's folder, run:
 
 ```
-blood pkg add github:farookmohammed/blood-pdf@v0.1.0 --path bloodpdf
+blood pkg add github:farookmohammed/blood-pdf@v0.2.0 --path bloodpdf
 ```
 
 ```blood
